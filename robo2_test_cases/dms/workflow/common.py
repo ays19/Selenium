@@ -278,11 +278,12 @@ class WorkflowSession:
         action: str,
         process_key: str = "default",
     ) -> tuple[str, dict[str, object]]:
-        """Open an Inbox application supporting `action` ('recheck'/'reject'), initiating one if needed."""
+        """Open an Inbox application supporting `action` ('recheck'/'reject'/'query'), initiating one if needed."""
         action_key = action.strip().lower()
         validators = {
             "recheck": self.form.has_recheck_button,
             "reject": self.form.has_reject_button,
+            "query": self.form.has_query_composer,
         }
         has_action = validators.get(action_key)
         if has_action is None:
@@ -343,6 +344,58 @@ class WorkflowSession:
             lambda: self.form.reject(comment=comment),
             "rejection",
         )
+
+    def send_query_on_open_case(
+        self,
+        app_id: str,
+        target_user: str = "",
+        tag: str = "WF",
+    ) -> tuple[str, str]:
+        query_text = f"Automated query {data.unique_tag(tag)}"
+        msg = self._run_case_action(
+            f"Send query on application '{app_id}'",
+            lambda: self.form.send_query(query_text, target_user=target_user),
+            "query",
+        )
+        return query_text, msg
+
+    def open_query_case_for_answer(
+        self,
+        process_key: str = "default",
+    ) -> tuple[str, dict[str, object]]:
+        """Open a pending query from /workflow/case/query/ for reply, creating one if empty."""
+        process_name = data.get_process_name(process_key).strip()
+        self.open_query()
+        row = self.cases.find_row(process_name) if process_name else None
+        if row is None and self.cases.row_count() > 0:
+            row = self.cases.find_first_row()
+
+        if row is None:
+            responder_user = self.current_username
+
+            def _create_query() -> str:
+                q_app_id, _ = self.open_inbox_case_for_action("query", process_key=process_key)
+                self.send_query_on_open_case(q_app_id, target_user=responder_user, tag="WF_SETUP")
+                return q_app_id
+
+            created_app_id = self.as_role("approver", _create_query)
+            self.open_query()
+            row = self.cases.find_row(created_app_id) or self.cases.find_first_row()
+
+        app_id = CaseFormPage.parse_app_id_from_text(row.text) or row.text.split()[0]
+        with self.step(f"Open query for application '{app_id}'"):
+            self.cases.double_click_row(app_id)
+            WebDriverWait(self.driver, 10).until(lambda _d: self.form.has_answer_form())
+        return app_id, self.snapshot_alert_baseline()
+
+    def answer_open_query(self, app_id: str, tag: str = "WF") -> tuple[str, str]:
+        answer_text = f"Automated query answer {data.unique_tag(tag)}"
+        msg = self._run_case_action(
+            f"Answer query on application '{app_id}'",
+            lambda: self.form.answer_query(answer_text),
+            "query answer",
+        )
+        return answer_text, msg
 
     def verify_new_notification(
         self,

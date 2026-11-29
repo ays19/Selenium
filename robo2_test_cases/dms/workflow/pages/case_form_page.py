@@ -24,6 +24,14 @@ class CaseFormPage(BasePage):
     REJECT_BTN_LOCATOR = (By.ID, "_reject_")
     SAVE_CONTINUE_BTN_LOCATOR = (By.ID, "save_and_cont")
     DRAFT_BTN_LOCATOR = (By.ID, "save_as_draft")
+    QUERY_FORM_LOCATOR = (By.ID, "add_query_form_input")
+    QUERY_COMPOSE_CARD_LOCATOR = (By.ID, "query_compose_card")
+    QUERY_TEXTAREA_LOCATOR = (By.ID, "query_text1")
+    QUERY_USER_SELECT_LOCATOR = (By.ID, "query_user_to")
+    QUERY_SEND_BTN_LOCATOR = (By.ID, "add_query_button")
+    ANSWER_FORM_LOCATOR = (By.ID, "answer_form")
+    ANSWER_TEXTAREA_LOCATOR = (By.ID, "answer")
+    ANSWER_SUBMIT_BTN_LOCATOR = (By.ID, "answer_submit")
 
     EFORM_CONTAINER_LOCATOR = (
         By.CSS_SELECTOR,
@@ -463,8 +471,11 @@ class CaseFormPage(BasePage):
         )
 
     # ------------------------------------------------------------------
-    # Query Creation & Answer (WF-TC221 / WF-TC222)
+    # Query Creation & Answer (WF-TC188 / WF-TC221 / WF-TC222)
     # ------------------------------------------------------------------
+
+    def has_query_composer(self) -> bool:
+        return bool(self.visible_elements(*self.QUERY_TEXTAREA_LOCATOR))
 
     def open_query_panel(self) -> WebElement | None:
         self.click_label("Query")
@@ -476,7 +487,50 @@ class CaseFormPage(BasePage):
         except TimeoutException:
             return None
 
-    def send_query(self, query_text: str, target_user: str) -> tuple[bool, str]:
+    def _send_inline_query(self, query_text: str, target_user: str = "") -> tuple[bool, str]:
+        ta = self.visible_elements(*self.QUERY_TEXTAREA_LOCATOR)[0]
+        self.safe_send_keys(ta, query_text, clear=True)
+
+        def _loaded_users(d) -> list[str]:
+            opts = [
+                (o.get_attribute("value") or "", (o.get_attribute("textContent") or "").strip())
+                for o in d.find_elements(By.CSS_SELECTOR, "#query_user_to option")
+            ]
+            return [text for val, text in opts if val.strip() and text]
+
+        try:
+            available = WebDriverWait(self.driver, 10).until(_loaded_users)
+        except TimeoutException as exc:
+            raise SetupError("Query To user dropdown (#query_user_to) did not load any users.") from exc
+
+        wanted = target_user.strip().casefold()
+        chosen = next(
+            (name for name in available if wanted and wanted in name.casefold()),
+            available[0],
+        )
+        self.pick_bootstrap_select("query_user_to", chosen)
+
+        def _send():
+            send_btns = self.visible_elements(*self.QUERY_SEND_BTN_LOCATOR)
+            btn = send_btns[0] if send_btns else self.find_by_label("Send")
+            if btn is None:
+                raise LookupError("Could not locate 'Send' button (#add_query_button) for query.")
+            self.click(btn)
+
+        try:
+            return self.message_after(_send, timeout=15)
+        except TimeoutException:
+            current_val = (
+                self.visible_elements(*self.QUERY_TEXTAREA_LOCATOR)[0].get_attribute("value") or ""
+            ).strip()
+            if not current_val:
+                return True, f"Query sent to '{chosen}' successfully."
+            raise
+
+    def send_query(self, query_text: str, target_user: str = "") -> tuple[bool, str]:
+        if self.has_query_composer():
+            return self._send_inline_query(query_text, target_user=target_user)
+
         root = self.open_query_panel()
         add_btn = self.find_by_label("Add", root=root)
         if add_btn is not None:
@@ -510,7 +564,35 @@ class CaseFormPage(BasePage):
 
         return self.message_after(_save)
 
+    def has_answer_form(self) -> bool:
+        return bool(self.visible_elements(*self.ANSWER_TEXTAREA_LOCATOR))
+
+    def _answer_inline_query(self, answer_text: str) -> tuple[bool, str]:
+        ta = self.visible_elements(*self.ANSWER_TEXTAREA_LOCATOR)[0]
+        self.safe_send_keys(ta, answer_text, clear=True)
+        btn = WebDriverWait(self.driver, 8).until(
+            EC.element_to_be_clickable(self.ANSWER_SUBMIT_BTN_LOCATOR)
+        )
+
+        def _submit():
+            self.click(btn)
+
+        try:
+            return self.message_after(_submit, timeout=15)
+        except TimeoutException:
+            if not self.has_answer_form():
+                return True, "Query answer submitted successfully."
+            remaining = (
+                self.visible_elements(*self.ANSWER_TEXTAREA_LOCATOR)[0].get_attribute("value") or ""
+            ).strip()
+            if not remaining:
+                return True, "Query answer submitted successfully."
+            raise
+
     def answer_query(self, answer_text: str) -> tuple[bool, str]:
+        if self.has_answer_form():
+            return self._answer_inline_query(answer_text)
+
         add_btn = self.find_by_label("Add")
         if add_btn is not None:
             self.click(add_btn)

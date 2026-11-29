@@ -678,6 +678,16 @@ MODULES = {
                 "workflow/wf187_application_reject_notification.py",
                 "Application Mail/System Notification (Reject Application)",
             ),
+            (
+                "WF-TC188",
+                "workflow/wf188_application_query_notification.py",
+                "Application Mail/System Notification (Query to Application)",
+            ),
+            (
+                "WF-TC189",
+                "workflow/wf189_application_query_answer_notification.py",
+                "Application Mail/System Notification (Query Answer to Application)",
+            ),
         ],
     },
     "Report": {
