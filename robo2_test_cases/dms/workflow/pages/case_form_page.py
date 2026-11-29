@@ -20,6 +20,9 @@ class CaseFormPage(BasePage):
     PROCESS_LIST_ROWS_LOCATOR = (By.CSS_SELECTOR, "#process_list tbody tr")
     EFORM_LOCATOR = (By.ID, "new_form")
     SUBMIT_BTN_LOCATOR = (By.ID, "_approve_")
+    RECHECK_BTN_LOCATOR = (By.ID, "_recheck_")
+    REJECT_BTN_LOCATOR = (By.ID, "_reject_")
+    SAVE_CONTINUE_BTN_LOCATOR = (By.ID, "save_and_cont")
     DRAFT_BTN_LOCATOR = (By.ID, "save_as_draft")
 
     EFORM_CONTAINER_LOCATOR = (
@@ -322,14 +325,16 @@ class CaseFormPage(BasePage):
         body = self.body_text().casefold()
         return any(word in body for word in self.SAVED_STATUS_WORDS)
 
-    def submit_or_approve(
-        self,
-        comment: str = "",
-        assign_user: str | None = None,
-    ) -> tuple[bool, str]:
-        self._enter_optional_comment(comment)
-        self._select_optional_assignee(assign_user)
+    def has_recheck_button(self) -> bool:
+        return bool(self.visible_elements(*self.RECHECK_BTN_LOCATOR)) or self.find_by_label("Recheck") is not None
 
+    def _submit_action_and_wait(
+        self,
+        btn: WebElement,
+        confirm_labels: tuple[str, ...],
+        fallback_msg: str,
+        timeout: int = 15,
+    ) -> tuple[bool, str]:
         had_new_form = bool(self.visible_elements(*self.EFORM_LOCATOR))
         boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
         try:
@@ -353,20 +358,8 @@ class CaseFormPage(BasePage):
         except Exception:
             pass
 
-        submit_btns = self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
-        btn = (
-            submit_btns[0]
-            if submit_btns
-            else (
-                self.find_by_label("Submit")
-                or self.find_by_label("Approve")
-                or self.find_by_label("Submit/Approve")
-            )
-        )
-        if btn is None:
-            raise LookupError("Could not locate 'Submit' or 'Approve' button.")
         self.click(btn)
-        self.confirm_any(("yes", "ok", "submit", "approve", "confirm"))
+        self.confirm_any(confirm_labels)
 
         def _poll_submit(d):
             for is_danger, is_success_cls, txt in self._visible_message_boxes(d):
@@ -391,10 +384,10 @@ class CaseFormPage(BasePage):
                 if classified is not None:
                     return classified
             if had_new_form and not self.visible_elements(*self.EFORM_LOCATOR):
-                return True, "Application submitted successfully."
+                return True, fallback_msg
             return None
 
-        ok, message = WebDriverWait(self.driver, 15).until(_poll_submit)
+        ok, message = WebDriverWait(self.driver, timeout).until(_poll_submit)
         try:
             self.driver.execute_script(
                 "sessionStorage.removeItem('__last_notify_msg'); sessionStorage.removeItem('__last_notify_type');"
@@ -406,33 +399,65 @@ class CaseFormPage(BasePage):
         message = re.sub(r"^[×x]?\s*close\s*", "", " ".join(message.split()), flags=re.I)
         return ok, message
 
+    def submit_or_approve(
+        self,
+        comment: str = "",
+        assign_user: str | None = None,
+    ) -> tuple[bool, str]:
+        self._enter_optional_comment(comment)
+        self._select_optional_assignee(assign_user)
+
+        submit_btns = self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+        btn = (
+            submit_btns[0]
+            if submit_btns
+            else (
+                self.find_by_label("Submit")
+                or self.find_by_label("Approve")
+                or self.find_by_label("Submit/Approve")
+            )
+        )
+        if btn is None:
+            raise LookupError("Could not locate 'Submit' or 'Approve' button.")
+        return self._submit_action_and_wait(
+            btn,
+            ("yes", "ok", "submit", "approve", "confirm"),
+            "Application submitted successfully.",
+        )
+
     def recheck(self, comment: str = "") -> tuple[bool, str]:
         self._enter_optional_comment(comment)
 
-        def _act():
-            btn = (
+        recheck_btns = self.visible_elements(*self.RECHECK_BTN_LOCATOR)
+        btn = (
+            recheck_btns[0]
+            if recheck_btns
+            else (
                 self.find_by_label("Recheck/Review")
                 or self.find_by_label("Recheck")
                 or self.find_by_label("Review")
             )
-            if btn is None:
-                raise LookupError("Could not locate 'Recheck/Review' button.")
-            self.click(btn)
-            self.confirm_any(("yes", "ok", "recheck", "review", "confirm"))
-
-        return self.message_after(_act)
+        )
+        if btn is None:
+            raise LookupError("Could not locate 'Recheck/Review' button.")
+        return self._submit_action_and_wait(
+            btn,
+            ("yes", "ok", "recheck", "review", "confirm"),
+            "Application sent for recheck successfully.",
+        )
 
     def reject(self, comment: str = "") -> tuple[bool, str]:
         self._enter_optional_comment(comment)
 
-        def _act():
-            btn = self.find_by_label("Reject")
-            if btn is None:
-                raise LookupError("Could not locate 'Reject' button.")
-            self.click(btn)
-            self.confirm_any(("yes", "ok", "reject", "confirm"))
-
-        return self.message_after(_act)
+        reject_btns = self.visible_elements(*self.REJECT_BTN_LOCATOR)
+        btn = reject_btns[0] if reject_btns else self.find_by_label("Reject")
+        if btn is None:
+            raise LookupError("Could not locate 'Reject' button.")
+        return self._submit_action_and_wait(
+            btn,
+            ("yes", "ok", "reject", "confirm"),
+            "Application rejected successfully.",
+        )
 
     # ------------------------------------------------------------------
     # Query Creation & Answer (WF-TC221 / WF-TC222)

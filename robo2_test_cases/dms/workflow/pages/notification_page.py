@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import email
 from email.header import decode_header
+from email.utils import parsedate_to_datetime
 import imaplib
 import json
 import re
@@ -60,16 +61,36 @@ class NotificationPage(BasePage):
                 return
         raise LookupError("Could not locate system notification bell icon in navbar.")
 
-    def get_notification_texts(self, limit: int = 20) -> list[str]:
+    def snapshot_notification_ids(self) -> set[str]:
+        """Return currently present notification data-id values so subsequent checks only match new alerts."""
+        ids: set[str] = set()
+        for el in self.driver.find_elements(By.CSS_SELECTOR, "#notification_bar a[data-id]"):
+            try:
+                nid = (el.get_attribute("data-id") or "").strip()
+                if nid:
+                    ids.add(nid)
+            except StaleElementReferenceException:
+                continue
+        return ids
+
+    def get_notification_texts(
+        self,
+        limit: int = 20,
+        ignore_ids: set[str] | None = None,
+    ) -> list[str]:
         self.open_notifications()
         items: list[str] = []
         for css in self.NOTIFICATION_ITEM_SELECTORS:
             for el in self.driver.find_elements(By.CSS_SELECTOR, css):
                 try:
-                    if el.is_displayed():
-                        txt = " ".join(el.text.split())
-                        if txt:
-                            items.append(txt)
+                    if not el.is_displayed():
+                        continue
+                    nid = (el.get_attribute("data-id") or "").strip()
+                    if ignore_ids and nid and nid in ignore_ids:
+                        continue
+                    txt = " ".join(el.text.split())
+                    if txt:
+                        items.append(txt)
                 except StaleElementReferenceException:
                     continue
             if items:
@@ -81,6 +102,7 @@ class NotificationPage(BasePage):
         keywords: Sequence[str],
         timeout: int = 25,
         refresh_interval: int = 5,
+        ignore_ids: set[str] | None = None,
     ) -> str:
         """Poll system notifications until an item matching all `keywords` appears."""
         wanted = [k.strip().casefold() for k in keywords if k and k.strip()]
@@ -97,11 +119,10 @@ class NotificationPage(BasePage):
                 if last_refresh > 0:
                     self.driver.refresh()
                     self.wait_for_page_load()
-                    self.wait_for_ajax_idle(timeout=5)
                 last_refresh = now_t
 
             try:
-                texts = self.get_notification_texts()
+                texts = self.get_notification_texts(ignore_ids=ignore_ids)
             except LookupError:
                 return None
 
@@ -129,6 +150,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $account = __ACCOUNT_JSON__ | ConvertFrom-Json
 $keywords = @(__KEYWORDS_JSON__ | ConvertFrom-Json)
+$minEpoch = [double](__MIN_EPOCH_JSON__ | ConvertFrom-Json)
 $ol = New-Object -ComObject Outlook.Application
 $ns = $ol.GetNamespace('MAPI')
 try { $ns.SendAndReceive($false) } catch {}
@@ -155,6 +177,10 @@ foreach ($fid in @(6, 23)) {
             try {
                 $it = $items.Item($i)
                 if (-not $it) { continue }
+                if ($minEpoch -gt 0) {
+                    $recEpoch = [DateTimeOffset]::new($it.ReceivedTime.ToUniversalTime()).ToUnixTimeSeconds()
+                    if ($recEpoch -lt $minEpoch) { continue }
+                }
                 $subj = [string]$it.Subject
                 $body = [string]$it.Body
                 $hay = ($subj + "`n" + $body).ToLowerInvariant()
@@ -238,7 +264,11 @@ foreach ($fid in @(6, 23)) {
         text = re.sub(r"<[^>]+>", " ", text)
         return " ".join(text.split())[:300]
 
-    def _check_outlook_once(self, wanted: list[str]) -> dict[str, object]:
+    def _check_outlook_once(
+        self,
+        wanted: list[str],
+        min_received_epoch: float | None = None,
+    ) -> dict[str, object]:
         account = str((self.settings or {}).get("account") or "")
         def _ps_json(val: object) -> str:
             raw = json.dumps(val).replace("'", "''")
@@ -248,6 +278,7 @@ foreach ($fid in @(6, 23)) {
             self._OUTLOOK_SCRIPT
             .replace("__ACCOUNT_JSON__", _ps_json(account))
             .replace("__KEYWORDS_JSON__", _ps_json(wanted))
+            .replace("__MIN_EPOCH_JSON__", _ps_json(float(min_received_epoch or 0)))
         )
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         proc = subprocess.run(
@@ -271,11 +302,12 @@ foreach ($fid in @(6, 23)) {
         wanted: list[str],
         timeout: int,
         poll_interval: int,
+        min_received_epoch: float | None = None,
     ) -> tuple[bool, str]:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                res = self._check_outlook_once(wanted)
+                res = self._check_outlook_once(wanted, min_received_epoch=min_received_epoch)
                 if res.get("found"):
                     folder = res.get("folder") or "Inbox"
                     account = res.get("account") or "Outlook"
@@ -299,6 +331,7 @@ foreach ($fid in @(6, 23)) {
         since_minutes: int = 15,
         timeout: int = 62,
         poll_interval: int = 5,
+        min_received_epoch: float | None = None,
     ) -> tuple[bool, str]:
         """Poll recent mailbox messages (Windows Outlook desktop or IMAP) for all `keywords`."""
         if not self.is_configured():
@@ -310,7 +343,12 @@ foreach ($fid in @(6, 23)) {
 
         backend = str(self.settings.get("backend") or "imap").lower()
         if backend == "outlook":
-            return self._poll_outlook(wanted, timeout=timeout, poll_interval=poll_interval)
+            return self._poll_outlook(
+                wanted,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                min_received_epoch=min_received_epoch,
+            )
 
         host = str(self.settings["host"])
         port = int(self.settings.get("port", 993))
@@ -351,6 +389,13 @@ foreach ($fid in @(6, 23)) {
                             if not raw_bytes:
                                 continue
                             parsed = email.message_from_bytes(raw_bytes)
+                            if min_received_epoch:
+                                try:
+                                    dt = parsedate_to_datetime(parsed.get("Date") or "")
+                                    if dt is not None and dt.timestamp() < min_received_epoch:
+                                        continue
+                                except Exception:
+                                    pass
                             subject = self._decode_header_value(parsed.get("Subject"))
                             body = self._extract_body(parsed)
                             haystack = f"{subject}\n{body}".casefold()

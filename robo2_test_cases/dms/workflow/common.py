@@ -233,16 +233,26 @@ class WorkflowSession:
         require_email: bool = False,
         timeout: int = 25,
         email_timeout: int | None = None,
+        ignore_notification_ids: set[str] | None = None,
+        min_email_epoch: float | None = None,
     ) -> str:
-        """Verify system bell notification and, if configured/required, IMAP email notification."""
+        """Verify system bell notification and, if configured/required, email notification."""
         with self.step(f"Verify system notification for {list(keywords)}"):
-            sys_msg = self.notifications.wait_for_notification(keywords, timeout=timeout)
+            sys_msg = self.notifications.wait_for_notification(
+                keywords,
+                timeout=timeout,
+                ignore_ids=ignore_notification_ids,
+            )
 
         mail_wait = email_timeout if email_timeout is not None else cfg.EMAIL_WAIT_TIMEOUT
-        email_note = "Email check skipped (IMAP not configured)."
+        email_note = "Email check skipped (email not configured)."
         if self.email_checker.is_configured():
             with self.step(f"Verify email notification for {list(keywords)} (wait up to {mail_wait}s)"):
-                ok_mail, mail_msg = self.email_checker.wait_for_email(keywords, timeout=mail_wait)
+                ok_mail, mail_msg = self.email_checker.wait_for_email(
+                    keywords,
+                    timeout=mail_wait,
+                    min_received_epoch=min_email_epoch,
+                )
                 if not ok_mail:
                     raise AssertionError(mail_msg)
                 email_note = mail_msg
