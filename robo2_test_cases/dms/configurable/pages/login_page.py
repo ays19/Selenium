@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 import time
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    ElementNotInteractableException,
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
@@ -150,33 +156,96 @@ class LoginPage(BasePage):
             last_msg = self.read_error_text()
         return last_msg
 
-    def login_with_microsoft(self, base_url: str, email: str, password: str) -> None:
-        self.open_login(base_url)
+    def login_with_microsoft(
+        self,
+        base_url: str,
+        email: str = "",
+        password: str = "",
+        timeout: int = 90,
+    ) -> None:
+        base = base_url.rstrip("/")
+        # Log out of Robo2mation only (preserve Microsoft SSO cookies in Chrome profile)
+        self.driver.get(f"{base}/login/logout/")
+        self.wait_for_page_load()
+        if not self.is_login_page_displayed(timeout=4):
+            self.driver.get(f"{base}/login/")
+            self.wait_for_page_load()
+
         ms_btn = self.wait.until(EC.element_to_be_clickable(self.MICROSOFT_LOGIN_BTN))
         self.click(ms_btn)
 
-        # Handle Microsoft Identity Platform OAuth flow
-        email_input = WebDriverWait(self.driver, 20).until(
-            EC.visibility_of_element_located((By.NAME, "loginfmt"))
-        )
-        self.set_value(email_input, email)
-        self.click(self.wait.until(EC.element_to_be_clickable((By.ID, "idSIButton9"))))
+        email_submitted = False
+        password_submitted = False
+        kmsi_submitted = False
+        tile_clicked = False
+        deadline = time.time() + timeout
 
-        pwd_input = WebDriverWait(self.driver, 20).until(
-            EC.visibility_of_element_located((By.NAME, "passwd"))
-        )
-        self.set_value(pwd_input, password)
-        self.click(self.wait.until(EC.element_to_be_clickable((By.ID, "idSIButton9"))))
+        while time.time() < deadline:
+            current_url = self.driver.current_url.casefold()
+            if "dashboard" in current_url:
+                return
 
-        # Optional "Stay signed in?" prompt
-        try:
-            stay_btn = WebDriverWait(self.driver, 6).until(
-                EC.element_to_be_clickable((By.ID, "idSIButton9"))
-            )
-            self.click(stay_btn)
-        except TimeoutException:
-            pass
+            if "login.microsoftonline.com" in current_url:
+                try:
+                    # 1. Account picker tile (passwordless 1-click re-login)
+                    if email and not tile_clicked:
+                        tiles = self.visible_elements(
+                            By.CSS_SELECTOR,
+                            f"[data-test-id='{email}'], .tile-container .table[role='button'], .tile .table[role='button']",
+                        )
+                        matched_tile = next(
+                            (t for t in tiles if email.casefold() in (t.text or t.get_attribute("data-test-id") or "").casefold()),
+                            None,
+                        )
+                        if matched_tile is not None:
+                            self.click(matched_tile)
+                            tile_clicked = True
+                            time.sleep(0.5)
+                            continue
 
-        WebDriverWait(self.driver, 25).until(
-            lambda d: "dashboard" in d.current_url.casefold()
+                    # 2. Email prompt
+                    email_inputs = self.visible_elements(By.NAME, "loginfmt")
+                    if email and email_inputs and not email_submitted:
+                        self.set_value(email_inputs[0], email)
+                        next_btns = self.visible_elements(By.ID, "idSIButton9")
+                        if next_btns:
+                            self.click(next_btns[0])
+                            email_submitted = True
+                            time.sleep(0.5)
+                            continue
+
+                    # 3. Password prompt (only auto-filled if password is provided)
+                    pwd_inputs = self.visible_elements(By.NAME, "passwd")
+                    if password and pwd_inputs and not password_submitted:
+                        self.set_value(pwd_inputs[0], password)
+                        sign_btns = self.visible_elements(By.ID, "idSIButton9")
+                        if sign_btns:
+                            self.click(sign_btns[0])
+                            password_submitted = True
+                            time.sleep(0.5)
+                            continue
+
+                    # 4. "Stay signed in?" prompt
+                    if not email_inputs and not pwd_inputs and not kmsi_submitted:
+                        body_low = self.body_text().casefold()
+                        kmsi_box = self.visible_elements(By.ID, "KmsiCheckboxField")
+                        yes_btns = self.visible_elements(By.ID, "idSIButton9")
+                        if yes_btns and (kmsi_box or "stay signed in" in body_low):
+                            self.click(yes_btns[0])
+                            kmsi_submitted = True
+                            time.sleep(0.5)
+                            continue
+                except (
+                    NoSuchElementException,
+                    StaleElementReferenceException,
+                    ElementClickInterceptedException,
+                    ElementNotInteractableException,
+                ):
+                    pass
+
+            time.sleep(0.5)
+
+        raise AssertionError(
+            f"Microsoft SSO login did not redirect to dashboard within {timeout}s "
+            f"(current URL: {self.driver.current_url})."
         )

@@ -119,9 +119,17 @@ class ConfigurableSession:
             self.user_page.open(self.base_url, route)
 
 
-def _build_driver() -> webdriver.Chrome:
+def _build_driver(use_sso_profile: bool = False) -> webdriver.Chrome:
     opts = Options()
     opts.add_argument("--disable-notifications")
+    if use_sso_profile:
+        user_data_dir = cfg.env_value("CHROME_USER_DATA_DIR")
+        profile_path = Path(user_data_dir) if user_data_dir else (CONFIGURABLE_DIR / ".chrome_ms_sso_profile")
+        profile_path.mkdir(parents=True, exist_ok=True)
+        opts.add_argument(f"--user-data-dir={profile_path}")
+        profile_dir = cfg.env_value("CHROME_PROFILE_DIR")
+        if profile_dir:
+            opts.add_argument(f"--profile-directory={profile_dir}")
     if cfg.is_headless():
         opts.add_argument("--headless=new")
         opts.add_argument("--window-size=1920,1080")
@@ -238,13 +246,15 @@ def run_configurable_test(
     route: str,
     test_fn: Callable[[ConfigurableSession], str],
     docstring: str | None = "",
+    *,
+    use_sso_profile: bool = False,
 ) -> None:
     os.chdir(CONFIGURABLE_DIR)
     os.environ.setdefault("SHEET_NAME", cfg.SHEET_NAME)
 
     title = (docstring or test_case_id).strip().splitlines()[0]
     allure_writer = AllureStandaloneWriter(test_case_id, title, docstring or "")
-    driver = _build_driver()
+    driver = _build_driver(use_sso_profile=use_sso_profile)
     wait = WebDriverWait(driver, 15)
     session = ConfigurableSession(driver, wait, allure_writer)
 
