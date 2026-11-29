@@ -1,0 +1,663 @@
+"""
+Core POM + Data-Driven + Allure + Excel test harness for the Workflow test suite (WF-TC185 to WF-TC247).
+
+Architecture (mirrors dms/common.py and dms/report/common.py):
+- workflow_config.py -> Loads dms/.env (+ optional .env.workflow), routes, roles, & directories
+- workflow_data.py   -> Process defaults, queue metadata, sample payloads, & unique tag helpers
+- allure_reporter.py -> Allure 2 nested step logging, screenshots, & failure DOM/tracebacks (no pytest)
+- pages/             -> Pure Selenium Page Object Model classes
+- common.py          -> WorkflowSession facade, browser factory, Excel reporter, & run_workflow_test()
+"""
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+import re
+import sys
+import traceback
+from typing import Callable, Sequence
+
+# Ensure both `dms/workflow/` and `dms/` are importable without colliding with `dms/pages/`
+WORKFLOW_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = WORKFLOW_DIR.parent
+for _p in (str(PROJECT_ROOT), str(WORKFLOW_DIR)):
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
+
+from allure_commons.types import AttachmentType  # noqa: E402
+import openpyxl  # noqa: E402
+from selenium import webdriver  # noqa: E402
+from selenium.common.exceptions import (  # noqa: E402
+    NoSuchElementException,
+    StaleElementReferenceException,
+)
+from selenium.webdriver.chrome.options import Options  # noqa: E402
+from selenium.webdriver.remote.webdriver import WebDriver  # noqa: E402
+from selenium.webdriver.support.ui import WebDriverWait  # noqa: E402
+
+from workflow.allure_reporter import AllureReporter  # noqa: E402
+from workflow.pages import (  # noqa: E402
+    CaseFormPage,
+    CaseListPage,
+    CaseSummaryPage,
+    EmailNotificationChecker,
+    GlobalSearchPage,
+    LoginError,
+    LoginPage,
+    NotificationPage,
+    SetupError,
+)
+from workflow import workflow_config as cfg  # noqa: E402
+from workflow import workflow_data as data  # noqa: E402
+from workflow.workflow_config import (  # noqa: E402
+    ALLURE_RESULTS_DIR,
+    BASE_URL,
+    DOWNLOAD_DIR as _DOWNLOAD_DIR_PATH,
+    EVIDENCE_HEADER,
+    EVIDENCE_LINK,
+    EXCEL_PATH,
+    HEADER_ROW,
+    SAMPLE_DIR as _SAMPLE_DIR_PATH,
+    SCREENSHOT_DIR as _SCREENSHOT_DIR_PATH,
+    SHEET_NAME,
+    TESTER_NAME,
+    WorkflowConfigError,
+    active_excel_and_sheet as _config_active_excel_and_sheet,
+    get_profile,
+    is_headless,
+    require_env,
+    route_url,
+)
+
+# Re-export convenient path constants as strings (matching dms/common.py & report/common.py)
+SCREENSHOT_DIR: str = str(_SCREENSHOT_DIR_PATH)
+DOWNLOAD_DIR: str = str(_DOWNLOAD_DIR_PATH)
+SAMPLE_DIR: str = str(_SAMPLE_DIR_PATH)
+
+_LAST_SAVED_SHOTS: dict[str, list[str]] = {}
+
+
+class BlockedTest(RuntimeError):
+    """Raised when required Workflow test data, processes, or accounts are missing."""
+
+
+# =============================================================================
+# 1. High-Level POM + Allure Session Facade
+# =============================================================================
+
+class WorkflowSession:
+    """High-level facade combining Workflow Page Objects, multi-user switching, and Allure steps."""
+
+    def __init__(self, driver: WebDriver, wait: WebDriverWait, reporter: AllureReporter):
+        self.driver = driver
+        self.wait = wait
+        self.reporter = reporter
+        self.login = LoginPage(driver, wait, BASE_URL, reporter)
+        self.cases = CaseListPage(driver, wait)
+        self.form = CaseFormPage(driver, wait)
+        self.summary = CaseSummaryPage(driver, wait)
+        self.notifications = NotificationPage(driver, wait)
+        self.email_checker = EmailNotificationChecker(cfg.imap_settings())
+        self.global_search = GlobalSearchPage(driver, wait)
+
+        self._logged_in = False
+        self.current_role = ""
+        self.current_username = ""
+        self._cleanups: list[tuple[str, Callable[[], None]]] = []
+
+    def step(self, title: str):
+        return self.reporter.step(title)
+
+    def register_cleanup(self, name: str, fn: Callable[[], None]) -> None:
+        """Register a LIFO cleanup callback executed in `finally` before browser quit."""
+        self._cleanups.append((name, fn))
+
+    def run_cleanups(self) -> None:
+        while self._cleanups:
+            name, fn = self._cleanups.pop()
+            try:
+                fn()
+            except Exception as exc:
+                print(f"   [Warning] Cleanup '{name}' failed: {exc}")
+
+    def login_as_role(self, role_key: str) -> str:
+        profile = get_profile(role_key)
+        if self._logged_in:
+            if (
+                self.current_username.strip().casefold()
+                == profile.username.strip().casefold()
+            ):
+                self.current_role = role_key
+                return profile.username
+            self.login.switch_user(profile.username, profile.password)
+        else:
+            self.login.login_as(profile.username, profile.password)
+            self._logged_in = True
+        self.current_role = role_key
+        self.current_username = profile.username
+        return profile.username
+
+    def as_role(self, role_key: str, fn: Callable[[], object]):
+        """Execute `fn()` as `role_key`, then restore the previous user session if one existed."""
+        prev_role = self.current_role
+        prev_user = self.current_username
+        was_logged_in = self._logged_in
+
+        self.login_as_role(role_key)
+        try:
+            return fn()
+        finally:
+            if was_logged_in and prev_role:
+                if (
+                    self.current_username.strip().casefold()
+                    != prev_user.strip().casefold()
+                ):
+                    self.login_as_role(prev_role)
+
+    # Queue Navigation Helpers
+
+    def open_queue(self, route: str, label: str = "") -> None:
+        title = label or route
+        with self.step(f"Open Workflow queue ({title})"):
+            self.cases.open_queue(BASE_URL, route)
+
+    def open_inbox(self) -> None:
+        self.open_queue(cfg.ROUTE_INBOX, "Inbox")
+
+    def open_draft(self) -> None:
+        self.open_queue(cfg.ROUTE_DRAFT, "Draft")
+
+    def open_query(self) -> None:
+        self.open_queue(cfg.ROUTE_QUERY, "Query")
+
+    def open_at_risk(self) -> None:
+        self.open_queue(cfg.ROUTE_AT_RISK, "At Risk")
+
+    def open_overdue(self) -> None:
+        self.open_queue(cfg.ROUTE_OVERDUE, "Overdue")
+
+    def open_unclaimed(self) -> None:
+        self.open_queue(cfg.ROUTE_UNCLAIMED, "Unclaimed")
+
+    def open_participated(self) -> None:
+        self.open_queue(cfg.ROUTE_PARTICIPATED, "My Participated")
+
+    def open_new_case(self) -> None:
+        with self.step("Open New Case initiation page"):
+            self.form.open_new_case_page(BASE_URL, cfg.ROUTE_NEW_CASE)
+
+    def verify_system_and_email_notification(
+        self,
+        keywords: Sequence[str],
+        require_email: bool = False,
+        timeout: int = 25,
+    ) -> str:
+        """Verify system bell notification and, if configured/required, IMAP email notification."""
+        with self.step(f"Verify system notification for {list(keywords)}"):
+            sys_msg = self.notifications.wait_for_notification(keywords, timeout=timeout)
+
+        email_note = "Email check skipped (IMAP not configured)."
+        if self.email_checker.is_configured():
+            with self.step(f"Verify email notification for {list(keywords)}"):
+                ok_mail, mail_msg = self.email_checker.wait_for_email(keywords, timeout=timeout)
+                if not ok_mail:
+                    raise AssertionError(mail_msg)
+                email_note = mail_msg
+        elif require_email:
+            raise BlockedTest(
+                "WORKFLOW_IMAP_HOST / WORKFLOW_IMAP_USER / WORKFLOW_IMAP_PASSWORD must be configured to verify email delivery."
+            )
+
+        return f"System notification verified ('{sys_msg}'). {email_note}"
+
+
+# =============================================================================
+# 2. Browser, Screenshot & Allure Diagnostics
+# =============================================================================
+
+def create_allure_reporter() -> AllureReporter:
+    return AllureReporter(ALLURE_RESULTS_DIR)
+
+
+def start_browser(timeout: int = cfg.DEFAULT_TIMEOUT) -> tuple[WebDriver, WebDriverWait]:
+    options = Options()
+    options.add_argument("--disable-notifications")
+    options.add_experimental_option(
+        "prefs",
+        {
+            "download.default_directory": os.path.abspath(DOWNLOAD_DIR),
+            "download.prompt_for_download": False,
+            "profile.default_content_setting_values.automatic_downloads": 1,
+            "safebrowsing.enabled": True,
+        },
+    )
+    if is_headless():
+        options.add_argument("--headless=new")
+        options.add_argument("--window-size=1920,1080")
+
+    driver = webdriver.Chrome(options=options)
+    if not is_headless():
+        driver.maximize_window()
+
+    wait = WebDriverWait(
+        driver,
+        timeout,
+        ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
+    )
+    return driver, wait
+
+
+def save_shot(
+    driver: WebDriver,
+    test_case_id: str,
+    slug: str,
+    result: str,
+    reporter: AllureReporter | None = None,
+) -> str:
+    tc_id = str(test_case_id).strip()
+    tc_folder = Path(SCREENSHOT_DIR).resolve() / tc_id
+    tc_folder.mkdir(parents=True, exist_ok=True)
+
+    file_path = (tc_folder / f"{tc_id}_{slug}_{result}.png").resolve()
+    driver.save_screenshot(str(file_path))
+    _LAST_SAVED_SHOTS.setdefault(tc_id, []).append(str(file_path))
+    print(f"   [Screenshot saved]: {file_path}")
+
+    if reporter and reporter.test_uuid:
+        reporter.attach_file(
+            file_path,
+            name=f"{tc_id} ({slug} - {result}) Screenshot",
+            attachment_type=AttachmentType.PNG,
+        )
+    return str(file_path)
+
+
+def attach_failure_diagnostics(
+    driver: WebDriver | None,
+    slug: str = "error",
+    tb_text: str = "",
+    reporter: AllureReporter | None = None,
+) -> None:
+    if not (reporter and reporter.test_uuid):
+        return
+    if driver:
+        try:
+            reporter.attach_html(driver.page_source, f"Failure Page DOM ({slug})")
+        except Exception:
+            pass
+    if tb_text:
+        reporter.attach_text(tb_text, f"Python Traceback ({slug})")
+
+
+def short(error: BaseException) -> str:
+    lines = str(error).splitlines()
+    first = lines[0].strip()[:140] if lines else ""
+    if not first:
+        try:
+            frames = [
+                f for f in traceback.extract_tb(error.__traceback__)
+                if "site-packages" not in f.filename
+                and f.name not in ("run_workflow_test", "<module>", "<lambda>")
+            ]
+            if frames:
+                chain = " > ".join(f.name for f in frames)
+                first = f"happened in {chain} (line {frames[-1].lineno})"
+        except Exception:
+            pass
+    return f"{type(error).__name__}: {first}"
+
+
+# =============================================================================
+# 3. Excel Validation & Result Reporting
+# =============================================================================
+
+def _active_excel_and_sheet() -> tuple[str, str]:
+    try:
+        return _config_active_excel_and_sheet()
+    except WorkflowConfigError as exc:
+        raise SetupError(str(exc)) from exc
+
+
+def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, int | None]]:
+    headers: dict[int, str] = {}
+    for h_row in (HEADER_ROW, 1, 2, 3, 5):
+        for col in range(1, ws.max_column + 1):
+            text = str(ws.cell(h_row, col).value or "").strip().lower()
+            if text:
+                headers[col] = text
+        if any("status" in t or "actual" in t for t in headers.values()):
+            break
+        headers.clear()
+
+    def _col_of(*keywords: str) -> int | None:
+        for kw in keywords:
+            if not kw:
+                continue
+            for col, text in headers.items():
+                if kw in text:
+                    return col
+        return None
+
+    columns = {
+        "actual": _col_of("actual"),
+        "status": _col_of("status"),
+        "evidence": _col_of(EVIDENCE_HEADER, "remark", "evidence", "screenshot", "screen shot"),
+        "date": _col_of("date"),
+        "tester": _col_of("tester"),
+    }
+
+    target_id = str(test_case_id).strip().casefold()
+    target_row = next(
+        (
+            r for r in range(1, ws.max_row + 1)
+            if str(ws.cell(r, 1).value or "").strip().casefold() == target_id
+        ),
+        None,
+    )
+    return target_row, columns
+
+
+def _resolve_latest_screenshot(
+    test_case_id: str, shot_paths: Sequence[str] | None = None
+) -> str | None:
+    tc_id = str(test_case_id).strip()
+    candidates = list(shot_paths or []) or list(_LAST_SAVED_SHOTS.get(tc_id, []))
+    valid = [str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()]
+
+    if not valid:
+        tc_folder = Path(SCREENSHOT_DIR).resolve() / tc_id
+        if tc_folder.is_dir():
+            pngs = sorted(tc_folder.glob("*.png"), key=lambda item: item.stat().st_mtime)
+            valid = [str(p.resolve()) for p in pngs]
+
+    if not valid:
+        return None
+    fail_shots = [p for p in valid if "_FAIL.png" in p]
+    return fail_shots[-1] if fail_shots else valid[-1]
+
+
+def check_excel_ready(test_case_id: str) -> None:
+    excel_path, sheet_name = _active_excel_and_sheet()
+    print(f"Checking Excel: {excel_path} [Sheet: {sheet_name}] for {test_case_id}")
+    wb = openpyxl.load_workbook(excel_path)
+    ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+    row, columns = _find_row_and_columns(ws, test_case_id)
+    if row is None:
+        raise SetupError(
+            f"{test_case_id} not found in column A of sheet '{ws.title}' in {excel_path}"
+        )
+    missing = [k for k, v in columns.items() if v is None]
+    print(f"Row {row} found in '{ws.title}'. Missing columns: {missing or 'none'}")
+    try:
+        with open(excel_path, "ab"):
+            pass
+    except PermissionError as exc:
+        raise SetupError("Close the Excel file first, then run again.") from exc
+
+
+def write_result(
+    test_case_id: str,
+    actual: str,
+    status: str,
+    shot_paths: Sequence[str] | None = None,
+) -> None:
+    excel_path, sheet_name = _active_excel_and_sheet()
+    wb = openpyxl.load_workbook(excel_path)
+    ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+    row, columns = _find_row_and_columns(ws, test_case_id)
+    if row is None:
+        print(f"[!] Warning: Row for {test_case_id} not found in sheet '{ws.title}'")
+        return
+
+    shot_file = _resolve_latest_screenshot(test_case_id, shot_paths)
+    target_link = os.path.abspath(shot_file) if shot_file else EVIDENCE_LINK
+    display_text = os.path.basename(shot_file) if shot_file else "Evidence Doc"
+
+    values = {
+        "actual": actual,
+        "status": status,
+        "evidence": display_text,
+        "date": datetime.now().strftime("%d-%b-%Y"),
+        "tester": os.getenv("TESTER_NAME") or TESTER_NAME,
+    }
+    for key, col in columns.items():
+        if col:
+            ws.cell(row, col).value = values[key]
+
+    if columns["evidence"] and target_link:
+        cell = ws.cell(row, columns["evidence"])
+        cell.value = display_text
+        cell.hyperlink = target_link
+        cell.style = "Hyperlink"
+
+    wb.save(excel_path)
+    print(f"Saved to: {os.path.abspath(excel_path)}  (sheet '{ws.title}', row {row})")
+
+
+# =============================================================================
+# 4. Unified Test Runner (called by every wfXXX_*.py script)
+# =============================================================================
+
+def _parse_docstring(doc: str | None, fallback_title: str) -> tuple[str, str]:
+    lines = [line.strip() for line in (doc or "").strip().splitlines() if line.strip()]
+    if not lines:
+        return fallback_title, fallback_title
+    first = lines[0]
+    if first.upper().startswith("WF-TC") and ":" in first:
+        title = first.split(":", 1)[1].strip()
+    elif first.upper().startswith("WF-TC") and len(lines) > 1:
+        parts = first.split(None, 1)
+        title = parts[1].strip() if len(parts) > 1 else lines[1]
+    else:
+        title = first
+    return title, "\n".join(lines)
+
+
+def _run_scenarios(
+    session: WorkflowSession,
+    driver: WebDriver,
+    reporter: AllureReporter,
+    test_case_id: str,
+    scenarios: Sequence[tuple[str, Callable[[WorkflowSession], tuple[bool, str]]]],
+    shot_paths: list[str],
+    failed_shots: list[str],
+) -> tuple[str, str, str, BaseException | None]:
+    results: list[tuple[str, bool, str]] = []
+    status = "failed"
+    last_error: BaseException | None = None
+
+    for label, scenario_fn in scenarios:
+        slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_") or "step"
+        ok = False
+        msg = ""
+        try:
+            with reporter.step(label):
+                ok, msg = scenario_fn(session)
+                if not ok:
+                    raise AssertionError(msg)
+            shot_file = save_shot(driver, test_case_id, slug, "PASS", reporter)
+            shot_paths.append(shot_file)
+        except (WorkflowConfigError, BlockedTest):
+            raise
+        except (SetupError, LoginError) as setup_exc:
+            msg = str(setup_exc)
+            shown = session.cases.popup_text()
+            if shown and shown.lower() not in msg.lower():
+                msg += f" - page said: {shown}"
+            shot_file = save_shot(driver, test_case_id, slug, "FAIL", reporter)
+            shot_paths.append(shot_file)
+            failed_shots.append(shot_file)
+            attach_failure_diagnostics(driver, slug, traceback.format_exc(), reporter)
+            raise SetupError(f"{label}: {msg}") from setup_exc
+        except AssertionError as assert_exc:
+            last_error = assert_exc
+            ok, msg = False, str(assert_exc)
+            shown = session.cases.popup_text()
+            if shown and shown.lower() not in msg.lower():
+                msg += f" - page said: {shown}"
+            shot_file = save_shot(driver, test_case_id, slug, "FAIL", reporter)
+            shot_paths.append(shot_file)
+            failed_shots.append(shot_file)
+            attach_failure_diagnostics(driver, slug, traceback.format_exc(), reporter)
+        except Exception as exc:
+            last_error = exc
+            status = "broken"
+            ok, msg = False, short(exc)
+            shown = session.cases.popup_text()
+            if shown and shown.lower() not in msg.lower():
+                msg += f" - page said: {shown}"
+            shot_file = save_shot(driver, test_case_id, slug, "FAIL", reporter)
+            shot_paths.append(shot_file)
+            failed_shots.append(shot_file)
+            attach_failure_diagnostics(driver, slug, traceback.format_exc(), reporter)
+
+        print(f"{label:28} -> {'PASS' if ok else 'FAIL'} ({msg})")
+        results.append((label, ok, msg))
+
+    if results and all(ok for _, ok, _ in results):
+        status = "passed"
+        excel_status = "Pass"
+    else:
+        excel_status = "Fail"
+        if status != "broken":
+            status = "failed"
+
+    if len(results) == 1:
+        actual = results[0][2]
+    else:
+        actual = ". ".join(
+            f"{lbl}: {'OK' if ok else 'FAILED'} - {msg}" for lbl, ok, msg in results
+        )
+    return status, excel_status, actual, last_error
+
+
+def run_workflow_test(
+    test_case_id: str,
+    test_fn: Callable[[WorkflowSession], str] | Sequence[tuple[str, Callable[[WorkflowSession], tuple[bool, str]]]],
+    route: str = cfg.ROUTE_INBOX,
+    doc: str | None = None,
+    feature: str | None = None,
+    required_env: Sequence[tuple[str, str]] = (),
+    required_roles: Sequence[str] = (),
+    auto_login_role: str | None = None,
+) -> None:
+    """Execute a Workflow test (single callable or multi-scenario list) with POM, Allure, and Excel reporting."""
+    os.chdir(WORKFLOW_DIR)
+    os.environ["SHEET_NAME"] = SHEET_NAME
+
+    fallback_doc = test_fn.__doc__ if callable(test_fn) else None
+    title, description = _parse_docstring(doc or fallback_doc, test_case_id)
+    page_link = route_url(route) if BASE_URL else ""
+    reporter = create_allure_reporter()
+    reporter.start_test(test_case_id, title, feature or title, description, page_link)
+
+    driver: WebDriver | None = None
+    session: WorkflowSession | None = None
+    status = "failed"
+    excel_status = "Fail"
+    actual = ""
+    shot_paths: list[str] = []
+    failed_shots: list[str] = []
+    error: BaseException | None = None
+
+    try:
+        # 1. Pre-validate environment, role credentials, and Excel row BEFORE launching Chrome
+        if required_env or required_roles:
+            with reporter.step("Validate required Workflow configuration & accounts"):
+                for role_key in required_roles:
+                    get_profile(role_key)
+                for var_name, hint in required_env:
+                    require_env(var_name, hint)
+
+        with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
+            check_excel_ready(test_case_id)
+
+        # 2. Launch browser
+        with reporter.step("Launch Chrome WebDriver"):
+            driver, wait = start_browser()
+
+        session = WorkflowSession(driver, wait, reporter)
+        if auto_login_role:
+            session.login_as_role(auto_login_role)
+
+        # 3. Execute single test function or multi-scenario sequence
+        if callable(test_fn):
+            actual = test_fn(session)
+            status = "passed"
+            excel_status = "Pass"
+            with reporter.step("Capture passing screenshot evidence"):
+                shot_paths.append(save_shot(driver, test_case_id, "workflow", "PASS", reporter))
+        else:
+            status, excel_status, actual, error = _run_scenarios(
+                session, driver, reporter, test_case_id, test_fn, shot_paths, failed_shots
+            )
+
+    except (WorkflowConfigError, BlockedTest) as exc:
+        error = exc
+        status = "skipped"
+        excel_status = "Blocked"
+        actual = f"Blocked - {exc}"
+        if driver:
+            try:
+                shot_paths.append(save_shot(driver, test_case_id, "workflow", "BLOCKED", reporter))
+            except Exception:
+                pass
+        reporter.attach_text(actual, "Execution prerequisite")
+
+    except (SetupError, LoginError, SystemExit) as exc:
+        error = exc
+        status = "broken"
+        excel_status = "Fail"
+        actual = f"Setup failed - {short(exc)}"
+        if driver and not failed_shots:
+            try:
+                shot_file = save_shot(driver, test_case_id, "setup", "FAIL", reporter)
+                failed_shots.append(shot_file)
+            except Exception:
+                pass
+        attach_failure_diagnostics(driver, "setup", traceback.format_exc(), reporter)
+
+    except Exception as exc:
+        error = exc
+        actual = short(exc)
+        status = "failed" if isinstance(exc, AssertionError) else "broken"
+        excel_status = "Fail"
+        if driver:
+            try:
+                shot_file = save_shot(driver, test_case_id, "workflow", "FAIL", reporter)
+                failed_shots.append(shot_file)
+            except Exception:
+                pass
+        attach_failure_diagnostics(driver, "workflow", traceback.format_exc(), reporter)
+
+    finally:
+        if session is not None:
+            session.run_cleanups()
+        if driver:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        try:
+            with reporter.step(f"Write '{excel_status}' result to Excel"):
+                chosen_shots = failed_shots if failed_shots else shot_paths
+                write_result(test_case_id, actual, excel_status, shot_paths=chosen_shots)
+        except Exception as excel_error:
+            print(f"[!] Excel update failed: {excel_error}", flush=True)
+            reporter.attach_text(
+                f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
+                "Excel reporting error",
+            )
+            if status == "passed":
+                status = "broken"
+                actual += f" | Excel reporting failed: {excel_error}"
+
+        reporter.finish(status, actual, error)
+
+    print(f"\n{test_case_id}: {excel_status} - {actual}")
+    if status in ("failed", "broken"):
+        raise SystemExit(1)
+    if status == "skipped":
+        raise SystemExit(2)

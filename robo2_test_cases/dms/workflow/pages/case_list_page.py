@@ -1,0 +1,506 @@
+"""Page Object for Workflow case queue screens (Inbox, Draft, Query, At Risk, Overdue, Unclaimed, Participated)."""
+from __future__ import annotations
+
+from typing import Sequence
+
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.remote.webelement import WebElement
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select, WebDriverWait
+
+from .base_page import BasePage, SetupError
+
+
+class CaseListPage(BasePage):
+    """Encapsulates DataTable search, filtering, selection, priority, reminder, claim/unclaim, and bulk actions."""
+
+    TABLE_SELECTORS = (
+        "table.dataTable",
+        ".dataTables_wrapper table",
+        "table.table",
+        "main table",
+        "table",
+    )
+    TABLE_HEADER_LOCATOR = (By.CSS_SELECTOR, "thead th")
+    TABLE_ROW_LOCATOR = (By.CSS_SELECTOR, "tbody tr")
+    EMPTY_ROW_CELL_SELECTOR = "td.dataTables_empty"
+
+    SEARCH_INPUT_SELECTORS = (
+        "input.search_in_table",
+        "input[placeholder*='Type and press enter' i]",
+        ".dataTables_filter input",
+        "input[type='search']",
+    )
+    FILTER_TOGGLE_LOCATOR = (
+        By.CSS_SELECTOR,
+        "#filterToggle a, #filterToggle, .filter-toggler a, .filter-toggler",
+    )
+    FILTER_PANEL_LOCATOR = (By.CSS_SELECTOR, "#filterActionItems")
+
+    ROW_CHECKBOX_SELECTOR = "input[type='checkbox']"
+    SELECT_ALL_CHECKBOX_SELECTOR = "thead input[type='checkbox'], input#select_all, input[name='select_all']"
+    PRIORITY_CONTROL_SELECTOR = (
+        "[title*='Priority' i], [data-original-title*='Priority' i], "
+        "a[class*='priority' i], button[class*='priority' i], i[class*='star' i], input[type='checkbox'][class*='priority' i]"
+    )
+    THREE_DOT_SELECTOR = ".dropdown-toggle, [data-toggle='dropdown'], .three-dot, i[class*='more' i]"
+    PREVIEW_MODAL_LOCATOR = (
+        By.CSS_SELECTOR,
+        ".modal.show, .modal.in, #preview_modal, #eform_preview_modal",
+    )
+    REMINDER_MODAL_LOCATOR = (
+        By.CSS_SELECTOR,
+        ".modal.show, .modal.in, #reminder_modal, #set_reminder_modal",
+    )
+
+    # ------------------------------------------------------------------
+    # Navigation & Table Inspection
+    # ------------------------------------------------------------------
+
+    def open_queue(self, base_url: str, route: str) -> None:
+        base = base_url.rstrip("/")
+        path = route if route.startswith("/") else f"/{route}"
+        self.open_url(f"{base}{path}")
+        self.assert_accessible()
+        self.wait_for_table_ready()
+
+    def _find_table(self) -> WebElement | None:
+        for css in self.TABLE_SELECTORS:
+            visible = self.visible_elements(By.CSS_SELECTOR, css)
+            if visible:
+                return visible[0]
+        return None
+
+    def wait_for_table_ready(self, timeout: int = 15) -> WebElement:
+        self.wait_for_ajax_idle(timeout=timeout)
+        try:
+            table = WebDriverWait(self.driver, timeout).until(lambda _d: self._find_table())
+            return table
+        except TimeoutException as exc:
+            raise SetupError("Case list table did not become visible on the page.") from exc
+
+    def get_headers(self) -> list[str]:
+        table = self.wait_for_table_ready()
+        return [
+            th.text.strip()
+            for th in table.find_elements(*self.TABLE_HEADER_LOCATOR)
+            if th.is_displayed()
+        ]
+
+    def _non_empty_rows(self) -> list[WebElement]:
+        table = self._find_table()
+        if table is None:
+            return []
+        rows: list[WebElement] = []
+        for tr in table.find_elements(*self.TABLE_ROW_LOCATOR):
+            try:
+                if not tr.is_displayed():
+                    continue
+                if tr.find_elements(By.CSS_SELECTOR, self.EMPTY_ROW_CELL_SELECTOR):
+                    continue
+                txt = tr.text.strip()
+                if txt and "no matching records" not in txt.casefold() and "no data available" not in txt.casefold():
+                    rows.append(tr)
+            except StaleElementReferenceException:
+                continue
+        return rows
+
+    def row_count(self) -> int:
+        self.wait_for_ajax_idle()
+        return len(self._non_empty_rows())
+
+    def get_visible_rows(self) -> list[dict[str, str]]:
+        table = self.wait_for_table_ready()
+        headers = [th.text.strip() or f"col_{idx}" for idx, th in enumerate(table.find_elements(*self.TABLE_HEADER_LOCATOR))]
+        result: list[dict[str, str]] = []
+        for tr in self._non_empty_rows():
+            cells = tr.find_elements(By.TAG_NAME, "td")
+            row_dict = {}
+            for idx, cell in enumerate(cells):
+                key = headers[idx] if idx < len(headers) else f"col_{idx}"
+                row_dict[key] = cell.text.strip()
+            result.append(row_dict)
+        return result
+
+    def assert_has_rows(self, context: str = "") -> int:
+        count = self.row_count()
+        if count <= 0:
+            label = f" ({context})" if context else ""
+            raise AssertionError(f"Expected at least one case row{label}, but the table is empty.")
+        return count
+
+    def find_row(self, identifier: str) -> WebElement | None:
+        target = str(identifier).strip().casefold()
+        for tr in self._non_empty_rows():
+            try:
+                if target in tr.text.casefold():
+                    return tr
+            except StaleElementReferenceException:
+                continue
+        return None
+
+    def find_first_row(self) -> WebElement:
+        rows = self._non_empty_rows()
+        if not rows:
+            raise SetupError("No application rows are currently visible in the table.")
+        return rows[0]
+
+    def assert_app_visible(self, app_id: str, timeout: int = 10) -> None:
+        try:
+            WebDriverWait(self.driver, timeout).until(lambda _d: self.find_row(app_id) is not None)
+        except TimeoutException as exc:
+            raise AssertionError(f"Expected application '{app_id}' in list, but it was not found.") from exc
+
+    def assert_app_not_visible(self, app_id: str, timeout: int = 10) -> None:
+        try:
+            WebDriverWait(self.driver, timeout).until(lambda _d: self.find_row(app_id) is None)
+        except TimeoutException as exc:
+            raise AssertionError(f"Application '{app_id}' is still visible in list, expected it removed.") from exc
+
+    def discover_row_values(self, columns: Sequence[str]) -> dict[str, str]:
+        """Read sample field values from the first visible row for data-driven search tests."""
+        rows = self.get_visible_rows()
+        if not rows:
+            return {}
+        first = rows[0]
+        discovered: dict[str, str] = {}
+        for col in columns:
+            wanted = self.normalize(col)
+            for hdr, val in first.items():
+                if wanted and (wanted == self.normalize(hdr) or wanted in self.normalize(hdr)) and val:
+                    discovered[col] = val
+                    break
+        return discovered
+
+    # ------------------------------------------------------------------
+    # Search & Filters
+    # ------------------------------------------------------------------
+
+    def _search_box(self) -> WebElement:
+        for css in self.SEARCH_INPUT_SELECTORS:
+            found = self.visible_elements(By.CSS_SELECTOR, css)
+            if found:
+                return found[0]
+        raise LookupError("Search input box was not found on the case list page.")
+
+    def search(self, term: str) -> None:
+        box = self._search_box()
+        self.safe_send_keys(box, term, clear=True)
+        box.send_keys(Keys.ENTER)
+        self.wait_for_ajax_idle()
+
+    def clear_search(self) -> None:
+        box = self._search_box()
+        self.safe_send_keys(box, "", clear=True)
+        box.send_keys(Keys.ENTER)
+        self.wait_for_ajax_idle()
+
+    def assert_search_results_contain(self, term: str) -> int:
+        rows = self._non_empty_rows()
+        if not rows:
+            raise AssertionError(f"Search for '{term}' returned zero rows.")
+        needle = term.strip().casefold()
+        for idx, tr in enumerate(rows, start=1):
+            if needle not in tr.text.casefold():
+                raise AssertionError(f"Row {idx} did not match search term '{term}': {tr.text}")
+        return len(rows)
+
+    def open_filter_panel(self) -> None:
+        panels = self.visible_elements(*self.FILTER_PANEL_LOCATOR)
+        if panels:
+            return
+        toggles = self.visible_elements(*self.FILTER_TOGGLE_LOCATOR)
+        if toggles:
+            self.click(toggles[0])
+            self.wait_for_ajax_idle(timeout=5)
+
+    def _apply_filter_value(self, label_candidates: Sequence[str], value: str) -> str:
+        self.open_filter_panel()
+        panel = self.visible_elements(*self.FILTER_PANEL_LOCATOR)
+        root = panel[0] if panel else None
+
+        for label in label_candidates:
+            field = self.find_field(label, root=root)
+            if field is not None:
+                if field.tag_name.lower() == "select" and field.is_displayed():
+                    select = Select(field)
+                    for opt in select.options:
+                        if value.casefold() in opt.text.casefold():
+                            select.select_by_visible_text(opt.text)
+                            self.wait_for_ajax_idle()
+                            return opt.text.strip()
+                else:
+                    chosen = self.select_option(label, value, root=root)
+                    self.wait_for_ajax_idle()
+                    return chosen
+
+        # Fallback: inspect visible bootstrap-select / select2 / select controls near the top toolbar
+        for select_el in self.driver.find_elements(By.CSS_SELECTOR, "select"):
+            try:
+                opts = [o for o in select_el.find_elements(By.TAG_NAME, "option") if o.text.strip()]
+                matched = [o for o in opts if value.casefold() in o.text.casefold()]
+                if matched:
+                    if select_el.is_displayed():
+                        Select(select_el).select_by_visible_text(matched[0].text)
+                        self.wait_for_ajax_idle()
+                        return matched[0].text.strip()
+                    sel_id = select_el.get_attribute("id")
+                    if sel_id:
+                        data_btns = self.visible_elements(By.CSS_SELECTOR, f"button[data-id='{sel_id}']")
+                        if data_btns:
+                            return self.pick_bootstrap_select(sel_id, value)
+            except StaleElementReferenceException:
+                continue
+
+        raise SetupError(f"Could not locate filter control for {list(label_candidates)} with value '{value}'.")
+
+    def filter_by_process(self, process_name: str) -> str:
+        chosen = self._apply_filter_value(("Process", "Process Name"), process_name)
+        self.wait_for_ajax_idle()
+        return chosen
+
+    def filter_by_priority(self, priority_value: str = "Priority") -> str:
+        chosen = self._apply_filter_value(("Priority",), priority_value)
+        self.wait_for_ajax_idle()
+        return chosen
+
+    def filter_by_reminder(self, reminder_value: str = "Reminder") -> str:
+        chosen = self._apply_filter_value(("Reminder",), reminder_value)
+        self.wait_for_ajax_idle()
+        return chosen
+
+    def filter_by_status(self, status: str) -> str:
+        chosen = self._apply_filter_value(("Status",), status)
+        self.wait_for_ajax_idle()
+        return chosen
+
+    def filter_by_initiator(self, initiator: str) -> str:
+        chosen = self._apply_filter_value(("Initiator", "Sent By", "Send By"), initiator)
+        self.wait_for_ajax_idle()
+        return chosen
+
+    # ------------------------------------------------------------------
+    # Row Selection & Opening
+    # ------------------------------------------------------------------
+
+    def _resolve_row(self, identifier: str | None) -> WebElement:
+        if identifier:
+            row = self.find_row(identifier)
+            if row is None:
+                raise SetupError(f"Application row '{identifier}' was not found in the table.")
+            return row
+        return self.find_first_row()
+
+    def select_row(self, identifier: str | None = None) -> WebElement:
+        row = self._resolve_row(identifier)
+        boxes = row.find_elements(By.CSS_SELECTOR, self.ROW_CHECKBOX_SELECTOR)
+        if boxes:
+            box = boxes[0]
+            if not box.is_selected():
+                self.click(box)
+        else:
+            self.click(row)
+        return row
+
+    def select_rows(self, identifiers: Sequence[str]) -> list[WebElement]:
+        return [self.select_row(ident) for ident in identifiers]
+
+    def select_all_rows(self) -> None:
+        boxes = self.visible_elements(By.CSS_SELECTOR, self.SELECT_ALL_CHECKBOX_SELECTOR)
+        if boxes:
+            if not boxes[0].is_selected():
+                self.click(boxes[0])
+            return
+        for row in self._non_empty_rows():
+            row_boxes = row.find_elements(By.CSS_SELECTOR, self.ROW_CHECKBOX_SELECTOR)
+            if row_boxes and not row_boxes[0].is_selected():
+                self.click(row_boxes[0])
+
+    def double_click_row(self, identifier: str | None = None) -> None:
+        row = self._resolve_row(identifier)
+        self.double_click(row)
+        self.wait_for_page_load()
+        self.wait_for_ajax_idle()
+
+    def open_application(self, identifier: str | None = None, via: str = "double_click") -> None:
+        if via == "button":
+            self.select_row(identifier)
+            self.click_label("Open Application")
+            self.wait_for_page_load()
+            self.wait_for_ajax_idle()
+        else:
+            self.double_click_row(identifier)
+
+    def edit_draft(self, identifier: str | None = None, via: str = "double_click") -> None:
+        if via == "button":
+            self.select_row(identifier)
+            self.click_label("Edit")
+            self.wait_for_page_load()
+            self.wait_for_ajax_idle()
+        else:
+            self.double_click_row(identifier)
+
+    def open_summary(self, identifier: str | None = None, via: str = "app_id") -> None:
+        row = self._resolve_row(identifier)
+        if via == "button":
+            self.select_row(identifier)
+            btn = self.find_by_label("Application Summary") or self.find_by_label("Summary")
+            if btn is None:
+                raise LookupError("Could not find 'Application Summary' or 'Summary' button.")
+            self.click(btn)
+        else:
+            links = [el for el in row.find_elements(By.CSS_SELECTOR, "a") if el.is_displayed() and el.text.strip()]
+            if links:
+                self.click(links[0])
+            else:
+                self.select_row(identifier)
+                btn = self.find_by_label("Application Summary") or self.find_by_label("Summary")
+                if btn is None:
+                    raise LookupError("No App ID link or Summary button found for the row.")
+                self.click(btn)
+        self.wait_for_page_load()
+        self.wait_for_ajax_idle()
+
+    # ------------------------------------------------------------------
+    # Priority, Reminder, Reuse, Draft Delete, Claim/Unclaim, Bulk Submit
+    # ------------------------------------------------------------------
+
+    def is_row_priority(self, identifier: str) -> bool:
+        row = self._resolve_row(identifier)
+        controls = row.find_elements(By.CSS_SELECTOR, self.PRIORITY_CONTROL_SELECTOR)
+        for ctrl in controls:
+            cls = (ctrl.get_attribute("class") or "").lower()
+            checked = ctrl.get_attribute("checked")
+            title = (ctrl.get_attribute("title") or ctrl.get_attribute("data-original-title") or "").lower()
+            if checked or "active" in cls or "marked" in cls or "text-warning" in cls or "fa-star" in cls and "fa-star-o" not in cls:
+                return True
+            if "unmark" in title or "remove priority" in title:
+                return True
+        return False
+
+    def toggle_priority(self, identifier: str, mark: bool) -> tuple[bool, str]:
+        row = self._resolve_row(identifier)
+        currently_marked = self.is_row_priority(identifier)
+        if currently_marked == mark:
+            return True, f"Priority already {'marked' if mark else 'unmarked'} for '{identifier}'."
+
+        controls = [c for c in row.find_elements(By.CSS_SELECTOR, self.PRIORITY_CONTROL_SELECTOR) if c.is_displayed()]
+        if not controls:
+            self.select_row(identifier)
+            target = self.find_by_label("Mark as Priority")
+            if target is None:
+                raise LookupError("Could not locate 'Mark as Priority' control.")
+            controls = [target]
+
+        def _act():
+            self.click(controls[0])
+
+        try:
+            ok, msg = self.message_after(_act, timeout=10)
+            return ok, msg
+        except TimeoutException:
+            self.wait_for_ajax_idle()
+            return self.is_row_priority(identifier) == mark, "Priority state toggled."
+
+    def _open_row_three_dots(self, row: WebElement) -> None:
+        dots = [el for el in row.find_elements(By.CSS_SELECTOR, self.THREE_DOT_SELECTOR) if el.is_displayed()]
+        if not dots:
+            dots = self.visible_elements(By.CSS_SELECTOR, "#three-dot > li.dropdown > a, .dropdown-toggle")
+        if not dots:
+            raise LookupError("Could not locate 3-dot action menu.")
+        self.click(dots[0])
+        self.wait_for_ajax_idle(timeout=3)
+
+    def set_reminder(self, identifier: str, reminder_datetime: str) -> tuple[bool, str]:
+        self.select_row(identifier)
+        self.click_label("Set Reminder")
+        modal = WebDriverWait(self.driver, 10).until(
+            lambda _d: (self.visible_elements(*self.REMINDER_MODAL_LOCATOR) or [None])[0]
+        )
+        inputs = [
+            inp for inp in modal.find_elements(By.CSS_SELECTOR, "input:not([type='hidden']), textarea")
+            if inp.is_displayed() and inp.is_enabled()
+        ]
+        if not inputs:
+            raise SetupError("Reminder modal did not expose a visible date/time input.")
+        self.safe_send_keys(inputs[0], reminder_datetime, clear=True)
+        inputs[0].send_keys(Keys.TAB)
+
+        def _save():
+            save_btn = (
+                self.find_by_label("Save", root=modal)
+                or self.find_by_label("Set Reminder", root=modal)
+                or self.find_by_label("Submit", root=modal)
+            )
+            if save_btn is None:
+                raise LookupError("Save button not found in Reminder modal.")
+            self.click(save_btn)
+
+        return self.message_after(_save)
+
+    def delete_reminder(self, identifier: str) -> tuple[bool, str]:
+        row = self._resolve_row(identifier)
+        self.select_row(identifier)
+        self._open_row_three_dots(row)
+
+        def _delete():
+            delete_item = (
+                self.find_by_label("Delete Reminder")
+                or self.find_by_label("Remove Reminder")
+                or self.find_by_label("Delete")
+            )
+            if delete_item is None:
+                raise LookupError("Delete Reminder option not found in 3-dot menu.")
+            self.click(delete_item)
+            self.confirm_any(("yes", "ok", "delete", "confirm"))
+
+        return self.message_after(_delete)
+
+    def click_eform_reuse(self, identifier: str | None = None) -> None:
+        if identifier:
+            self.select_row(identifier)
+        self.click_label("eForm Reuse")
+        self.wait_for_page_load()
+        self.wait_for_ajax_idle()
+
+    def delete_selected_drafts(self) -> tuple[bool, str]:
+        def _delete():
+            self.click_label("Delete")
+            if not self.confirm_any(("yes", "ok", "delete", "confirm")):
+                self.accept_browser_alert(timeout=2)
+
+        return self.message_after(_delete)
+
+    def claim_application(self, identifier: str | None = None) -> tuple[bool, str]:
+        def _claim():
+            self.double_click_row(identifier)
+            self.confirm_any(("yes", "ok", "claim", "confirm"))
+
+        return self.message_after(_claim)
+
+    def unclaim_application(self, identifier: str) -> tuple[bool, str]:
+        self.select_row(identifier)
+
+        def _unclaim():
+            self.click_label("Unclaim")
+            self.confirm_any(("yes", "ok", "unclaim", "confirm"))
+
+        return self.message_after(_unclaim)
+
+    def preview_application(self, identifier: str | None = None) -> str:
+        self.select_row(identifier)
+        self.click_label("Preview")
+        modal = WebDriverWait(self.driver, 10).until(
+            lambda _d: (self.visible_elements(*self.PREVIEW_MODAL_LOCATOR) or [None])[0]
+        )
+        self.wait_for_ajax_idle()
+        return modal.text.strip()
+
+    def bulk_submit_selected(self) -> tuple[bool, str]:
+        def _bulk():
+            self.click_label("Bulk Submission")
+            self.confirm_any(("yes", "ok", "submit", "confirm"))
+
+        return self.message_after(_bulk, timeout=30)

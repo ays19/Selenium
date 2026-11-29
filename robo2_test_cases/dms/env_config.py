@@ -1,4 +1,4 @@
-"""Shared environment, credential, and path loader for DMS, Report, and Configurable suites."""
+"""Shared environment, credential, and path loader for DMS, Report, Configurable, and Workflow suites."""
 from __future__ import annotations
 
 from dataclasses import dataclass
