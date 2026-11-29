@@ -328,6 +328,9 @@ class CaseFormPage(BasePage):
     def has_recheck_button(self) -> bool:
         return bool(self.visible_elements(*self.RECHECK_BTN_LOCATOR)) or self.find_by_label("Recheck") is not None
 
+    def has_reject_button(self) -> bool:
+        return bool(self.visible_elements(*self.REJECT_BTN_LOCATOR)) or self.find_by_label("Reject") is not None
+
     def _submit_action_and_wait(
         self,
         btn: WebElement,

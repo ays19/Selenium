@@ -673,6 +673,11 @@ MODULES = {
                 "workflow/wf186_application_recheck_notification.py",
                 "Application Mail/System Notification (Recheck Application)",
             ),
+            (
+                "WF-TC187",
+                "workflow/wf187_application_reject_notification.py",
+                "Application Mail/System Notification (Reject Application)",
+            ),
         ],
     },
     "Report": {
