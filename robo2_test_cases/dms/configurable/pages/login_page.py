@@ -92,8 +92,17 @@ class LoginPage(BasePage):
             ) from exc
 
     def login_expect_error(
-        self, base_url: str, username: str, password: str, expected_substring: str
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        expected_substring: str | tuple[str, ...] | list[str],
     ) -> str:
+        expected_list = (
+            [expected_substring]
+            if isinstance(expected_substring, str)
+            else list(expected_substring)
+        )
         self.open_login(base_url)
         self.submit_credentials(username, password)
         last_error = ""
@@ -108,14 +117,19 @@ class LoginPage(BasePage):
             if combined:
                 if len(combined) >= len(last_error):
                     last_error = combined
-                if expected_substring.casefold() in combined.casefold():
+                if any(exp.casefold() in combined.casefold() for exp in expected_list):
                     return combined
             time.sleep(0.25)
 
         error_text = last_error or self.read_error_text()
-        if expected_substring.casefold() not in error_text.casefold():
+        if not any(exp.casefold() in error_text.casefold() for exp in expected_list):
+            expected_desc = (
+                f"'{expected_list[0]}'"
+                if len(expected_list) == 1
+                else " or ".join(f"'{exp}'" for exp in expected_list)
+            )
             raise AssertionError(
-                f"Expected login error containing '{expected_substring}', "
+                f"Expected login error containing {expected_desc}, "
                 f"but got: '{error_text[:300]}' (URL: {self.driver.current_url})"
             )
         return error_text
