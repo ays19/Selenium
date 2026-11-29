@@ -80,6 +80,11 @@ try:
 except ValueError:
     DEFAULT_TIMEOUT = 15
 
+try:
+    EMAIL_WAIT_TIMEOUT: int = int(env_str("WORKFLOW_EMAIL_TIMEOUT", default="62"))
+except ValueError:
+    EMAIL_WAIT_TIMEOUT = 62
+
 # Shared directories
 SCREENSHOT_DIR: Path = resolve_dir(
     "SCREENSHOT_DIR", "screenshots", base_dir=PROJECT_ROOT, create=True
@@ -99,14 +104,14 @@ ALLURE_RESULTS_DIR: Path = resolve_dir(
 )
 
 # Application routes
-ROUTE_NEW_CASE: str = "/workflow/case/new_case/"
+ROUTE_NEW_CASE: str = "/workflow/case/new_case"
 ROUTE_INBOX: str = "/workflow/case/inbox/"
-ROUTE_DRAFT: str = "/workflow/case/draft/"
+ROUTE_DRAFT: str = "/workflow/case/draft"
 ROUTE_QUERY: str = "/workflow/case/query/"
 ROUTE_AT_RISK: str = "/workflow/case/risk/"
 ROUTE_OVERDUE: str = "/workflow/case/overdue/"
-ROUTE_UNCLAIMED: str = "/workflow/case/non_claimed/"
-ROUTE_PARTICIPATED: str = "/workflow/case/participated/"
+ROUTE_UNCLAIMED: str = "/workflow/case/non_claimed"
+ROUTE_PARTICIPATED: str = "/workflow/case/participated"
 
 
 def route_url(route: str) -> str:
@@ -187,7 +192,7 @@ def imap_settings() -> dict[str, object] | None:
     """Return optional IMAP email verification settings, or None if unconfigured."""
     host = env_str("WORKFLOW_IMAP_HOST")
     user = env_str("WORKFLOW_IMAP_USER")
-    password = env_secret("WORKFLOW_IMAP_PASSWORD")
+    password = env_secret("WORKFLOW_IMAP_PASSWORD").replace(" ", "")
     if not (host and user and password):
         return None
     port_raw = env_str("WORKFLOW_IMAP_PORT", default="993")
@@ -203,6 +208,22 @@ def imap_settings() -> dict[str, object] | None:
         "password": password,
         "folder": folder,
     }
+
+
+def email_settings() -> dict[str, object] | None:
+    """Return configured email verification settings (Outlook desktop or IMAP), or None."""
+    backend = env_str("WORKFLOW_EMAIL_BACKEND").lower()
+    outlook_account = env_str("WORKFLOW_OUTLOOK_ACCOUNT")
+    if backend == "outlook" or (not backend and outlook_account):
+        return {
+            "backend": "outlook",
+            "account": outlook_account or env_str("WORKFLOW_IMAP_USER"),
+        }
+
+    imap_cfg = imap_settings()
+    if imap_cfg:
+        return {"backend": "imap", **imap_cfg}
+    return None
 
 
 def is_headless() -> bool:

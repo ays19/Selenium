@@ -99,7 +99,7 @@ class WorkflowSession:
         self.form = CaseFormPage(driver, wait)
         self.summary = CaseSummaryPage(driver, wait)
         self.notifications = NotificationPage(driver, wait)
-        self.email_checker = EmailNotificationChecker(cfg.imap_settings())
+        self.email_checker = EmailNotificationChecker(cfg.email_settings())
         self.global_search = GlobalSearchPage(driver, wait)
 
         self._logged_in = False
@@ -232,21 +232,24 @@ class WorkflowSession:
         keywords: Sequence[str],
         require_email: bool = False,
         timeout: int = 25,
+        email_timeout: int | None = None,
     ) -> str:
         """Verify system bell notification and, if configured/required, IMAP email notification."""
         with self.step(f"Verify system notification for {list(keywords)}"):
             sys_msg = self.notifications.wait_for_notification(keywords, timeout=timeout)
 
+        mail_wait = email_timeout if email_timeout is not None else cfg.EMAIL_WAIT_TIMEOUT
         email_note = "Email check skipped (IMAP not configured)."
         if self.email_checker.is_configured():
-            with self.step(f"Verify email notification for {list(keywords)}"):
-                ok_mail, mail_msg = self.email_checker.wait_for_email(keywords, timeout=timeout)
+            with self.step(f"Verify email notification for {list(keywords)} (wait up to {mail_wait}s)"):
+                ok_mail, mail_msg = self.email_checker.wait_for_email(keywords, timeout=mail_wait)
                 if not ok_mail:
                     raise AssertionError(mail_msg)
                 email_note = mail_msg
         elif require_email:
             raise BlockedTest(
-                "WORKFLOW_IMAP_HOST / WORKFLOW_IMAP_USER / WORKFLOW_IMAP_PASSWORD must be configured to verify email delivery."
+                "Configure WORKFLOW_EMAIL_BACKEND=outlook (with WORKFLOW_OUTLOOK_ACCOUNT) "
+                "or WORKFLOW_IMAP_* in dms/.env to verify email delivery."
             )
 
         return f"System notification verified ('{sys_msg}'). {email_note}"

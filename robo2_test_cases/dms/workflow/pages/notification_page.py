@@ -1,10 +1,12 @@
-"""Page Object for Workflow system notifications & optional IMAP email verification (WF-TC185-193, WF-TC204-205)."""
+"""Page Object for Workflow system notifications & email verification (WF-TC185-193, WF-TC204-205)."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import base64
 import email
 from email.header import decode_header
 import imaplib
+import json
+import subprocess
 import time
 from typing import Sequence
 
@@ -19,15 +21,18 @@ class NotificationPage(BasePage):
     """Encapsulates top-bar system notification bell and notification list checks."""
 
     BELL_SELECTORS = (
-        "a[href*='notification' i]",
         "#notification_bell",
+        "a[href*='notification' i]",
         "#notificationDropdown",
         ".notification-bell",
         "li.dropdown a i.fa-bell",
         "a[title*='Notification' i]",
         "[aria-label*='Notification' i]",
     )
+    NOTIFICATION_BAR_LOCATOR = (By.ID, "notification_bar")
     NOTIFICATION_ITEM_SELECTORS = (
+        "#notification_bar a[data-id]",
+        "#notification_bar .list-group a",
         ".notification-list li",
         ".notification-item",
         "#notification_list li",
@@ -38,11 +43,19 @@ class NotificationPage(BasePage):
     )
 
     def open_notifications(self) -> None:
+        if self.visible_elements(*self.NOTIFICATION_BAR_LOCATOR):
+            return
         for css in self.BELL_SELECTORS:
             elems = self.visible_elements(By.CSS_SELECTOR, css)
             if elems:
                 self.click(elems[0])
                 self.wait_for_ajax_idle(timeout=5)
+                try:
+                    WebDriverWait(self.driver, 5).until(
+                        lambda _d: bool(self.visible_elements(*self.NOTIFICATION_BAR_LOCATOR))
+                    )
+                except TimeoutException:
+                    pass
                 return
         raise LookupError("Could not locate system notification bell icon in navbar.")
 
@@ -108,15 +121,72 @@ class NotificationPage(BasePage):
 
 
 class EmailNotificationChecker:
-    """Optional IMAP email verification helper for Workflow mail notification tests."""
+    """Email verification helper supporting local Windows Outlook desktop and IMAP."""
+
+    _OUTLOOK_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$account = __ACCOUNT_JSON__ | ConvertFrom-Json
+$keywords = @(__KEYWORDS_JSON__ | ConvertFrom-Json)
+$ol = New-Object -ComObject Outlook.Application
+$ns = $ol.GetNamespace('MAPI')
+try { $ns.SendAndReceive($false) } catch {}
+$store = $null
+if ($account) {
+    $store = $ns.Stores | Where-Object { $_.DisplayName -ieq $account } | Select-Object -First 1
+}
+if (-not $store) {
+    $store = $ns.DefaultStore
+}
+$accountName = if ($store) { [string]$store.DisplayName } else { [string]$account }
+foreach ($fid in @(6, 23)) {
+    try {
+        $folder = $store.GetDefaultFolder($fid)
+    } catch {
+        continue
+    }
+    if (-not $folder) { continue }
+    $items = $folder.Items
+    $items.Sort('[ReceivedTime]', $true)
+    $limit = [Math]::Min(25, $items.Count)
+    for ($i = 1; $i -le $limit; $i++) {
+        $it = $items.Item($i)
+        if (-not $it) { continue }
+        $subj = [string]$it.Subject
+        $body = [string]$it.Body
+        $hay = ($subj + "`n" + $body).ToLowerInvariant()
+        $matched = $true
+        foreach ($kw in $keywords) {
+            if (-not $hay.Contains($kw.ToLowerInvariant())) {
+                $matched = $false
+                break
+            }
+        }
+        if ($matched) {
+            @{
+                found = $true
+                folder = [string]$folder.Name
+                account = $accountName
+                subject = $subj
+                received = ([string]$it.ReceivedTime)
+            } | ConvertTo-Json -Compress
+            exit 0
+        }
+    }
+}
+@{ found = $false; account = $accountName } | ConvertTo-Json -Compress
+"""
 
     def __init__(self, settings: dict[str, object] | None):
         self.settings = settings
 
     def is_configured(self) -> bool:
+        if not self.settings:
+            return False
+        backend = str(self.settings.get("backend") or "imap").lower()
+        if backend == "outlook":
+            return True
         return bool(
-            self.settings
-            and self.settings.get("host")
+            self.settings.get("host")
             and self.settings.get("user")
             and self.settings.get("password")
         )
@@ -151,36 +221,110 @@ class EmailNotificationChecker:
                 chunks.append(payload.decode(charset, errors="replace"))
         return "\n".join(chunks)
 
+    def _check_outlook_once(self, wanted: list[str]) -> dict[str, object]:
+        account = str((self.settings or {}).get("account") or "")
+        def _ps_json(val: object) -> str:
+            raw = json.dumps(val).replace("'", "''")
+            return f"'{raw}'"
+
+        script = (
+            self._OUTLOOK_SCRIPT
+            .replace("__ACCOUNT_JSON__", _ps_json(account))
+            .replace("__KEYWORDS_JSON__", _ps_json(wanted))
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(err or f"PowerShell exited with code {proc.returncode}")
+        output = (proc.stdout or "").strip().splitlines()
+        if not output:
+            return {"found": False}
+        return json.loads(output[-1])
+
+    def _poll_outlook(
+        self,
+        wanted: list[str],
+        timeout: int,
+        poll_interval: int,
+    ) -> tuple[bool, str]:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                res = self._check_outlook_once(wanted)
+                if res.get("found"):
+                    folder = res.get("folder") or "Inbox"
+                    account = res.get("account") or "Outlook"
+                    subject = res.get("subject") or ""
+                    return (
+                        True,
+                        f"Outlook email found in '{folder}' ({account}) with subject '{subject}'.",
+                    )
+            except Exception as exc:
+                if time.monotonic() >= deadline:
+                    return False, f"Outlook check failed: {exc}"
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, f"No Outlook email matching {wanted} received within {timeout}s."
+            time.sleep(min(poll_interval, remaining))
+
     def wait_for_email(
         self,
         keywords: Sequence[str],
         since_minutes: int = 15,
-        timeout: int = 30,
+        timeout: int = 62,
+        poll_interval: int = 5,
     ) -> tuple[bool, str]:
-        """Search recent IMAP mailbox messages for all `keywords`."""
+        """Poll recent mailbox messages (Windows Outlook desktop or IMAP) for all `keywords`."""
         if not self.is_configured():
-            return False, "IMAP email verification is not configured (set WORKFLOW_IMAP_* in .env)."
+            return False, "Email verification is not configured (set WORKFLOW_EMAIL_BACKEND=outlook or WORKFLOW_IMAP_* in .env)."
+
+        wanted = [k.strip().casefold() for k in keywords if k and k.strip()]
+        if not wanted:
+            return False, "At least one keyword is required to match an email."
+
+        backend = str(self.settings.get("backend") or "imap").lower()
+        if backend == "outlook":
+            return self._poll_outlook(wanted, timeout=timeout, poll_interval=poll_interval)
 
         host = str(self.settings["host"])
         port = int(self.settings.get("port", 993))
         user = str(self.settings["user"])
-        password = str(self.settings["password"])
+        password = str(self.settings["password"]).replace(" ", "")
         folder = str(self.settings.get("folder", "INBOX"))
-        wanted = [k.strip().casefold() for k in keywords if k and k.strip()]
 
-        since_date = (datetime.now() - timedelta(days=1 if since_minutes > 720 else 0)).strftime("%d-%b-%Y")
+        folders_to_check = [folder]
+        if host.lower() == "imap.gmail.com" and folder.upper() == "INBOX":
+            folders_to_check.append('"[Gmail]/Spam"')
+
         deadline = time.monotonic() + timeout
 
         while True:
             try:
                 with imaplib.IMAP4_SSL(host, port) as client:
                     client.login(user, password)
-                    client.select(folder, readonly=True)
-                    status, data = client.search(None, "SINCE", since_date)
-                    if status == "OK" and data and data[0]:
-                        msg_ids = data[0].split()[-25:]
-                        for msg_id in reversed(msg_ids):
-                            res, msg_data = client.fetch(msg_id, "(RFC822)")
+                    for target_folder in folders_to_check:
+                        status, count_data = client.select(target_folder, readonly=True)
+                        if status != "OK" or not count_data or not count_data[0]:
+                            continue
+                        try:
+                            total = int(count_data[0])
+                        except (TypeError, ValueError):
+                            continue
+                        if total <= 0:
+                            continue
+
+                        oldest = max(1, total - 24)
+                        for seq_num in range(total, oldest - 1, -1):
+                            res, msg_data = client.fetch(str(seq_num), "(RFC822)")
                             if res != "OK" or not msg_data:
                                 continue
                             raw_bytes = next(
@@ -194,11 +338,12 @@ class EmailNotificationChecker:
                             body = self._extract_body(parsed)
                             haystack = f"{subject}\n{body}".casefold()
                             if all(kw in haystack for kw in wanted):
-                                return True, f"Email found with subject '{subject}'."
+                                return True, f"Email found in {target_folder} with subject '{subject}'."
             except Exception as exc:
                 if time.monotonic() >= deadline:
                     return False, f"IMAP check failed: {exc}"
 
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return False, f"No email matching {list(keywords)} received within {timeout}s."
-            time.sleep(3)
+            time.sleep(min(poll_interval, remaining))

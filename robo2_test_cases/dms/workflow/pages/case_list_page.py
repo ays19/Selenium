@@ -17,12 +17,14 @@ class CaseListPage(BasePage):
     """Encapsulates DataTable search, filtering, selection, priority, reminder, claim/unclaim, and bulk actions."""
 
     TABLE_SELECTORS = (
+        ".dataTables_scrollBody table",
         "table.dataTable",
         ".dataTables_wrapper table",
         "table.table",
         "main table",
         "table",
     )
+    SCROLL_HEAD_HEADER_LOCATOR = (By.CSS_SELECTOR, ".dataTables_scrollHead thead th")
     TABLE_HEADER_LOCATOR = (By.CSS_SELECTOR, "thead th")
     TABLE_ROW_LOCATOR = (By.CSS_SELECTOR, "tbody tr")
     EMPTY_ROW_CELL_SELECTOR = "td.dataTables_empty"
@@ -69,8 +71,13 @@ class CaseListPage(BasePage):
     def _find_table(self) -> WebElement | None:
         for css in self.TABLE_SELECTORS:
             visible = self.visible_elements(By.CSS_SELECTOR, css)
-            if visible:
-                return visible[0]
+            for tbl in visible:
+                in_scroll_head = self.driver.execute_script(
+                    "return Boolean(arguments[0].closest('.dataTables_scrollHead'));",
+                    tbl,
+                )
+                if not in_scroll_head:
+                    return tbl
         return None
 
     def wait_for_table_ready(self, timeout: int = 15) -> WebElement:
@@ -83,6 +90,13 @@ class CaseListPage(BasePage):
 
     def get_headers(self) -> list[str]:
         table = self.wait_for_table_ready()
+        scroll_headers = [
+            th.text.strip()
+            for th in self.visible_elements(*self.SCROLL_HEAD_HEADER_LOCATOR)
+            if th.text.strip()
+        ]
+        if scroll_headers:
+            return scroll_headers
         return [
             th.text.strip()
             for th in table.find_elements(*self.TABLE_HEADER_LOCATOR)

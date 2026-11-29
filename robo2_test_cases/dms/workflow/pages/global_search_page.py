@@ -14,6 +14,7 @@ class GlobalSearchPage(BasePage):
     """Encapsulates opening Global Search, searching by App ID/eForm field, and clicking 'Workflow'."""
 
     SEARCH_TRIGGER_SELECTORS = (
+        "#search_icon",
         "#global_search_btn",
         "a[data-target='#search_modal']",
         "button[data-target='#search_modal']",
@@ -21,6 +22,7 @@ class GlobalSearchPage(BasePage):
         "i.fa-search",
         ".global-search-icon",
     )
+    WORKFLOW_TAB_BUTTON_LOCATOR = (By.CSS_SELECTOR, "button.tab-btn[title='WORKFLOW']")
     SEARCH_INPUT_SELECTORS = (
         "#search_text",
         "#global_search_input",
@@ -58,7 +60,8 @@ class GlobalSearchPage(BasePage):
         box.send_keys(Keys.ENTER)
         self.wait_for_ajax_idle()
 
-        wf_btn = self.find_by_label("Workflow")
+        tab_btns = self.visible_elements(*self.WORKFLOW_TAB_BUTTON_LOCATOR)
+        wf_btn = tab_btns[0] if tab_btns else self.find_by_label("Workflow")
         if wf_btn is not None:
             self.click(wf_btn)
             self.wait_for_ajax_idle()

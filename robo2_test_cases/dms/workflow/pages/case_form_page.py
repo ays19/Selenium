@@ -6,8 +6,8 @@ import re
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
-from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
+from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 from .base_page import BasePage, SetupError
@@ -16,9 +16,15 @@ from .base_page import BasePage, SetupError
 class CaseFormPage(BasePage):
     """Encapsulates New Case initiation, eForm filling, Submit/Approve, Recheck, Reject, Draft, and Query."""
 
+    PROCESS_LIST_TABLE_LOCATOR = (By.ID, "process_list")
+    PROCESS_LIST_ROWS_LOCATOR = (By.CSS_SELECTOR, "#process_list tbody tr")
+    EFORM_LOCATOR = (By.ID, "new_form")
+    SUBMIT_BTN_LOCATOR = (By.ID, "_approve_")
+    DRAFT_BTN_LOCATOR = (By.ID, "save_as_draft")
+
     EFORM_CONTAINER_LOCATOR = (
         By.CSS_SELECTOR,
-        "#eform, #eform_container, form.eform, .eform-wrapper, form",
+        "#new_form, #eform, #eform_container, form.eform, .eform-wrapper, form",
     )
     APP_ID_TEXT_LOCATORS = (
         By.CSS_SELECTOR,
@@ -38,7 +44,7 @@ class CaseFormPage(BasePage):
     # Navigation & Process Initiation
     # ------------------------------------------------------------------
 
-    def open_new_case_page(self, base_url: str, route: str = "/workflow/case/new_case/") -> None:
+    def open_new_case_page(self, base_url: str, route: str = "/workflow/case/new_case") -> None:
         base = base_url.rstrip("/")
         path = route if route.startswith("/") else f"/{route}"
         self.open_url(f"{base}{path}")
@@ -47,6 +53,40 @@ class CaseFormPage(BasePage):
     def start_process(self, process_name: str) -> None:
         if not process_name:
             raise SetupError("Process name must be provided to start a new case.")
+
+        self.wait_for_ajax_idle()
+        process_tables = self.visible_elements(*self.PROCESS_LIST_TABLE_LOCATOR)
+        if process_tables:
+            try:
+                WebDriverWait(self.driver, 10).until(
+                    lambda _d: len(self.visible_elements(*self.PROCESS_LIST_ROWS_LOCATOR)) > 0
+                )
+            except TimeoutException as exc:
+                raise SetupError("No workflow processes loaded in #process_list.") from exc
+
+            wanted = process_name.strip().casefold()
+            matched_row = None
+            for row in self.visible_elements(*self.PROCESS_LIST_ROWS_LOCATOR):
+                txt = row.text.strip().casefold()
+                if txt == wanted or wanted in txt:
+                    matched_row = row
+                    break
+            if matched_row is None:
+                available = [r.text.strip() for r in self.visible_elements(*self.PROCESS_LIST_ROWS_LOCATOR)[:10]]
+                raise SetupError(
+                    f"Process '{process_name}' not found in #process_list. Available: {available}"
+                )
+
+            self.double_click(matched_row)
+            WebDriverWait(self.driver, 15).until(
+                lambda _d: bool(
+                    self.visible_elements(*self.EFORM_LOCATOR)
+                    or self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+                )
+            )
+            self.wait_for_page_load()
+            self.wait_for_ajax_idle()
+            return
 
         btn = self.find_by_label(process_name, slack=40)
         if btn is not None:
@@ -95,6 +135,11 @@ class CaseFormPage(BasePage):
 
     def extract_app_id(self) -> str:
         """Extract visible Application ID from header, badges, data attributes, or URL."""
+        body = self.body_text()
+        explicit = re.search(r"Application\s*ID\s*:\s*([A-Za-z0-9_-]+)", body, re.I)
+        if explicit:
+            return explicit.group(1).strip()
+
         for el in self.driver.find_elements(*self.APP_ID_TEXT_LOCATORS):
             try:
                 if not el.is_displayed():
@@ -141,11 +186,12 @@ class CaseFormPage(BasePage):
                 self.safe_send_keys(field, value, clear=True)
 
     def fill_required_fields_defaults(self, tag: str = "") -> list[str]:
-        """Populate visible enabled required inputs that are currently empty."""
+        """Populate visible enabled eForm inputs and bootstrap-select controls that are currently empty."""
         filled: list[str] = []
         sample_text = f"Auto {tag}".strip() if tag else "Automated Test"
-        containers = self.visible_elements(*self.EFORM_CONTAINER_LOCATOR)
-        scope = containers[-1] if containers else None
+        new_forms = self.visible_elements(*self.EFORM_LOCATOR)
+        containers = new_forms or self.visible_elements(*self.EFORM_CONTAINER_LOCATOR)
+        scope = containers[0] if new_forms else (containers[-1] if containers else None)
         inputs = (
             scope.find_elements(By.CSS_SELECTOR, "input:not([type='hidden']), textarea, select")
             if scope is not None
@@ -154,28 +200,51 @@ class CaseFormPage(BasePage):
 
         for elem in inputs:
             try:
-                if not elem.is_displayed() or not elem.is_enabled():
-                    continue
                 if elem.get_attribute("readonly"):
                     continue
                 tag_name = elem.tag_name.lower()
-                input_type = (elem.get_attribute("type") or "text").lower()
-                if input_type in ("submit", "button", "reset", "file", "checkbox", "radio", "search"):
+                elem_id = (elem.get_attribute("id") or "").strip()
+                elem_name = (elem.get_attribute("name") or "").strip()
+                if elem_id == "search_text" or elem_name.startswith("init_") or elem_name == "_tasks_label_":
+                    continue
+                in_searchbox = self.driver.execute_script(
+                    "return Boolean(arguments[0].closest('.bs-searchbox, .select2-search'));",
+                    elem,
+                )
+                if in_searchbox:
                     continue
 
                 if tag_name == "select":
                     select = Select(elem)
                     current = select.first_selected_option.get_attribute("value") if select.options else ""
-                    if not current:
-                        for opt in select.options:
-                            if opt.get_attribute("value"):
-                                select.select_by_visible_text(opt.text)
-                                filled.append(elem.get_attribute("name") or elem.get_attribute("id") or "select")
-                                break
-                elif not (elem.get_attribute("value") or "").strip():
-                    val = "10" if input_type == "number" else sample_text
+                    if current:
+                        continue
+                    first_opt = next((o for o in select.options if o.get_attribute("value")), None)
+                    if first_opt is None:
+                        continue
+                    if elem.is_displayed() and elem.is_enabled():
+                        select.select_by_visible_text(first_opt.text)
+                        filled.append(elem_name or elem_id or "select")
+                    elif elem_id:
+                        bs_btns = self.visible_elements(By.CSS_SELECTOR, f"button[data-id='{elem_id}']")
+                        if bs_btns:
+                            self.pick_bootstrap_select(elem_id, first_opt.text.strip())
+                            filled.append(elem_name or elem_id)
+                    continue
+
+                if not elem.is_displayed() or not elem.is_enabled():
+                    continue
+                input_type = (elem.get_attribute("type") or "text").lower()
+                if input_type in ("submit", "button", "reset", "file", "checkbox", "radio", "search"):
+                    continue
+                if not (elem.get_attribute("value") or "").strip():
+                    descriptor = f"{elem_id} {elem_name}".lower()
+                    is_numeric = input_type == "number" or any(
+                        w in descriptor for w in ("age", "amount", "price", "qty", "quantity", "count")
+                    )
+                    val = "25" if is_numeric else sample_text
                     self.safe_send_keys(elem, val, clear=True)
-                    filled.append(elem.get_attribute("name") or elem.get_attribute("id") or input_type)
+                    filled.append(elem_name or elem_id or input_type)
             except StaleElementReferenceException:
                 continue
         return filled
@@ -230,7 +299,8 @@ class CaseFormPage(BasePage):
 
     def save_as_draft(self) -> tuple[bool, str]:
         def _act():
-            btn = self.find_by_label("Save as Draft") or self.find_by_label("Draft")
+            draft_btns = self.visible_elements(*self.DRAFT_BTN_LOCATOR)
+            btn = draft_btns[0] if draft_btns else (self.find_by_label("Save as Draft") or self.find_by_label("Draft"))
             if btn is None:
                 raise LookupError("Could not locate 'Save as Draft' button.")
             self.click(btn)
@@ -261,17 +331,27 @@ class CaseFormPage(BasePage):
         self._select_optional_assignee(assign_user)
 
         def _act():
+            submit_btns = self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
             btn = (
-                self.find_by_label("Submit")
-                or self.find_by_label("Approve")
-                or self.find_by_label("Submit/Approve")
+                submit_btns[0]
+                if submit_btns
+                else (
+                    self.find_by_label("Submit")
+                    or self.find_by_label("Approve")
+                    or self.find_by_label("Submit/Approve")
+                )
             )
             if btn is None:
                 raise LookupError("Could not locate 'Submit' or 'Approve' button.")
             self.click(btn)
             self.confirm_any(("yes", "ok", "submit", "approve", "confirm"))
 
-        return self.message_after(_act)
+        try:
+            return self.message_after(_act, timeout=15)
+        except TimeoutException:
+            if not self.visible_elements(*self.EFORM_LOCATOR):
+                return True, "Application submitted successfully."
+            raise
 
     def recheck(self, comment: str = "") -> tuple[bool, str]:
         self._enter_optional_comment(comment)

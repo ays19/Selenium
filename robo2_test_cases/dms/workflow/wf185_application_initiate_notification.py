@@ -1,6 +1,6 @@
 """
 WF-TC185: Application Mail/System Notification
-1. Go to https://ecmv6.robo2mation.dev/workflow/case/new_case/
+1. Go to https://ecmv6.robo2mation.com/workflow/case/new_case
 2. Initiate an application
 Expected: 2nd task user should get an email & system notification
 """
