@@ -12,45 +12,27 @@ FEATURE = "Application Mail/System Notification"
 
 
 def test_initiate_application_notification(session: c.WorkflowSession) -> str:
-    process_name = c.data.get_process_name("default")
-    if not process_name:
-        raise c.BlockedTest(
-            "Set WORKFLOW_PROCESS_DEFAULT in dms/.env (or DEFAULT_PROCESS_NAME in workflow_data.py)."
-        )
+    initiator = session.login_as_role("initiator")
+    baseline = session.snapshot_alert_baseline()
+    initiated = session.initiate_application()
+    keyword = initiated["app_id"] or initiated["process_name"]
 
-    initiator_user = session.login_as_role("initiator")
-    initiated = session.initiate_application(process_name=process_name)
-
-    second_user = session.login_as_role("approver")
-    keywords = [initiated["app_id"]] if initiated["app_id"] else [process_name]
-    notify_summary = session.verify_system_and_email_notification(
-        keywords=keywords,
-        require_email=c.cfg.require_email_check(),
-    )
-
-    app_label = f" (App ID: {initiated['app_id']})" if initiated["app_id"] else ""
+    approver = session.login_as_role("approver")
+    notify_summary = session.verify_new_notification(keyword, baseline)
     return (
-        f"Initiator '{initiator_user}' submitted '{process_name}'{app_label} "
-        f"({initiated['message']}). 2nd task user '{second_user}': {notify_summary}"
+        f"Initiator '{initiator}' submitted '{initiated['process_name']}' "
+        f"(App ID: {initiated['app_id']}) ({initiated['message']}). "
+        f"2nd task user '{approver}': {notify_summary}"
     )
 
 
-def main() -> None:
-    required_env = (
-        ()
-        if c.data.get_process_name("default")
-        else (("WORKFLOW_PROCESS_DEFAULT", "(name of an active multi-step workflow process)"),)
-    )
+if __name__ == "__main__":
     c.run_workflow_test(
         TEST_CASE_ID,
         test_initiate_application_notification,
         route=ROUTE,
         doc=__doc__,
         feature=FEATURE,
-        required_env=required_env,
         required_roles=("initiator", "approver"),
+        required_process_key="default",
     )
-
-
-if __name__ == "__main__":
-    main()

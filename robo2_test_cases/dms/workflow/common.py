@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import traceback
 from typing import Callable, Sequence
 
@@ -263,6 +264,110 @@ class WorkflowSession:
             )
 
         return f"System notification verified ('{sys_msg}'). {email_note}"
+
+    def snapshot_alert_baseline(self) -> dict[str, object]:
+        """Capture current notification IDs, timestamp, and actor so checks only match new alerts."""
+        return {
+            "notif_ids": self.notifications.snapshot_notification_ids(),
+            "epoch": time.time() - 5,
+            "actor": self.current_username,
+        }
+
+    def open_inbox_case_for_action(
+        self,
+        action: str,
+        process_key: str = "default",
+    ) -> tuple[str, dict[str, object]]:
+        """Open an Inbox application supporting `action` ('recheck'/'reject'), initiating one if needed."""
+        action_key = action.strip().lower()
+        validators = {
+            "recheck": self.form.has_recheck_button,
+            "reject": self.form.has_reject_button,
+        }
+        has_action = validators.get(action_key)
+        if has_action is None:
+            raise ValueError(f"Unsupported inbox case action '{action}'.")
+
+        process_name = data.get_process_name(process_key).strip()
+        if not process_name:
+            raise BlockedTest(
+                f"Workflow process for '{process_key}' is not configured. "
+                f"Set WORKFLOW_PROCESS_{process_key.upper()} in dms/.env."
+            )
+
+        self.open_inbox()
+        row = self.cases.find_row(process_name)
+        if row is not None:
+            app_id = CaseFormPage.parse_app_id_from_text(row.text) or row.text.split()[0]
+            with self.step(f"Open application '{app_id}' from Inbox"):
+                self.cases.open_application(app_id, via="double_click")
+            if has_action():
+                return app_id, self.snapshot_alert_baseline()
+
+        initiated = self.as_role(
+            "initiator",
+            lambda: self.initiate_application(process_name=process_name),
+        )
+        app_id = initiated["app_id"]
+        self.open_inbox()
+        target = app_id or process_name
+        with self.step(f"Open newly initiated application '{target}' from Inbox"):
+            self.cases.open_application(target, via="double_click")
+            if not app_id:
+                app_id = self.form.extract_app_id()
+        if not has_action():
+            raise SetupError(
+                f"Opened application '{app_id}' in Inbox does not expose a '{action_key}' button."
+            )
+        return app_id, self.snapshot_alert_baseline()
+
+    def _run_case_action(self, title: str, fn: Callable[[], tuple[bool, str]], verb: str) -> str:
+        with self.step(title):
+            ok, message = fn()
+            if not ok:
+                raise AssertionError(f"Application {verb} failed: {message}")
+        return message
+
+    def recheck_open_case(self, app_id: str, tag: str = "WF") -> str:
+        comment = f"Automated recheck {data.unique_tag(tag)}"
+        return self._run_case_action(
+            f"Recheck application '{app_id}'",
+            lambda: self.form.recheck(comment=comment),
+            "recheck",
+        )
+
+    def reject_open_case(self, app_id: str, tag: str = "WF") -> str:
+        comment = f"Automated reject {data.unique_tag(tag)}"
+        return self._run_case_action(
+            f"Reject application '{app_id}'",
+            lambda: self.form.reject(comment=comment),
+            "rejection",
+        )
+
+    def verify_new_notification(
+        self,
+        keyword: str,
+        baseline: dict[str, object] | None = None,
+    ) -> str:
+        """Verify a newly arrived system & email notification using an optional pre-action baseline."""
+        ignore_ids = None
+        min_epoch = None
+        if baseline:
+            actor = str(baseline.get("actor") or "").strip().casefold()
+            if actor and actor == self.current_username.strip().casefold():
+                raw_ids = baseline.get("notif_ids")
+                if isinstance(raw_ids, set):
+                    ignore_ids = raw_ids
+            raw_epoch = baseline.get("epoch")
+            if isinstance(raw_epoch, (int, float)):
+                min_epoch = float(raw_epoch)
+
+        return self.verify_system_and_email_notification(
+            keywords=[keyword],
+            require_email=cfg.require_email_check(),
+            ignore_notification_ids=ignore_ids,
+            min_email_epoch=min_epoch,
+        )
 
 
 # =============================================================================
@@ -593,6 +698,7 @@ def run_workflow_test(
     feature: str | None = None,
     required_env: Sequence[tuple[str, str]] = (),
     required_roles: Sequence[str] = (),
+    required_process_key: str | None = None,
     auto_login_role: str | None = None,
 ) -> None:
     """Execute a Workflow test (single callable or multi-scenario list) with POM, Allure, and Excel reporting."""
@@ -616,10 +722,15 @@ def run_workflow_test(
 
     try:
         # 1. Pre-validate environment, role credentials, and Excel row BEFORE launching Chrome
-        if required_env or required_roles:
+        if required_env or required_roles or required_process_key:
             with reporter.step("Validate required Workflow configuration & accounts"):
                 for role_key in required_roles:
                     get_profile(role_key)
+                if required_process_key and not data.get_process_name(required_process_key):
+                    require_env(
+                        f"WORKFLOW_PROCESS_{required_process_key.upper()}",
+                        "(name of an active workflow process)",
+                    )
                 for var_name, hint in required_env:
                     require_env(var_name, hint)
 
