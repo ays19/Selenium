@@ -209,6 +209,10 @@ def is_headless() -> bool:
     return env_bool("WORKFLOW_HEADLESS", "HEADLESS", default=False)
 
 
+def require_email_check() -> bool:
+    return env_bool("WORKFLOW_REQUIRE_EMAIL", default=False)
+
+
 def require_env(name: str, hint: str = "") -> str:
     return _require_env(name, hint, env_file=ENV_FILE, error_cls=WorkflowConfigError)
 

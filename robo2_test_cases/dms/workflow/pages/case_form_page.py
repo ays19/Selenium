@@ -77,6 +77,22 @@ class CaseFormPage(BasePage):
     # Application ID & SLA Inspection
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def parse_app_id_from_text(text: str) -> str:
+        """Extract an application ID (e.g. APP-1234, #12345, or 4+ digit ID) from text."""
+        if not text:
+            return ""
+        for pattern in (
+            r"\bAPP[-_]?\d+\b",
+            r"(?:app(?:lication)?\s*(?:id|no\.?|number)?\s*[:#-]?\s*)(\d{3,})",
+            r"#(\d{3,})",
+            r"\b\d{4,}\b",
+        ):
+            match = re.search(pattern, text, re.I)
+            if match:
+                return match.group(1) if match.lastindex else match.group(0)
+        return ""
+
     def extract_app_id(self) -> str:
         """Extract visible Application ID from header, badges, data attributes, or URL."""
         for el in self.driver.find_elements(*self.APP_ID_TEXT_LOCATORS):

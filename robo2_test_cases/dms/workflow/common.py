@@ -188,6 +188,45 @@ class WorkflowSession:
         with self.step("Open New Case initiation page"):
             self.form.open_new_case_page(BASE_URL, cfg.ROUTE_NEW_CASE)
 
+    def initiate_application(
+        self,
+        process_key: str = "default",
+        process_name: str = "",
+        field_values: dict[str, str] | None = None,
+        comment: str = "",
+        assign_user: str | None = None,
+        tag: str = "",
+    ) -> dict[str, str]:
+        """Start, fill, and submit a new Workflow application and return its metadata."""
+        target_process = (process_name or data.get_process_name(process_key)).strip()
+        if not target_process:
+            raise BlockedTest(
+                f"Workflow process for '{process_key}' is not configured. "
+                "Set WORKFLOW_PROCESS_DEFAULT in dms/.env or DEFAULT_PROCESS_NAME in workflow_data.py."
+            )
+
+        self.open_new_case()
+        with self.step(f"Start new application for process '{target_process}'"):
+            self.form.start_process(target_process)
+            app_id = self.form.extract_app_id()
+
+        with self.step("Fill application eForm fields"):
+            if field_values:
+                self.form.fill_eform(field_values)
+            self.form.fill_required_fields_defaults(tag=tag or data.unique_tag())
+
+        with self.step("Submit application"):
+            ok, message = self.form.submit_or_approve(comment=comment, assign_user=assign_user)
+            if not ok:
+                raise AssertionError(f"Application submission failed: {message}")
+            app_id = app_id or self.form.parse_app_id_from_text(message) or self.form.extract_app_id()
+
+        return {
+            "process_name": target_process,
+            "app_id": app_id,
+            "message": message,
+        }
+
     def verify_system_and_email_notification(
         self,
         keywords: Sequence[str],
@@ -545,7 +584,7 @@ def run_workflow_test(
 ) -> None:
     """Execute a Workflow test (single callable or multi-scenario list) with POM, Allure, and Excel reporting."""
     os.chdir(WORKFLOW_DIR)
-    os.environ["SHEET_NAME"] = SHEET_NAME
+    os.environ.setdefault("SHEET_NAME", SHEET_NAME)
 
     fallback_doc = test_fn.__doc__ if callable(test_fn) else None
     title, description = _parse_docstring(doc or fallback_doc, test_case_id)

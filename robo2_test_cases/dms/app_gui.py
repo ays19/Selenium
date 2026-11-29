@@ -128,7 +128,7 @@ def run_as_worker():
             # Load suite-local override files and shared .env without overwriting GUI's EXCEL_PATH/SHEET_NAME
             env_candidates = []
             for base_dir in dict.fromkeys([APP_DIR / rel_parent, Path(script_dir)]):
-                for env_name in (".env.report", ".env.configurable", ".env"):
+                for env_name in (".env.report", ".env.configurable", ".env.workflow", ".env"):
                     env_file = base_dir / env_name
                     if env_file.is_file():
                         env_candidates.append(env_file)
@@ -662,7 +662,13 @@ MODULES = {
     },
     "Workflow": {
         "sheet_name": "Workflow",
-        "tests": [],
+        "tests": [
+            (
+                "WF-TC185",
+                "workflow/wf185_application_initiate_notification.py",
+                "Application Mail/System Notification (Initiate Application)",
+            ),
+        ],
     },
     "Report": {
         "sheet_name": "Report",
