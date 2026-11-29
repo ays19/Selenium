@@ -1,6 +1,6 @@
 """
 Robo2mation Test Automation Suite Desktop Client
-Supports Module Selection (ALL, DMS, Core, Workflow, Reports),
+Supports Module Selection (ALL, DMS, Core, Workflow, Reports, Configurable),
 High-DPI crystal-clear display, Live Execution Charts, and standalone PyInstaller compilation.
 """
 
@@ -1203,7 +1203,153 @@ MODULES = {
     },
     "Configurable": {
         "sheet_name": "Configurable",
-        "tests": [],
+        "tests": [
+            (
+                "CON-TC001",
+                "configurable/con001_admin_user_approval_requests.py",
+                "Admin - Users / User Approval Request",
+            ),
+            (
+                "CON-TC002",
+                "configurable/con002_maker_panels_visibility.py",
+                "User Maker - Users & User Approval Requests Panels Visibility",
+            ),
+            (
+                "CON-TC003",
+                "configurable/con003_maker_send_user_approval_request.py",
+                "User Maker - Send User Approval Request & Verify Activity Report",
+            ),
+            (
+                "CON-TC004",
+                "configurable/con004_maker_update_request_before_approval.py",
+                "User Maker - Send User Update Request Before Approval",
+            ),
+            (
+                "CON-TC005",
+                "configurable/con005_maker_update_after_approval.py",
+                "User Maker - Send User Update Request After Approval",
+            ),
+            (
+                "CON-TC006",
+                "configurable/con006_maker_users_table_controls.py",
+                "User Maker - Users List Sort, Search, Toggle & Download",
+            ),
+            (
+                "CON-TC007",
+                "configurable/con007_maker_users_row_options.py",
+                "User Maker - Users Row Selection Options",
+            ),
+            (
+                "CON-TC008",
+                "configurable/con008_maker_approval_table_controls.py",
+                "User Maker - User Approval Requests Sort, Search, Toggle, Filter & Download",
+            ),
+            (
+                "CON-TC009",
+                "configurable/con009_maker_approval_row_options.py",
+                "User Maker - User Approval Requests Row Options",
+            ),
+            (
+                "CON-TC010",
+                "configurable/con010_checker_panels_visibility.py",
+                "User Checker - Users & User Approval Requests Panels Visibility",
+            ),
+            (
+                "CON-TC011",
+                "configurable/con011_checker_approve_reject_requests.py",
+                "User Checker - Approve/Reject User Approval & Update Requests",
+            ),
+            (
+                "CON-TC012",
+                "configurable/con012_checker_approve_reject_before_approval.py",
+                "User Checker - Approve/Reject Request Before Approval",
+            ),
+            (
+                "CON-TC013",
+                "configurable/con013_checker_users_table_controls.py",
+                "User Checker - Users List Sort, Search, Toggle & Download",
+            ),
+            (
+                "CON-TC014",
+                "configurable/con014_checker_users_row_options.py",
+                "User Checker - Users Row Selection Options",
+            ),
+            (
+                "CON-TC015",
+                "configurable/con015_checker_approval_table_controls.py",
+                "User Checker - User Approval Requests Sort, Search, Toggle, Filter & Download",
+            ),
+            (
+                "CON-TC016",
+                "configurable/con016_checker_approval_row_options.py",
+                "User Checker - User Approval Requests Row Options & Mandatory Reject Comment",
+            ),
+            (
+                "CON-TC017",
+                "configurable/con017_approve_inactive_user.py",
+                "Approve User (Inactive Status)",
+            ),
+            (
+                "CON-TC018",
+                "configurable/con018_approve_blocked_user.py",
+                "Approve User (Blocked Status)",
+            ),
+            (
+                "CON-TC019",
+                "configurable/con019_rejected_user_behavior.py",
+                "Rejected User Behavior",
+            ),
+            (
+                "CON-TC020",
+                "configurable/con020_pending_user_update_request.py",
+                "Pending User Update Request",
+            ),
+            (
+                "CON-TC021",
+                "configurable/con021_approve_user_update_request.py",
+                "Approve User Update Request",
+            ),
+            (
+                "CON-TC022",
+                "configurable/con022_reject_user_update_request.py",
+                "Reject User Update Request",
+            ),
+            (
+                "CON-TC023",
+                "configurable/con023_maker_and_checker_permissions.py",
+                "User with both Maker & Checker Permissions",
+            ),
+            (
+                "CON-TC024",
+                "configurable/con024_lock_user_wrong_password.py",
+                "Lock User",
+            ),
+            (
+                "CON-TC025",
+                "configurable/con025_login_locked_user.py",
+                "Locked User",
+            ),
+            (
+                "CON-TC026",
+                "configurable/con026_login_inactive_user.py",
+                "Inactive User",
+            ),
+            (
+                "CON-TC027",
+                "configurable/con027_login_blocked_user.py",
+                "Blocked User",
+            ),
+            (
+                "CON-TC028",
+                "configurable/con028_login_closed_user.py",
+                "Closed User",
+            ),
+            (
+                "CON-TC029",
+                "configurable/con029_login_with_microsoft.py",
+                "Login with Microsoft",
+            ),
+        ],
     },
 }
 
@@ -1840,6 +1986,7 @@ class AutomationRunnerGUI(tk.Tk):
             ("Workflow", "Workflow"),
             ("DMS", "DMS"),
             ("Report", "Report"),
+            ("Configurable", "Configurable"),
         ]
 
         row_h = int(25 * s)

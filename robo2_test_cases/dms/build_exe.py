@@ -198,6 +198,10 @@ def build():
     if configurable_dir.exists():
         pyinstaller_cmd.append(f"--add-data={configurable_dir}{os.pathsep}configurable")
 
+    workflow_dir = ROOT / "workflow"
+    if workflow_dir.exists():
+        pyinstaller_cmd.append(f"--add-data={workflow_dir}{os.pathsep}workflow")
+
     assets_dir = ROOT / "assets"
     if assets_dir.exists():
         pyinstaller_cmd.append(f"--add-data={assets_dir}{os.pathsep}assets")
@@ -252,6 +256,14 @@ def build():
         shutil.copytree(
             configurable_dir,
             target_folder / "configurable",
+            ignore=shutil.ignore_patterns("__pycache__", "logs", "*.pyc", ".chrome_ms_sso_profile"),
+            dirs_exist_ok=True,
+        )
+
+    if workflow_dir.exists():
+        shutil.copytree(
+            workflow_dir,
+            target_folder / "workflow",
             ignore=shutil.ignore_patterns("__pycache__", "logs", "*.pyc"),
             dirs_exist_ok=True,
         )
