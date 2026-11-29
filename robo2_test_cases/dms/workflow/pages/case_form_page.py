@@ -330,28 +330,81 @@ class CaseFormPage(BasePage):
         self._enter_optional_comment(comment)
         self._select_optional_assignee(assign_user)
 
-        def _act():
-            submit_btns = self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
-            btn = (
-                submit_btns[0]
-                if submit_btns
-                else (
-                    self.find_by_label("Submit")
-                    or self.find_by_label("Approve")
-                    or self.find_by_label("Submit/Approve")
-                )
-            )
-            if btn is None:
-                raise LookupError("Could not locate 'Submit' or 'Approve' button.")
-            self.click(btn)
-            self.confirm_any(("yes", "ok", "submit", "approve", "confirm"))
-
+        had_new_form = bool(self.visible_elements(*self.EFORM_LOCATOR))
+        boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
         try:
-            return self.message_after(_act, timeout=15)
-        except TimeoutException:
-            if not self.visible_elements(*self.EFORM_LOCATOR):
+            self.driver.execute_script("""
+                sessionStorage.removeItem('__last_notify_msg');
+                sessionStorage.removeItem('__last_notify_type');
+                if (typeof window.notify === 'function' && !window.__notify_wrapped_wf) {
+                    var orig = window.__notify_orig || window.notify;
+                    window.__notify_orig = orig;
+                    window.notify = function(title, message, from, type) {
+                        var full = [title, message].filter(Boolean).join(' ').trim();
+                        if (full) {
+                            sessionStorage.setItem('__last_notify_msg', full);
+                            sessionStorage.setItem('__last_notify_type', String(type || '').toLowerCase());
+                        }
+                        return orig.apply(this, arguments);
+                    };
+                    window.__notify_wrapped_wf = true;
+                }
+            """)
+        except Exception:
+            pass
+
+        submit_btns = self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+        btn = (
+            submit_btns[0]
+            if submit_btns
+            else (
+                self.find_by_label("Submit")
+                or self.find_by_label("Approve")
+                or self.find_by_label("Submit/Approve")
+            )
+        )
+        if btn is None:
+            raise LookupError("Could not locate 'Submit' or 'Approve' button.")
+        self.click(btn)
+        self.confirm_any(("yes", "ok", "submit", "approve", "confirm"))
+
+        def _poll_submit(d):
+            for is_danger, is_success_cls, txt in self._visible_message_boxes(d):
+                if txt in boxes_before:
+                    continue
+                classified = self._classify_message(txt, is_danger=is_danger, is_success_cls=is_success_cls)
+                if classified is not None:
+                    return classified
+            try:
+                saved = d.execute_script("return sessionStorage.getItem('__last_notify_msg') || '';")
+                saved_type = (
+                    d.execute_script("return sessionStorage.getItem('__last_notify_type') || '';") or ""
+                ).lower()
+            except Exception:
+                saved, saved_type = "", ""
+            if saved:
+                classified = self._classify_message(
+                    saved,
+                    is_danger=saved_type in ("danger", "error", "warning"),
+                    is_success_cls=saved_type == "success",
+                )
+                if classified is not None:
+                    return classified
+            if had_new_form and not self.visible_elements(*self.EFORM_LOCATOR):
                 return True, "Application submitted successfully."
-            raise
+            return None
+
+        ok, message = WebDriverWait(self.driver, 15).until(_poll_submit)
+        try:
+            self.driver.execute_script(
+                "sessionStorage.removeItem('__last_notify_msg'); sessionStorage.removeItem('__last_notify_type');"
+            )
+        except Exception:
+            pass
+        self.dismiss_result_swal()
+        message = re.sub(r"<[^>]+>", " ", message)
+        message = re.sub(r"^[×x]?\s*close\s*", "", " ".join(message.split()), flags=re.I)
+        return ok, message
 
     def recheck(self, comment: str = "") -> tuple[bool, str]:
         self._enter_optional_comment(comment)

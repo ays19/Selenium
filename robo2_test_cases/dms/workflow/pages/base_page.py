@@ -146,12 +146,11 @@ class BasePage:
     def open_url(self, url: str) -> None:
         self.driver.get(url)
         self.wait_for_page_load()
-        self.wait_for_ajax_idle()
 
     def wait_for_page_load(self) -> None:
         self.wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
 
-    def wait_for_ajax_idle(self, timeout: int = 15) -> None:
+    def wait_for_ajax_idle(self, timeout: int = 8) -> None:
         """Wait until visible spinners, DataTables loaders, and jQuery AJAX calls finish."""
         def _is_idle(d: WebDriver) -> bool:
             if self.visible_elements(By.CSS_SELECTOR, self.LOADING_INDICATORS_SELECTOR):
@@ -206,7 +205,6 @@ class BasePage:
 
     def assert_accessible(self) -> None:
         self.wait_for_page_load()
-        self.wait_for_ajax_idle()
         low = self.body_text().casefold()
         for word in self.SERVER_ERROR_WORDS:
             if word in low:

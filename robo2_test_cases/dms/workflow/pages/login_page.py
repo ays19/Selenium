@@ -87,9 +87,6 @@ class LoginPage(BasePage):
                     f"Login as '{username}' failed. Check dms/.env. Page message: {popup}"
                 ) from exc
 
-            self.wait_for_page_load()
-            self.wait_for_ajax_idle()
-
     def logout(self) -> None:
         with self._step("Log out of current session"):
             self.driver.get(f"{self.base_url}{self.LOGOUT_ROUTE}")

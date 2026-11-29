@@ -6,6 +6,7 @@ import email
 from email.header import decode_header
 import imaplib
 import json
+import re
 import subprocess
 import time
 from typing import Sequence
@@ -125,6 +126,7 @@ class EmailNotificationChecker:
 
     _OUTLOOK_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $account = __ACCOUNT_JSON__ | ConvertFrom-Json
 $keywords = @(__KEYWORDS_JSON__ | ConvertFrom-Json)
 $ol = New-Object -ComObject Outlook.Application
@@ -135,42 +137,50 @@ if ($account) {
     $store = $ns.Stores | Where-Object { $_.DisplayName -ieq $account } | Select-Object -First 1
 }
 if (-not $store) {
-    $store = $ns.DefaultStore
+    try { $store = $ns.DefaultStore } catch {}
+}
+if (-not $store) {
+    try { $store = $ns.GetDefaultFolder(6).Store } catch {}
 }
 $accountName = if ($store) { [string]$store.DisplayName } else { [string]$account }
 foreach ($fid in @(6, 23)) {
     try {
-        $folder = $store.GetDefaultFolder($fid)
-    } catch {
-        continue
-    }
-    if (-not $folder) { continue }
-    $items = $folder.Items
-    $items.Sort('[ReceivedTime]', $true)
-    $limit = [Math]::Min(25, $items.Count)
-    for ($i = 1; $i -le $limit; $i++) {
-        $it = $items.Item($i)
-        if (-not $it) { continue }
-        $subj = [string]$it.Subject
-        $body = [string]$it.Body
-        $hay = ($subj + "`n" + $body).ToLowerInvariant()
-        $matched = $true
-        foreach ($kw in $keywords) {
-            if (-not $hay.Contains($kw.ToLowerInvariant())) {
-                $matched = $false
-                break
+        $folder = if ($store) { $store.GetDefaultFolder($fid) } else { $ns.GetDefaultFolder($fid) }
+        if (-not $folder) { continue }
+        $items = $folder.Items
+        if (-not $items -or $items.Count -le 0) { continue }
+        $items.Sort('[ReceivedTime]', $true)
+        $limit = [Math]::Min(25, $items.Count)
+        for ($i = 1; $i -le $limit; $i++) {
+            try {
+                $it = $items.Item($i)
+                if (-not $it) { continue }
+                $subj = [string]$it.Subject
+                $body = [string]$it.Body
+                $hay = ($subj + "`n" + $body).ToLowerInvariant()
+                $matched = $true
+                foreach ($kw in $keywords) {
+                    if (-not $hay.Contains($kw.ToLowerInvariant())) {
+                        $matched = $false
+                        break
+                    }
+                }
+                if ($matched) {
+                    @{
+                        found = $true
+                        folder = [string]$folder.Name
+                        account = $accountName
+                        subject = $subj
+                        received = ([string]$it.ReceivedTime)
+                    } | ConvertTo-Json -Compress
+                    exit 0
+                }
+            } catch {
+                continue
             }
         }
-        if ($matched) {
-            @{
-                found = $true
-                folder = [string]$folder.Name
-                account = $accountName
-                subject = $subj
-                received = ([string]$it.ReceivedTime)
-            } | ConvertTo-Json -Compress
-            exit 0
-        }
+    } catch {
+        continue
     }
 }
 @{ found = $false; account = $accountName } | ConvertTo-Json -Compress
@@ -221,6 +231,13 @@ foreach ($fid in @(6, 23)) {
                 chunks.append(payload.decode(charset, errors="replace"))
         return "\n".join(chunks)
 
+    @staticmethod
+    def _clean_ps_error(raw: str) -> str:
+        text = (raw or "").replace("#< CLIXML", "")
+        text = text.replace("_x000D__x000A_", " ")
+        text = re.sub(r"<[^>]+>", " ", text)
+        return " ".join(text.split())[:300]
+
     def _check_outlook_once(self, wanted: list[str]) -> dict[str, object]:
         account = str((self.settings or {}).get("account") or "")
         def _ps_json(val: object) -> str:
@@ -242,7 +259,7 @@ foreach ($fid in @(6, 23)) {
             timeout=25,
         )
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
+            err = self._clean_ps_error(proc.stderr or proc.stdout or "")
             raise RuntimeError(err or f"PowerShell exited with code {proc.returncode}")
         output = (proc.stdout or "").strip().splitlines()
         if not output:
