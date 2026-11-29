@@ -112,6 +112,8 @@ ROUTE_AT_RISK: str = "/workflow/case/risk/"
 ROUTE_OVERDUE: str = "/workflow/case/overdue/"
 ROUTE_UNCLAIMED: str = "/workflow/case/non_claimed"
 ROUTE_PARTICIPATED: str = "/workflow/case/participated"
+ROUTE_SELF_DELEGATION: str = "/delegate_user/"
+ROUTE_MANAGE_DELEGATION: str = "/workflow/manage_process/delegatee/"
 
 
 def route_url(route: str) -> str:

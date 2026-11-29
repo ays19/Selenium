@@ -49,16 +49,35 @@ class NotificationPage(BasePage):
             return
         for css in self.BELL_SELECTORS:
             elems = self.visible_elements(By.CSS_SELECTOR, css)
-            if elems:
-                self.click(elems[0])
-                self.wait_for_ajax_idle(timeout=5)
+            if not elems:
+                continue
+            bell = elems[0]
+            self.click(bell)
+            try:
+                WebDriverWait(self.driver, 2).until(
+                    lambda _d: bool(self.visible_elements(*self.NOTIFICATION_BAR_LOCATOR))
+                )
+            except TimeoutException:
+                self.driver.execute_script(
+                    "if (window.jQuery) { window.jQuery(arguments[0]).trigger('click'); } "
+                    "else { arguments[0].click(); }",
+                    bell,
+                )
                 try:
-                    WebDriverWait(self.driver, 5).until(
+                    WebDriverWait(self.driver, 3).until(
                         lambda _d: bool(self.visible_elements(*self.NOTIFICATION_BAR_LOCATOR))
                     )
                 except TimeoutException:
                     pass
-                return
+            try:
+                WebDriverWait(self.driver, 4).until(
+                    lambda _d: bool(
+                        self.visible_elements(By.CSS_SELECTOR, "#notification_bar a[data-id]")
+                    )
+                )
+            except TimeoutException:
+                pass
+            return
         raise LookupError("Could not locate system notification bell icon in navbar.")
 
     def snapshot_notification_ids(self) -> set[str]:

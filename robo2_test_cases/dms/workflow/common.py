@@ -43,6 +43,7 @@ from workflow.pages import (  # noqa: E402
     CaseFormPage,
     CaseListPage,
     CaseSummaryPage,
+    DelegationPage,
     EmailNotificationChecker,
     GlobalSearchPage,
     LoginError,
@@ -99,6 +100,7 @@ class WorkflowSession:
         self.cases = CaseListPage(driver, wait)
         self.form = CaseFormPage(driver, wait)
         self.summary = CaseSummaryPage(driver, wait)
+        self.delegation = DelegationPage(driver, wait)
         self.notifications = NotificationPage(driver, wait)
         self.email_checker = EmailNotificationChecker(cfg.email_settings())
         self.global_search = GlobalSearchPage(driver, wait)
@@ -121,7 +123,7 @@ class WorkflowSession:
             try:
                 fn()
             except Exception as exc:
-                print(f"   [Warning] Cleanup '{name}' failed: {exc}")
+                print(f"   [Warning] Cleanup '{name}' failed: {short(exc)}")
 
     def login_as_role(self, role_key: str) -> str:
         profile = get_profile(role_key)
@@ -188,6 +190,50 @@ class WorkflowSession:
     def open_new_case(self) -> None:
         with self.step("Open New Case initiation page"):
             self.form.open_new_case_page(BASE_URL, cfg.ROUTE_NEW_CASE)
+
+    def open_self_delegation(self) -> None:
+        with self.step("Open Manage Delegatee page"):
+            self.delegation.open_self_delegation(BASE_URL, cfg.ROUTE_SELF_DELEGATION)
+
+    def setup_temporary_delegation(
+        self,
+        delegator_role: str = "approver",
+        delegatee_role: str = "delegatee",
+    ) -> tuple[str, str]:
+        """Ensure an active self-delegation exists from `delegator_role` to `delegatee_role`, registering cleanup."""
+        delegator = get_profile(delegator_role).username
+        delegatee = get_profile(delegatee_role).username
+        if delegator.strip().casefold() == delegatee.strip().casefold():
+            raise BlockedTest(
+                "Delegatee user must differ from delegator user. "
+                "Set WORKFLOW_PROFILE_DELEGATEE_USERNAME and "
+                "WORKFLOW_PROFILE_DELEGATEE_PASSWORD in dms/.env."
+            )
+
+        self.login_as_role(delegator_role)
+        self.open_self_delegation()
+        if self.delegation.find_active_row(delegatee) is not None:
+            return delegator, delegatee
+        if self.delegation.find_active_row("") is not None:
+            raise SetupError(
+                f"User '{delegator}' already has an active delegation to another user; "
+                "revoke it before running delegation tests."
+            )
+
+        with self.step(f"Delegate '{delegator}' tasks to '{delegatee}'"):
+            ok, msg = self.delegation.add_self_delegatee(delegatee)
+            if not ok:
+                raise SetupError(f"Failed to assign delegatee '{delegatee}': {msg}")
+
+        def _cleanup() -> None:
+            self.login_as_role(delegator_role)
+            self.delegation.open_self_delegation(BASE_URL, cfg.ROUTE_SELF_DELEGATION)
+            revoked, revoke_msg = self.delegation.revoke_active_self_delegation(delegatee)
+            if not revoked:
+                raise RuntimeError(revoke_msg)
+
+        self.register_cleanup(f"revoke delegation {delegator} -> {delegatee}", _cleanup)
+        return delegator, delegatee
 
     def initiate_application(
         self,
@@ -504,7 +550,7 @@ def attach_failure_diagnostics(
 def short(error: BaseException) -> str:
     lines = str(error).splitlines()
     first = lines[0].strip()[:140] if lines else ""
-    if not first:
+    if not first or first.rstrip(":").lower() == "message":
         try:
             frames = [
                 f for f in traceback.extract_tb(error.__traceback__)

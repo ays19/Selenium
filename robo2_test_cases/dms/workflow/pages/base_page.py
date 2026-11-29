@@ -95,6 +95,8 @@ class BasePage:
         "escalated",
         "completed",
         "added",
+        "assigned",
+        "revoked",
         "removed",
         "downloaded",
     )

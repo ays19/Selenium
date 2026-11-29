@@ -688,6 +688,11 @@ MODULES = {
                 "workflow/wf189_application_query_answer_notification.py",
                 "Application Mail/System Notification (Query Answer to Application)",
             ),
+            (
+                "WF-TC190",
+                "workflow/wf190_application_delegated_notification.py",
+                "Application Mail/System Notification (Delegated User)",
+            ),
         ],
     },
     "Report": {
