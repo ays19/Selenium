@@ -88,13 +88,27 @@ class CaseFormPage(BasePage):
                     f"Process '{process_name}' not found in #process_list. Available: {available}"
                 )
 
-            self.double_click(matched_row)
-            WebDriverWait(self.driver, 15).until(
-                lambda _d: bool(
-                    self.visible_elements(*self.EFORM_LOCATOR)
-                    or self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+            cells = [td for td in matched_row.find_elements(By.TAG_NAME, "td") if td.is_displayed()]
+            self.double_click(cells[0] if cells else matched_row)
+            try:
+                WebDriverWait(self.driver, 6, poll_frequency=0.25).until(
+                    lambda _d: bool(
+                        self.visible_elements(*self.EFORM_LOCATOR)
+                        or self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+                    )
                 )
-            )
+            except TimeoutException:
+                # Fallback: trigger jQuery DataTables dblclick directly if native ActionChains missed
+                self.driver.execute_script(
+                    "if (window.jQuery) { window.jQuery(arguments[0]).trigger('dblclick'); }",
+                    matched_row,
+                )
+                WebDriverWait(self.driver, 12, poll_frequency=0.25).until(
+                    lambda _d: bool(
+                        self.visible_elements(*self.EFORM_LOCATOR)
+                        or self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+                    )
+                )
             self.wait_for_page_load()
             self.wait_for_ajax_idle()
             return

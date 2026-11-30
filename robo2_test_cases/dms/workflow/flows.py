@@ -875,3 +875,320 @@ class WorkflowFlowsMixin:
                 f"Application '{app_id}' still remained in Inbox after {max_approvals} approval steps."
             )
         return approvals, last_baseline
+
+    # ------------------------------------------------------------------
+    # Unclaimed Tasks Queue Flow (WF-TC192, WF-TC230..WF-TC233)
+    # ------------------------------------------------------------------
+
+    def ensure_temporary_unclaimed_assignments(
+        self,
+        process_name: str,
+        initiator_username: str,
+        assignee_usernames: Sequence[str],
+    ) -> dict[str, object]:
+        """Ensure `initiator_username` (start task) and `assignee_usernames` (assign_type=3 task) are assigned, with LIFO restore."""
+        self.login_as_role("approver")
+        self.open_inbox()  # ensures CSRF cookie & authenticated session on origin
+
+        info = self.driver.execute_async_script(
+            """
+            var procName = (arguments[0] || '').trim().toLowerCase();
+            var initUser = (arguments[1] || '').trim().toLowerCase();
+            var assignees = (arguments[2] || []).map(function(u){ return String(u || '').trim().toLowerCase(); });
+            var cb = arguments[arguments.length - 1];
+
+            function get(u) {
+                return new Promise(function(resolve, reject) {
+                    jQuery.getJSON(u, resolve).fail(function(x){ reject('GET ' + u + ' -> HTTP ' + x.status); });
+                });
+            }
+            function csrfToken() {
+                var m = document.cookie.match(/(?:^|;\\s*)csrftoken=([^;]+)/);
+                return m ? decodeURIComponent(m[1]) : '';
+            }
+            function patchTask(taskId, userIds) {
+                return new Promise(function(resolve, reject) {
+                    jQuery.ajax({
+                        type: 'PATCH',
+                        url: '/api/v1/workflow/task/' + taskId + '/',
+                        contentType: 'application/json',
+                        headers: {'X-CSRFToken': csrfToken()},
+                        data: JSON.stringify({user: userIds}),
+                        success: resolve,
+                        error: function(x){ reject('PATCH task ' + taskId + ' -> HTTP ' + x.status + ': ' + (x.responseText || '')); }
+                    });
+                });
+            }
+
+            Promise.all([
+                get('/api/v1/workflow/project/?limit=500'),
+                get('/api/v1/user/?limit=1000')
+            ]).then(function(pair) {
+                var projs = Array.isArray(pair[0]) ? pair[0] : (pair[0].results || pair[0].data || []);
+                var users = Array.isArray(pair[1]) ? pair[1] : (pair[1].results || pair[1].data || []);
+                var userIdByName = {};
+                users.forEach(function(u) {
+                    if (u && u.username) userIdByName[String(u.username).trim().toLowerCase()] = u.id;
+                });
+
+                var proc = projs.find(function(p) {
+                    return p && p.published && String(p.title || '').trim().toLowerCase() === procName;
+                });
+                if (!proc) {
+                    cb({ok: false, error: 'Published process not found: ' + procName});
+                    return;
+                }
+
+                var initId = userIdByName[initUser];
+                var assigneeIds = assignees.map(function(u){ return userIdByName[u]; }).filter(Boolean);
+                if (!initId) {
+                    cb({ok: false, error: 'Initiator user ID not found for: ' + initUser});
+                    return;
+                }
+                if (assigneeIds.length < assignees.length) {
+                    cb({ok: false, error: 'Not all assignee usernames resolved to user IDs: ' + JSON.stringify(assignees)});
+                    return;
+                }
+
+                get('/api/v1/workflow/task/?project_id=' + proc.id).then(function(tasks) {
+                    var startTask = (tasks || []).find(function(t){ return Boolean(t.start); });
+                    var unclaimedTask = (tasks || []).find(function(t){ return Number(t.assignment_type) === 3; });
+                    if (!startTask || !unclaimedTask) {
+                        cb({ok: false, error: 'Process "' + proc.title + '" does not have both a start task and a Self-Service (assignment_type=3) task.'});
+                        return;
+                    }
+
+                    var patched = [];
+                    var ops = [];
+
+                    var origStartUsers = (startTask.user || []).slice();
+                    if (origStartUsers.indexOf(initId) === -1) {
+                        var nextStart = origStartUsers.concat([initId]);
+                        patched.push({task_id: startTask.id, orig_users: origStartUsers});
+                        ops.push(patchTask(startTask.id, nextStart));
+                    }
+
+                    var origUnclaimedUsers = (unclaimedTask.user || []).slice();
+                    var nextUnclaimed = origUnclaimedUsers.slice();
+                    var changedUnclaimed = false;
+                    assigneeIds.forEach(function(uid) {
+                        if (nextUnclaimed.indexOf(uid) === -1) {
+                            nextUnclaimed.push(uid);
+                            changedUnclaimed = true;
+                        }
+                    });
+                    if (changedUnclaimed) {
+                        patched.push({task_id: unclaimedTask.id, orig_users: origUnclaimedUsers});
+                        ops.push(patchTask(unclaimedTask.id, nextUnclaimed));
+                    }
+
+                    Promise.all(ops).then(function() {
+                        cb({
+                            ok: true,
+                            project_id: proc.id,
+                            start_task_id: startTask.id,
+                            unclaimed_task_id: unclaimedTask.id,
+                            patched: patched
+                        });
+                    }).catch(function(err) {
+                        cb({ok: false, error: String(err)});
+                    });
+                }).catch(function(err) {
+                    cb({ok: false, error: String(err)});
+                });
+            }).catch(function(err) {
+                cb({ok: false, error: String(err)});
+            });
+            """,
+            process_name,
+            initiator_username,
+            list(assignee_usernames),
+        )
+
+        if not info or not info.get("ok"):
+            raise SetupError(
+                f"Could not prepare unclaimed task assignments for '{process_name}': "
+                f"{(info or {}).get('error', 'unknown error')}"
+            )
+
+        patched = info.get("patched") or []
+        if patched:
+            def _restore_tasks() -> None:
+                self.login_as_role("approver")
+                self.cases.open_queue(cfg.BASE_URL, cfg.ROUTE_INBOX)
+                res = self.driver.execute_async_script(
+                    """
+                    var patches = arguments[0] || [];
+                    var cb = arguments[arguments.length - 1];
+                    var m = document.cookie.match(/(?:^|;\\s*)csrftoken=([^;]+)/);
+                    var token = m ? decodeURIComponent(m[1]) : '';
+                    Promise.all(patches.map(function(item) {
+                        return new Promise(function(resolve, reject) {
+                            jQuery.ajax({
+                                type: 'PATCH',
+                                url: '/api/v1/workflow/task/' + item.task_id + '/',
+                                contentType: 'application/json',
+                                headers: {'X-CSRFToken': token},
+                                data: JSON.stringify({user: item.orig_users}),
+                                success: resolve,
+                                error: function(x){ reject('HTTP ' + x.status); }
+                            });
+                        });
+                    })).then(function(){ cb({ok: true}); }).catch(function(e){ cb({ok: false, error: String(e)}); });
+                    """,
+                    patched,
+                )
+                if not (res and res.get("ok")):
+                    raise RuntimeError(f"Failed restoring task assignments: {(res or {}).get('error')}")
+
+            self.register_cleanup(
+                f"restore original task assignees for '{process_name}'",
+                _restore_tasks,
+            )
+
+        return info
+
+    def _find_case_in_unclaimed(self, app_id: str, retry_timeout: float = 4.0) -> bool:
+        """Check current user's Unclaimed queue (/workflow/case/non_claimed) for `app_id`."""
+        def _lookup() -> bool:
+            self.open_unclaimed()
+            if self.cases.find_row(app_id) is not None:
+                return True
+            if self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    return False
+                return self.cases.find_row(app_id) is not None
+            return False
+
+        if _lookup():
+            return True
+        if retry_timeout <= 0:
+            return False
+
+        deadline = time.monotonic() + retry_timeout
+        while time.monotonic() < deadline:
+            if _lookup():
+                return True
+        return False
+
+    def resolve_unclaimed_assignee_roles(
+        self,
+        assignee_roles: Sequence[str] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Resolve distinct assigned user roles expected to receive an unclaimed task notification."""
+        if assignee_roles is not None:
+            candidate_roles = list(assignee_roles)
+        else:
+            candidate_roles = []
+            if cfg.env_str("WORKFLOW_PROFILE_UNCLAIMED_USER_1_USERNAME"):
+                candidate_roles.append("unclaimed_user_1")
+            else:
+                candidate_roles.append("approver")
+
+            if cfg.env_str("WORKFLOW_PROFILE_UNCLAIMED_USER_2_USERNAME"):
+                candidate_roles.append("unclaimed_user_2")
+            else:
+                candidate_roles.extend(["unclaimed_user_2", "delegatee", "approver_2"])
+
+            if cfg.env_str("WORKFLOW_PROFILE_UNCLAIMED_USER_3_USERNAME"):
+                candidate_roles.append("unclaimed_user_3")
+
+        resolved: list[tuple[str, str]] = []
+        seen_users: set[str] = set()
+        for role_key in candidate_roles:
+            try:
+                profile = cfg.get_profile(role_key)
+            except cfg.WorkflowConfigError:
+                continue
+            uname_key = profile.username.strip().casefold()
+            if uname_key in seen_users:
+                continue
+            seen_users.add(uname_key)
+            resolved.append((role_key, profile.username))
+            # If caller did not pass explicit roles and no 3rd unclaimed user is set, cap at 2 assignees
+            if (
+                assignee_roles is None
+                and not cfg.env_str("WORKFLOW_PROFILE_UNCLAIMED_USER_3_USERNAME")
+                and len(resolved) >= 2
+            ):
+                break
+        return resolved
+
+    def verify_unclaimed_queue_and_notifications(
+        self,
+        app_id: str,
+        baseline: dict[str, object],
+        assignee_roles: Sequence[str] | None = None,
+        timeout: int = 25,
+    ) -> tuple[list[tuple[str, str]], str]:
+        """Verify `app_id` appears in Unclaimed queue and triggers system + email notifications for all assigned users."""
+        assignees = self.resolve_unclaimed_assignee_roles(assignee_roles)
+        if len(assignees) < 2:
+            raise BlockedTest(
+                "At least 2 distinct assigned users are required to verify unclaimed queue notifications. "
+                "Set WORKFLOW_PROFILE_UNCLAIMED_USER_1_USERNAME/PASSWORD and "
+                "WORKFLOW_PROFILE_UNCLAIMED_USER_2_USERNAME/PASSWORD in dms/.env."
+            )
+
+        sys_kw = data.build_notification_keywords("unclaimed", app_id, channel="system")
+        mail_kw = data.build_notification_keywords("unclaimed", app_id, channel="email")
+        min_epoch = float(baseline["epoch"]) if baseline and "epoch" in baseline else None
+        actor = str((baseline or {}).get("actor") or "").strip().casefold()
+        actor_notif_ids = (baseline or {}).get("notif_ids")
+
+        email_watch = self.start_email_watch(mail_kw, min_email_epoch=min_epoch)
+        per_user_alerts: list[tuple[str, str]] = []
+        found_any_in_unclaimed = False
+
+        try:
+            for role_key, username in assignees:
+                self.login_as_role(role_key)
+                in_unclaimed = self._find_case_in_unclaimed(app_id, retry_timeout=4.0)
+                if not in_unclaimed:
+                    if not found_any_in_unclaimed and self._find_case_in_inbox(app_id):
+                        raise BlockedTest(
+                            f"Application '{app_id}' landed in '{username}' Inbox instead of Unclaimed queue. "
+                            "Ensure WORKFLOW_PROCESS_UNCLAIMED in dms/.env points to a published process "
+                            "whose next task uses Self-Service (Unclaimed) assignment."
+                        )
+                    raise AssertionError(
+                        f"Expected application '{app_id}' in Unclaimed queue (/workflow/case/non_claimed) "
+                        f"for assigned user '{username}', but it was not found."
+                    )
+                found_any_in_unclaimed = True
+
+                ignore_ids = (
+                    actor_notif_ids
+                    if isinstance(actor_notif_ids, set) and actor == username.strip().casefold()
+                    else None
+                )
+                with self.step(f"Verify system notification for '{username}' ({sys_kw})"):
+                    sys_msg = self.notifications.wait_for_notification(
+                        sys_kw,
+                        timeout=timeout,
+                        ignore_ids=ignore_ids,
+                    )
+                per_user_alerts.append((username, sys_msg))
+
+            email_note = "Email check skipped (email not configured)."
+            if email_watch is not None:
+                with self.step(
+                    f"Verify email notification for {email_watch.keywords} (wait up to {email_watch.timeout}s)"
+                ):
+                    ok_mail, mail_msg = email_watch.future.result(timeout=email_watch.timeout + 35)
+                    if not ok_mail:
+                        raise AssertionError(mail_msg)
+                    email_note = mail_msg
+            elif cfg.require_email_check():
+                raise BlockedTest(
+                    "Configure WORKFLOW_EMAIL_BACKEND=outlook (with WORKFLOW_OUTLOOK_ACCOUNT) "
+                    "or WORKFLOW_IMAP_* in dms/.env to verify email delivery."
+                )
+            return per_user_alerts, email_note
+        finally:
+            if email_watch is not None:
+                email_watch.close()
+                if email_watch in self._active_email_watches:
+                    self._active_email_watches.remove(email_watch)

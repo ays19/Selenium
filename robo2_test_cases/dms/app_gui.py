@@ -698,6 +698,11 @@ MODULES = {
                 "workflow/wf191_application_completion_notification.py",
                 "Application Mail/System Notification (Completion of Application)",
             ),
+            (
+                "WF-TC192",
+                "workflow/wf192_unclaim_tasks_queue_notification.py",
+                "Application Mail/System Notification (Unclaim Tasks Queue)",
+            ),
         ],
     },
     "Report": {

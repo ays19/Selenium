@@ -251,7 +251,10 @@ class BasePage:
     def safe_send_keys(self, element: WebElement, text: str, clear: bool = True) -> None:
         self.wait.until(lambda _d: element.is_displayed() and element.is_enabled())
         self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-        element.click()
+        try:
+            element.click()
+        except (ElementClickInterceptedException, ElementNotInteractableException):
+            self.driver.execute_script("arguments[0].focus();", element)
         if clear:
             element.send_keys(Keys.CONTROL, "a")
             element.send_keys(Keys.BACKSPACE)

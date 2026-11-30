@@ -127,6 +127,10 @@ NOTIFICATION_EVENT_KEYWORDS: dict[str, dict[str, tuple[str, ...]]] = {
         "system": ("complet",),
         "email": ("complet",),
     },
+    "unclaimed": {
+        "system": ("task in your queue",),
+        "email": ("task in your queue",),
+    },
 }
 
 

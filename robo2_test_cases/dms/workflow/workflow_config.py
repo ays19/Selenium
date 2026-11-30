@@ -37,6 +37,7 @@ ADMIN_ROLES = {
     "permitted",
     "all_search_user",
     "approver",
+    "unclaimed_user_1",
 }
 
 GENERAL_ROLES = {

@@ -29,8 +29,8 @@ PROJECT_ROOT = FOLDER.parent
 LOG_DIR = FOLDER / "logs"
 TIMEOUT_SECONDS = 600  # give up on one test after 10 minutes
 
-# Tests that mutate shared account delegation state must run serially so they never affect sibling tests
-SERIAL_TEST_PREFIXES: tuple[str, ...] = ("wf190_", "wf191_")
+# Tests that mutate shared account delegation/task state must run serially so they never affect sibling tests
+SERIAL_TEST_PREFIXES: tuple[str, ...] = ("wf190_", "wf191_", "wf192_")
 
 
 def find_tests(filters: list[str]) -> list[Path]:
