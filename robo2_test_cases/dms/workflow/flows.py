@@ -1844,3 +1844,37 @@ class WorkflowFlowsMixin:
                 raise AssertionError(f"Application '{app_id}' is not shown as {state} after reload.")
 
         return {"app_id": app_id, "state": state, "message": message}
+
+    def verify_queue_priority_filter(
+        self,
+        queue_key: str = "inbox",
+        ensure_priority_fn: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """Turn on the Priority filter of `queue_key` and verify only priority applications are shown."""
+        qkey = queue_key.strip().lower()
+        route = data.QUEUE_ROUTES.get(qkey)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        if "Priority" not in data.QUEUE_FILTER_TYPES.get(qkey, ()):
+            raise ValueError(f"Queue '{queue_key}' has no Priority filter configured.")
+
+        label = qkey.replace("_", " ").title()
+        self.open_queue(route, label)
+        if self.cases.priority_row_count() == 0 and ensure_priority_fn is not None:
+            ensure_priority_fn()
+            self.open_queue(route, label)
+
+        total_rows = self.cases.assert_has_rows(qkey)
+        if self.cases.priority_row_count() == 0:
+            raise SetupError(f"No priority application is available in {label} queue to filter.")
+
+        with self.step(f"Turn on Priority filter in {qkey} queue"):
+            self.cases.filter_by_priority(True)
+            shown_rows = self.cases.assert_all_rows_priority()
+
+        with self.step(f"Turn off Priority filter in {qkey} queue"):
+            self.cases.filter_by_priority(False)
+            if self.cases.row_count() < shown_rows:
+                raise AssertionError(f"Expected rows to restore after turning off Priority filter on {label} queue.")
+
+        return {"queue": qkey, "total_rows": total_rows, "shown_rows": shown_rows}

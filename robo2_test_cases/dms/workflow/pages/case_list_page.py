@@ -58,6 +58,8 @@ class CaseListPage(BasePage):
     OPEN_APPLICATION_BTN_LOCATOR = (By.ID, "open_button")
     SUMMARY_BTN_LOCATOR = (By.ID, "summary_button")
     PRIORITY_BTN_LOCATOR = (By.ID, "set_priority_button")
+    PRIORITY_FILTER_INPUT_LOCATOR = (By.ID, "filter-flag")
+    PRIORITY_FILTER_SWITCH_LOCATOR = (By.CSS_SELECTOR, "label.ts-helper[for='filter-flag']")
     REMINDER_BTN_LOCATOR = (By.ID, "set_reminder_button")
 
     # ------------------------------------------------------------------
@@ -358,10 +360,18 @@ class CaseListPage(BasePage):
         self.wait_for_ajax_idle()
         return chosen
 
-    def filter_by_priority(self, priority_value: str = "Priority") -> str:
-        chosen = self._apply_filter_value(("Priority",), priority_value)
-        self.wait_for_ajax_idle()
-        return chosen
+    def filter_by_priority(self, enabled: bool = True) -> None:
+        """Turn the 'Priority' filter switch on or off."""
+        self.open_filter_panel()
+        checkbox = self.driver.find_element(*self.PRIORITY_FILTER_INPUT_LOCATOR)
+        if checkbox.is_selected() != enabled:
+            switches = self.visible_elements(*self.PRIORITY_FILTER_SWITCH_LOCATOR)
+            if not switches:
+                raise SetupError("Priority filter switch was not found in the filter panel.")
+            self.click(switches[0])
+            self.wait_for_ajax_idle()
+        if checkbox.is_selected() != enabled:
+            raise AssertionError(f"Priority filter could not be turned {'on' if enabled else 'off'}.")
 
     def filter_by_reminder(self, reminder_value: str = "Reminder") -> str:
         chosen = self._apply_filter_value(("Reminder",), reminder_value)
@@ -492,6 +502,22 @@ class CaseListPage(BasePage):
     def is_row_priority(self, identifier: str) -> bool:
         row = self._resolve_row(identifier)
         return bool(row.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR))
+
+    def priority_row_count(self) -> int:
+        """Number of visible rows marked as priority."""
+        return sum(
+            1 for tr in self._non_empty_rows() if tr.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR)
+        )
+
+    def assert_all_rows_priority(self) -> int:
+        """Assert at least one row is shown and every visible row is a priority application."""
+        rows = self._non_empty_rows()
+        if not rows:
+            raise AssertionError("Priority filter returned zero rows.")
+        for idx, tr in enumerate(rows, start=1):
+            if not tr.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR):
+                raise AssertionError(f"Row {idx} is not a priority application: {tr.text}")
+        return len(rows)
 
     def toggle_priority(self, identifier: str, mark: bool) -> tuple[bool, str]:
         """Select the row and click the toolbar 'Mark as Priority' button (it toggles the priority)."""
