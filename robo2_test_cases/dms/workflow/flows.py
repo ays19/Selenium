@@ -1818,3 +1818,29 @@ class WorkflowFlowsMixin:
             "total_rows": total_rows,
             "shown_rows": shown_rows,
         }
+
+    def set_inbox_priority(self, app_id: str, mark: bool = True) -> dict[str, object]:
+        """Mark (or unmark) Inbox `app_id` as priority and verify the state persists after reload."""
+        state = "priority" if mark else "normal"
+        if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            raise SetupError(f"Application '{app_id}' was not found in '{self.current_username}' Inbox.")
+
+        # Start from the opposite state so the test really changes the priority.
+        if self.cases.is_row_priority(app_id) == mark:
+            with self.step(f"Reset '{app_id}' to {'normal' if mark else 'priority'} before the test"):
+                self.cases.toggle_priority(app_id, mark=not mark)
+                if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                    raise SetupError(f"Application '{app_id}' disappeared from Inbox after resetting priority.")
+
+        with self.step(f"{'Mark' if mark else 'Unmark'} application '{app_id}' as priority"):
+            ok, message = self.cases.toggle_priority(app_id, mark=mark)
+            if not ok:
+                raise AssertionError(f"Setting '{app_id}' as {state} failed: '{message}'")
+
+        with self.step(f"Verify application '{app_id}' is {state} after reload"):
+            if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                raise AssertionError(f"Application '{app_id}' was not found in Inbox after setting {state}.")
+            if self.cases.is_row_priority(app_id) != mark:
+                raise AssertionError(f"Application '{app_id}' is not shown as {state} after reload.")
+
+        return {"app_id": app_id, "state": state, "message": message}

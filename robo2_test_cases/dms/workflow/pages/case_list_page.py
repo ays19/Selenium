@@ -44,10 +44,8 @@ class CaseListPage(BasePage):
 
     ROW_CHECKBOX_SELECTOR = "input[type='checkbox']"
     SELECT_ALL_CHECKBOX_SELECTOR = "thead input[type='checkbox'], input#select_all, input[name='select_all']"
-    PRIORITY_CONTROL_SELECTOR = (
-        "[title*='Priority' i], [data-original-title*='Priority' i], "
-        "a[class*='priority' i], button[class*='priority' i], i[class*='star' i], input[type='checkbox'][class*='priority' i]"
-    )
+    # Marked rows show a red flag next to the App ID: <span title="Priority Application"><i class="fa-solid fa-flag">
+    PRIORITY_MARK_SELECTOR = "span[title='Priority Application'], i.fa-solid.fa-flag"
     THREE_DOT_SELECTOR = ".dropdown-toggle, [data-toggle='dropdown'], .three-dot, i[class*='more' i]"
     PREVIEW_MODAL_LOCATOR = (
         By.CSS_SELECTOR,
@@ -493,40 +491,24 @@ class CaseListPage(BasePage):
 
     def is_row_priority(self, identifier: str) -> bool:
         row = self._resolve_row(identifier)
-        controls = row.find_elements(By.CSS_SELECTOR, self.PRIORITY_CONTROL_SELECTOR)
-        for ctrl in controls:
-            cls = (ctrl.get_attribute("class") or "").lower()
-            checked = ctrl.get_attribute("checked")
-            title = (ctrl.get_attribute("title") or ctrl.get_attribute("data-original-title") or "").lower()
-            if checked or "active" in cls or "marked" in cls or "text-warning" in cls or "fa-star" in cls and "fa-star-o" not in cls:
-                return True
-            if "unmark" in title or "remove priority" in title:
-                return True
-        return False
+        return bool(row.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR))
 
     def toggle_priority(self, identifier: str, mark: bool) -> tuple[bool, str]:
-        row = self._resolve_row(identifier)
-        currently_marked = self.is_row_priority(identifier)
-        if currently_marked == mark:
+        """Select the row and click the toolbar 'Mark as Priority' button (it toggles the priority)."""
+        if self.is_row_priority(identifier) == mark:
             return True, f"Priority already {'marked' if mark else 'unmarked'} for '{identifier}'."
 
-        controls = [c for c in row.find_elements(By.CSS_SELECTOR, self.PRIORITY_CONTROL_SELECTOR) if c.is_displayed()]
-        if not controls:
-            self.select_row(identifier)
-            target = self.find_by_label("Mark as Priority")
-            if target is None:
-                raise LookupError("Could not locate 'Mark as Priority' control.")
-            controls = [target]
-
-        def _act():
-            self.click(controls[0])
+        self.select_row(identifier)
+        buttons = self.visible_elements(*self.PRIORITY_BTN_LOCATOR)
+        button = buttons[0] if buttons else self.find_by_label("Mark as Priority")
+        if button is None:
+            raise LookupError("Could not locate the 'Mark as Priority' button.")
 
         try:
-            ok, msg = self.message_after(_act, timeout=10)
-            return ok, msg
+            return self.message_after(lambda: self.click(button), timeout=10)
         except TimeoutException:
             self.wait_for_ajax_idle()
-            return self.is_row_priority(identifier) == mark, "Priority state toggled."
+            return True, "Priority state toggled."
 
     def _open_row_three_dots(self, row: WebElement) -> None:
         dots = [el for el in row.find_elements(By.CSS_SELECTOR, self.THREE_DOT_SELECTOR) if el.is_displayed()]
