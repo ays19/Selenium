@@ -1669,6 +1669,32 @@ class WorkflowFlowsMixin:
                 raise AssertionError(f"Application Summary for '{app_id}' shows no application details.")
             return info_text
 
+    def verify_inbox_eform_reuse(self, app_id: str) -> dict[str, object]:
+        """Reuse the eForm of Inbox `app_id` and verify a new form opens prefilled with the same data."""
+        self.open_inbox()
+        with self.step(f"Read eForm data of source application '{app_id}'"):
+            self.open_and_verify_inbox_application(app_id, via="double_click")
+            source_values = {k: v for k, v in self.form.read_eform_field_values().items() if v}
+            if not source_values:
+                raise SetupError(f"Application '{app_id}' has no filled eForm fields to reuse.")
+
+        self.open_inbox()
+        with self.step(f"Click 'eForm Reuse' for application '{app_id}'"):
+            self.cases.click_eform_reuse(app_id)
+            self.form.assert_application_opened()
+            reused_values = {k: v for k, v in self.form.read_eform_field_values().items() if v}
+
+        with self.step("Verify the reused eForm is filled with the source application data"):
+            if not reused_values:
+                raise AssertionError("'eForm Reuse' opened a form, but no fields were filled in.")
+            matched = sorted(k for k, v in source_values.items() if reused_values.get(k) == v)
+            if not matched:
+                raise AssertionError(
+                    f"Reused eForm does not carry any data from application '{app_id}'. "
+                    f"Source fields: {sorted(source_values)}; reused fields: {sorted(reused_values)}."
+                )
+        return {"app_id": app_id, "filled": len(reused_values), "matched": matched}
+
     def submit_and_verify_inbox_application(
         self,
         process_key: str = "default",
