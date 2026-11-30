@@ -1878,3 +1878,25 @@ class WorkflowFlowsMixin:
                 raise AssertionError(f"Expected rows to restore after turning off Priority filter on {label} queue.")
 
         return {"queue": qkey, "total_rows": total_rows, "shown_rows": shown_rows}
+
+    def set_inbox_reminder(self, app_id: str, reminder_datetime: str | None = None) -> dict[str, object]:
+        """Set a reminder on Inbox `app_id` and verify it is saved (application appears under the Reminder filter)."""
+        when = reminder_datetime or data.future_reminder_datetime()
+        if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            raise SetupError(f"Application '{app_id}' was not found in '{self.current_username}' Inbox.")
+
+        with self.step(f"Set reminder '{when}' for application '{app_id}'"):
+            ok, message = self.cases.set_reminder(app_id, when)
+            if not ok:
+                raise AssertionError(f"Setting reminder for '{app_id}' failed: '{message}'")
+
+        with self.step(f"Verify application '{app_id}' is shown under the Reminder filter"):
+            self.open_inbox()
+            self.cases.filter_by_reminder(True)
+            if self.cases.find_row(app_id) is None:
+                self.cases.search(app_id)
+            if self.cases.find_row(app_id) is None:
+                raise AssertionError(f"Application '{app_id}' is not listed under the Reminder filter after saving.")
+            self.cases.filter_by_reminder(False)
+
+        return {"app_id": app_id, "reminder": when, "message": message}

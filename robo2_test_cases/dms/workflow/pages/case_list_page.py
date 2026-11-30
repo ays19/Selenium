@@ -58,9 +58,9 @@ class CaseListPage(BasePage):
     OPEN_APPLICATION_BTN_LOCATOR = (By.ID, "open_button")
     SUMMARY_BTN_LOCATOR = (By.ID, "summary_button")
     PRIORITY_BTN_LOCATOR = (By.ID, "set_priority_button")
-    PRIORITY_FILTER_INPUT_LOCATOR = (By.ID, "filter-flag")
-    PRIORITY_FILTER_SWITCH_LOCATOR = (By.CSS_SELECTOR, "label.ts-helper[for='filter-flag']")
     REMINDER_BTN_LOCATOR = (By.ID, "set_reminder_button")
+    REMINDER_INPUT_LOCATOR = (By.ID, "reminder-expiry-date")
+    REMINDER_SAVE_LOCATOR = (By.ID, "set-reminder-time")
 
     # ------------------------------------------------------------------
     # Navigation & Table Inspection
@@ -360,23 +360,24 @@ class CaseListPage(BasePage):
         self.wait_for_ajax_idle()
         return chosen
 
-    def filter_by_priority(self, enabled: bool = True) -> None:
-        """Turn the 'Priority' filter switch on or off."""
+    def _set_filter_switch(self, input_id: str, enabled: bool, name: str) -> None:
+        """Turn an on/off filter switch (hidden checkbox + visible label) on or off."""
         self.open_filter_panel()
-        checkbox = self.driver.find_element(*self.PRIORITY_FILTER_INPUT_LOCATOR)
+        checkbox = self.driver.find_element(By.ID, input_id)
         if checkbox.is_selected() != enabled:
-            switches = self.visible_elements(*self.PRIORITY_FILTER_SWITCH_LOCATOR)
+            switches = self.visible_elements(By.CSS_SELECTOR, f"label.ts-helper[for='{input_id}']")
             if not switches:
-                raise SetupError("Priority filter switch was not found in the filter panel.")
+                raise SetupError(f"'{name}' filter switch was not found in the filter panel.")
             self.click(switches[0])
             self.wait_for_ajax_idle()
         if checkbox.is_selected() != enabled:
-            raise AssertionError(f"Priority filter could not be turned {'on' if enabled else 'off'}.")
+            raise AssertionError(f"'{name}' filter could not be turned {'on' if enabled else 'off'}.")
 
-    def filter_by_reminder(self, reminder_value: str = "Reminder") -> str:
-        chosen = self._apply_filter_value(("Reminder",), reminder_value)
-        self.wait_for_ajax_idle()
-        return chosen
+    def filter_by_priority(self, enabled: bool = True) -> None:
+        self._set_filter_switch("filter-flag", enabled, "Priority")
+
+    def filter_by_reminder(self, enabled: bool = True) -> None:
+        self._set_filter_switch("filter_reminder", enabled, "Reminder")
 
     def filter_by_status(self, status: str) -> str:
         chosen = self._apply_filter_value(("Status",), status)
@@ -546,29 +547,22 @@ class CaseListPage(BasePage):
         self.wait_for_ajax_idle(timeout=3)
 
     def set_reminder(self, identifier: str, reminder_datetime: str) -> tuple[bool, str]:
+        """Select the row, click toolbar 'Set Reminder', enter the date/time and save."""
         self.select_row(identifier)
-        self.click_label("Set Reminder")
-        modal = WebDriverWait(self.driver, 10).until(
-            lambda _d: (self.visible_elements(*self.REMINDER_MODAL_LOCATOR) or [None])[0]
+        buttons = self.visible_elements(*self.REMINDER_BTN_LOCATOR)
+        button = buttons[0] if buttons else self.find_by_label("Set Reminder")
+        if button is None:
+            raise LookupError("Could not locate the 'Set Reminder' button.")
+        self.click(button)
+
+        field = WebDriverWait(self.driver, 10).until(
+            lambda _d: (self.visible_elements(*self.REMINDER_INPUT_LOCATOR) or [None])[0]
         )
-        inputs = [
-            inp for inp in modal.find_elements(By.CSS_SELECTOR, "input:not([type='hidden']), textarea")
-            if inp.is_displayed() and inp.is_enabled()
-        ]
-        if not inputs:
-            raise SetupError("Reminder modal did not expose a visible date/time input.")
-        self.safe_send_keys(inputs[0], reminder_datetime, clear=True)
-        inputs[0].send_keys(Keys.TAB)
+        self.safe_send_keys(field, reminder_datetime, clear=True)
+        field.send_keys(Keys.TAB)
 
         def _save():
-            save_btn = (
-                self.find_by_label("Save", root=modal)
-                or self.find_by_label("Set Reminder", root=modal)
-                or self.find_by_label("Submit", root=modal)
-            )
-            if save_btn is None:
-                raise LookupError("Save button not found in Reminder modal.")
-            self.click(save_btn)
+            self.click(self.driver.find_element(*self.REMINDER_SAVE_LOCATOR))
 
         return self.message_after(_save)
 
