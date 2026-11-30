@@ -496,9 +496,10 @@ class WorkflowFlowsMixin:
         fresh: bool | None = None,
         tag: str = "WF",
     ) -> tuple[str, dict[str, object]]:
-        """Open an Inbox application supporting `action` ('recheck'/'reject'/'query'), initiating a fresh one by default."""
+        """Open an Inbox application supporting `action` ('approve'/'recheck'/'reject'/'query'), initiating a fresh one by default."""
         action_key = action.strip().lower()
         validators = {
+            "approve": self.form.has_approve_button,
             "recheck": self.form.has_recheck_button,
             "reject": self.form.has_reject_button,
             "query": self.form.has_query_composer,
@@ -1656,3 +1657,44 @@ class WorkflowFlowsMixin:
                         self.cases.wait_for_page_load()
                         self.cases.wait_for_ajax_idle()
             return self.form.assert_application_opened(expected_app_id=app_id)
+
+    def submit_and_verify_inbox_application(
+        self,
+        process_key: str = "default",
+        tag: str = "WF196",
+    ) -> dict[str, str]:
+        """Open a fresh Inbox case via double-click, click Submit/Approve, and verify confirmation + routing."""
+        approver = self.login_as_role("approver")
+        app_id, _ = self.open_inbox_case_for_action(
+            "approve",
+            process_key=process_key,
+            fresh=True,
+            tag=tag,
+        )
+        approve_msg = self.approve_open_case(app_id, tag=tag)
+        next_user = self._parse_next_user_from_message(approve_msg)
+        next_task_match = re.search(r"Next\s+Task\s*:\s*([^\n]+)", approve_msg, re.I)
+        next_task_text = next_task_match.group(1).strip() if next_task_match else ""
+        is_completed = any(w in approve_msg.casefold() for w in ("complet", "finish"))
+
+        self.open_inbox()
+        if is_completed or (
+            next_user and next_user.casefold() != self.current_username.strip().casefold()
+        ):
+            with self.step(
+                f"Verify application '{app_id}' moved out of '{self.current_username}' Inbox"
+            ):
+                self.cases.assert_app_not_visible(app_id, timeout=10)
+        elif not next_task_match:
+            raise AssertionError(
+                f"Expected routing or completion confirmation after approving '{app_id}', "
+                f"got: '{approve_msg}'"
+            )
+
+        return {
+            "approver": approver,
+            "app_id": app_id,
+            "message": approve_msg,
+            "next_task": next_task_text,
+            "next_user": next_user,
+        }

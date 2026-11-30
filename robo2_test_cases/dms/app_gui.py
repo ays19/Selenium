@@ -718,6 +718,11 @@ MODULES = {
                 "workflow/wf195_inbox_open_application.py",
                 "Inbox (Open Application - Double Click & Button)",
             ),
+            (
+                "WF-TC196",
+                "workflow/wf196_inbox_submit_approve.py",
+                "Inbox (Submit/Approve Application)",
+            ),
         ],
     },
     "Report": {
