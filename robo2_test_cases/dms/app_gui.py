@@ -703,6 +703,11 @@ MODULES = {
                 "workflow/wf192_unclaim_tasks_queue_notification.py",
                 "Application Mail/System Notification (Unclaim Tasks Queue)",
             ),
+            (
+                "WF-TC193",
+                "workflow/wf193_application_overdue_notification.py",
+                "Application Mail/System Notification (Overdue Application)",
+            ),
         ],
     },
     "Report": {

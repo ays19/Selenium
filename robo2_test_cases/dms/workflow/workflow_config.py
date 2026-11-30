@@ -38,6 +38,7 @@ ADMIN_ROLES = {
     "all_search_user",
     "approver",
     "unclaimed_user_1",
+    "overdue_user",
 }
 
 GENERAL_ROLES = {
@@ -85,6 +86,12 @@ try:
     EMAIL_WAIT_TIMEOUT: int = int(env_str("WORKFLOW_EMAIL_TIMEOUT", default="90"))
 except ValueError:
     EMAIL_WAIT_TIMEOUT = 90
+
+OVERDUE_APP_ID: str = env_str("WORKFLOW_OVERDUE_APP_ID")
+try:
+    OVERDUE_WAIT_SECONDS: int = max(0, int(env_str("WORKFLOW_OVERDUE_WAIT_SECONDS", default="0")))
+except ValueError:
+    OVERDUE_WAIT_SECONDS = 0
 
 # Shared directories
 SCREENSHOT_DIR: Path = resolve_dir(

@@ -326,12 +326,14 @@ class WorkflowFlowsMixin:
         email_timeout: int | None = None,
         min_email_epoch: float | None = None,
         expected_recipient: str = "",
+        any_keywords: Sequence[str] = (),
     ) -> PendingEmailWatch | None:
         """Start background email polling so it overlaps with user switching and UI bell verification."""
         if not self.email_checker.is_configured():
             return None
         mail_wait = email_timeout if email_timeout is not None else cfg.EMAIL_WAIT_TIMEOUT
         mail_keywords = [k for k in keywords if k]
+        any_kw = [k for k in any_keywords if k]
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wf-email")
         future = executor.submit(
             self.email_checker.wait_for_email,
@@ -339,6 +341,7 @@ class WorkflowFlowsMixin:
             timeout=mail_wait,
             min_received_epoch=min_email_epoch,
             expected_recipient=expected_recipient,
+            any_keywords=any_kw,
         )
         watch = PendingEmailWatch(
             keywords=mail_keywords,
@@ -1187,6 +1190,252 @@ class WorkflowFlowsMixin:
                     "or WORKFLOW_IMAP_* in dms/.env to verify email delivery."
                 )
             return per_user_alerts, email_note
+        finally:
+            if email_watch is not None:
+                email_watch.close()
+                if email_watch in self._active_email_watches:
+                    self._active_email_watches.remove(email_watch)
+
+    # ------------------------------------------------------------------
+    # Overdue Application Notification Flow (WF-TC193, WF-TC227..WF-TC229)
+    # ------------------------------------------------------------------
+
+    def _find_case_in_overdue(self, app_id: str, retry_timeout: float = 0.0) -> bool:
+        """Check current user's Overdue queue (/workflow/case/overdue/) for `app_id`."""
+        def _lookup() -> bool:
+            self.open_overdue()
+            if self.cases.find_row(app_id) is not None:
+                return True
+            if self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    return False
+                return self.cases.find_row(app_id) is not None
+            return False
+
+        if _lookup():
+            return True
+        if retry_timeout <= 0:
+            return False
+
+        deadline = time.monotonic() + retry_timeout
+        while time.monotonic() < deadline:
+            time.sleep(min(5.0, max(0.5, deadline - time.monotonic())))
+            if _lookup():
+                return True
+        return False
+
+    def inspect_process_overdue_config(self, process_name: str) -> dict[str, object]:
+        """Inspect whether `process_name` has `reminder_notification` or any `sla_event_rule` configured."""
+        if not process_name:
+            return {}
+        try:
+            res = self.driver.execute_async_script(
+                r"""
+                var procName = (arguments[0] || '').trim().toLowerCase();
+                var cb = arguments[arguments.length - 1];
+                function get(u) {
+                    return new Promise(function(resolve) {
+                        if (!window.jQuery) { resolve(null); return; }
+                        jQuery.getJSON(u, resolve).fail(function(){ resolve(null); });
+                    });
+                }
+                get('/api/v1/workflow/project/?limit=500').then(function(projs) {
+                    var arr = Array.isArray(projs) ? projs : ((projs && (projs.results || projs.data)) || []);
+                    var proc = arr.find(function(p) {
+                        return p && p.published && String(p.title || '').trim().toLowerCase() === procName;
+                    });
+                    if (!proc) { cb({}); return; }
+                    get('/api/v1/workflow/task/?project_id=' + proc.id).then(function(tasks) {
+                        var nonStart = (tasks || []).filter(function(t){ return !t.start; });
+                        Promise.all(nonStart.map(function(t) {
+                            var url = '/api/v1/workflow/sla_event_rule/?project=' + proc.id
+                                + '&process=' + encodeURIComponent(t.process || 'Process_1')
+                                + '&task=' + encodeURIComponent(t.element_id || '')
+                                + '&draw=1&start=0&length=10';
+                            return get(url).then(function(d){ return (d && d.recordsTotal) ? Number(d.recordsTotal) : 0; });
+                        })).then(function(counts) {
+                            var totalRules = counts.reduce(function(a, b){ return a + b; }, 0);
+                            var minDurationHours = nonStart.reduce(function(m, t) {
+                                var v = Number(t.duration || 0);
+                                return v > 0 ? Math.min(m, v) : m;
+                            }, 9999);
+                            cb({
+                                project_id: proc.id,
+                                reminder_notification: Boolean(proc.reminder_notification),
+                                sla_event_rule_count: totalRules,
+                                min_duration_hours: minDurationHours < 9999 ? minDurationHours : null
+                            });
+                        });
+                    });
+                }).catch(function(){ cb({}); });
+                """,
+                process_name,
+            )
+            return res if isinstance(res, dict) else {}
+        except Exception:
+            return {}
+
+    def prepare_overdue_application(
+        self,
+        process_key: str = "overdue",
+        app_id: str = "",
+        wait_seconds: int = 0,
+        role_key: str = "overdue_user",
+        tag: str = "WF193",
+    ) -> dict[str, object]:
+        """Locate an overdue application in /workflow/case/overdue/ (or initiate and wait if `wait_seconds > 0`)."""
+        configured_process = data.get_process_name(process_key).strip()
+        target_app_id = (app_id or cfg.OVERDUE_APP_ID).strip()
+
+        if wait_seconds > 0:
+            if not configured_process:
+                raise BlockedTest(
+                    "Set WORKFLOW_PROCESS_OVERDUE (or WORKFLOW_PROCESS_DEFAULT) in dms/.env "
+                    "to initiate and wait for an overdue application."
+                )
+            self.login_as_role("initiator")
+            baseline = self.snapshot_alert_baseline()
+            initiated = self.initiate_application(
+                process_name=configured_process,
+                tag=data.unique_tag(tag),
+            )
+            new_app_id = initiated["app_id"]
+            if not new_app_id:
+                raise SetupError("Could not extract App ID after initiating overdue test application.")
+
+            concerned_user = self.login_as_role(role_key)
+            with self.step(
+                f"Wait up to {wait_seconds}s for application '{new_app_id}' to appear in Overdue queue"
+            ):
+                if not self._find_case_in_overdue(new_app_id, retry_timeout=float(wait_seconds)):
+                    raise BlockedTest(
+                        f"Application '{new_app_id}' did not enter /workflow/case/overdue/ within {wait_seconds}s. "
+                        "Note: Robo2mation task SLA duration is configured in hours (minimum 1 hour); "
+                        "omit WORKFLOW_OVERDUE_WAIT_SECONDS to verify an existing overdue application."
+                    )
+            return {
+                "app_id": new_app_id,
+                "process_name": configured_process,
+                "concerned_user": concerned_user,
+                "min_email_epoch": float(baseline["epoch"]),
+                "baseline": baseline,
+            }
+
+        concerned_user = self.login_as_role(role_key)
+        self.open_overdue()
+        row = None
+        if target_app_id:
+            if not self._find_case_in_overdue(target_app_id):
+                raise BlockedTest(
+                    f"Configured WORKFLOW_OVERDUE_APP_ID='{target_app_id}' was not found in "
+                    f"'{concerned_user}' Overdue queue (/workflow/case/overdue/)."
+                )
+            row = self.cases.find_row(target_app_id)
+        else:
+            if configured_process:
+                row = self.cases.find_row(configured_process)
+            if row is None and self.cases.row_count() > 0:
+                row = self.cases.find_first_row()
+
+        if row is None:
+            raise BlockedTest(
+                f"No overdue applications found in '{concerned_user}' Overdue queue (/workflow/case/overdue/). "
+                "Wait for an active task SLA to expire or set WORKFLOW_OVERDUE_APP_ID / WORKFLOW_OVERDUE_WAIT_SECONDS in dms/.env."
+            )
+
+        resolved_app_id = (
+            target_app_id
+            or CaseFormPage.parse_app_id_from_text(row.text)
+            or row.text.split()[0]
+        )
+        # Extract process name from row if available
+        row_cells = [td.text.strip() for td in row.find_elements("tag name", "td") if td.text.strip()]
+        resolved_process = configured_process
+        if not resolved_process and len(row_cells) >= 2:
+            resolved_process = row_cells[1]
+        elif configured_process and configured_process.casefold() not in row.text.casefold() and len(row_cells) >= 2:
+            resolved_process = row_cells[1]
+
+        return {
+            "app_id": resolved_app_id,
+            "process_name": resolved_process,
+            "concerned_user": concerned_user,
+            "min_email_epoch": None,
+            "baseline": None,
+        }
+
+    def verify_overdue_notification(
+        self,
+        app_id: str,
+        process_name: str = "",
+        min_email_epoch: float | None = None,
+        baseline: dict[str, object] | None = None,
+        system_timeout: int = 12,
+    ) -> str:
+        """Verify overdue/SLA system notification (bell + history) and email notification for `app_id`."""
+        markers = data.OVERDUE_NOTIFICATION_MARKERS
+        # Existing overdue cases should already have emails in mailbox, so avoid waiting 90s when min_email_epoch is None
+        mail_wait = cfg.EMAIL_WAIT_TIMEOUT if min_email_epoch is not None else min(cfg.EMAIL_WAIT_TIMEOUT, 15)
+        email_watch = self.start_email_watch(
+            [app_id],
+            email_timeout=mail_wait,
+            min_email_epoch=min_email_epoch,
+            any_keywords=markers,
+        )
+
+        ignore_ids = None
+        if baseline:
+            actor = str(baseline.get("actor") or "").strip().casefold()
+            raw_ids = baseline.get("notif_ids")
+            if actor and actor == self.current_username.strip().casefold() and isinstance(raw_ids, set):
+                ignore_ids = raw_ids
+
+        def _diagnose_or_fail(reason: str) -> None:
+            proc_cfg = self.inspect_process_overdue_config(process_name)
+            sla_cnt = proc_cfg.get("sla_event_rule_count")
+            if proc_cfg and sla_cnt == 0:
+                raise BlockedTest(
+                    f"Application '{app_id}' is Overdue in /workflow/case/overdue/, but process "
+                    f"'{process_name}' has 0 SLA Event rules configured, so the server does not emit "
+                    "overdue notifications for it. Add an SLA Event rule (e.g., 101% Duration, Notify Task User) "
+                    f"on the process, or set WORKFLOW_PROCESS_OVERDUE / WORKFLOW_OVERDUE_APP_ID in dms/.env. ({reason})"
+                )
+            raise AssertionError(reason)
+
+        try:
+            sys_msg = ""
+            try:
+                with self.step(
+                    f"Verify overdue system notification for '{app_id}' (markers: {list(markers)})"
+                ):
+                    sys_msg = self.notifications.wait_for_notification_with_markers(
+                        required_keywords=[app_id],
+                        any_keywords=markers,
+                        timeout=system_timeout,
+                        ignore_ids=ignore_ids,
+                        check_history_pages=6,
+                    )
+            except AssertionError as sys_exc:
+                _diagnose_or_fail(str(sys_exc))
+
+            email_note = "Email check skipped (email not configured)."
+            if email_watch is not None:
+                with self.step(
+                    f"Verify overdue email notification for '{app_id}' (wait up to {email_watch.timeout}s)"
+                ):
+                    ok_mail, mail_msg = email_watch.future.result(timeout=email_watch.timeout + 35)
+                    if not ok_mail:
+                        _diagnose_or_fail(mail_msg)
+                    email_note = mail_msg
+            elif cfg.require_email_check():
+                raise BlockedTest(
+                    "Configure WORKFLOW_EMAIL_BACKEND=outlook (with WORKFLOW_OUTLOOK_ACCOUNT) "
+                    "or WORKFLOW_IMAP_* in dms/.env to verify email delivery."
+                )
+
+            return f"Overdue system notification verified ('{sys_msg}'). {email_note}"
         finally:
             if email_watch is not None:
                 email_watch.close()

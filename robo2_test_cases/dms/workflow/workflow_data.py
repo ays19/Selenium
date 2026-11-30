@@ -28,6 +28,7 @@ DEFAULT_PROCESS_NAME: str = env_str("WORKFLOW_PROCESS_DEFAULT", default="")
 OUTPUT_DOC_PROCESS_NAME: str = env_str("WORKFLOW_PROCESS_OUTPUT_DOC", default=DEFAULT_PROCESS_NAME)
 UNCLAIMED_PROCESS_NAME: str = env_str("WORKFLOW_PROCESS_UNCLAIMED", default=DEFAULT_PROCESS_NAME)
 DELEGATED_PROCESS_NAME: str = env_str("WORKFLOW_PROCESS_DELEGATED", default=DEFAULT_PROCESS_NAME)
+OVERDUE_PROCESS_NAME: str = env_str("WORKFLOW_PROCESS_OVERDUE", default=DEFAULT_PROCESS_NAME)
 AUTO_ESCALATION_PROCESS_NAME: str = env_str(
     "WORKFLOW_PROCESS_AUTO_ESCALATION", default=DEFAULT_PROCESS_NAME
 )
@@ -40,6 +41,7 @@ PROCESS_NAME_KEYS: dict[str, str] = {
     "output_doc": OUTPUT_DOC_PROCESS_NAME,
     "unclaimed": UNCLAIMED_PROCESS_NAME,
     "delegated": DELEGATED_PROCESS_NAME,
+    "overdue": OVERDUE_PROCESS_NAME,
     "auto_escalation": AUTO_ESCALATION_PROCESS_NAME,
     "bulk": BULK_SUBMISSION_PROCESS_NAME,
 }
@@ -131,7 +133,21 @@ NOTIFICATION_EVENT_KEYWORDS: dict[str, dict[str, tuple[str, ...]]] = {
         "system": ("task in your queue",),
         "email": ("task in your queue",),
     },
+    "overdue": {
+        "system": ("overdue",),
+        "email": ("overdue",),
+    },
 }
+
+# Acceptable event markers for Overdue / SLA notifications (at least one must appear alongside App ID)
+OVERDUE_NOTIFICATION_MARKERS: tuple[str, ...] = (
+    "overdue",
+    "sla",
+    "exceeded",
+    "expired",
+    "deadline",
+    "crossed",
+)
 
 
 def build_notification_keywords(

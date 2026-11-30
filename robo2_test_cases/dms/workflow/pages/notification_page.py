@@ -165,6 +165,125 @@ class NotificationPage(BasePage):
                 ) from exc
             raise
 
+    @staticmethod
+    def _matches_keywords(
+        entry: str,
+        required: Sequence[str],
+        any_of: Sequence[str] = (),
+    ) -> bool:
+        low = entry.casefold()
+        if not all(kw in low for kw in required):
+            return False
+        if any_of and not any(kw in low for kw in any_of):
+            return False
+        return True
+
+    def find_in_notification_history(
+        self,
+        required_keywords: Sequence[str],
+        any_keywords: Sequence[str] = (),
+        max_pages: int = 5,
+        ignore_ids: set[str] | None = None,
+    ) -> str | None:
+        """Scan paginated /api/v1/announcement/get-notification-page-wise/ history for older notifications."""
+        req = [k.strip().casefold() for k in required_keywords if k and k.strip()]
+        any_of = [k.strip().casefold() for k in any_keywords if k and k.strip()]
+        if not req:
+            return None
+
+        items = self.driver.execute_async_script(
+            r"""
+            var maxPages = arguments[0] || 5;
+            var cb = arguments[arguments.length - 1];
+            var pages = [];
+            for (var p = 1; p <= maxPages; p++) pages.push(p);
+            Promise.all(pages.map(function(pageNum) {
+                return new Promise(function(resolve) {
+                    if (!window.jQuery) { resolve([]); return; }
+                    jQuery.getJSON('/api/v1/announcement/get-notification-page-wise/?page=' + pageNum, function(d) {
+                        resolve((d && d.results) || []);
+                    }).fail(function() { resolve([]); });
+                });
+            })).then(function(lists) {
+                var merged = [].concat.apply([], lists);
+                cb(merged.map(function(item) {
+                    return {
+                        id: String((item && item.id) || ''),
+                        title: String((item && item.title) || '')
+                    };
+                }));
+            }).catch(function() { cb([]); });
+            """,
+            int(max_pages),
+        ) or []
+
+        for item in items:
+            nid = str(item.get("id") or "").strip()
+            if ignore_ids and nid and nid in ignore_ids:
+                continue
+            title = re.sub(r"<[^>]+>", " ", str(item.get("title") or ""))
+            title = " ".join(title.split())
+            if title and self._matches_keywords(title, req, any_of):
+                return title
+        return None
+
+    def wait_for_notification_with_markers(
+        self,
+        required_keywords: Sequence[str],
+        any_keywords: Sequence[str] = (),
+        timeout: int = 20,
+        refresh_interval: int = 5,
+        ignore_ids: set[str] | None = None,
+        check_history_pages: int = 5,
+    ) -> str:
+        """Check both live bell and notification history for an item matching `required_keywords` + any `any_keywords`."""
+        req = [k.strip().casefold() for k in required_keywords if k and k.strip()]
+        any_of = [k.strip().casefold() for k in any_keywords if k and k.strip()]
+        if not req:
+            raise ValueError("At least one required keyword is needed to match a notification.")
+
+        deadline = time.monotonic() + timeout
+        last_refresh = 0.0
+
+        def _check(_d) -> str | None:
+            nonlocal last_refresh
+            now_t = time.monotonic()
+            if now_t - last_refresh >= refresh_interval:
+                if last_refresh > 0:
+                    self.driver.refresh()
+                    self.wait_for_page_load()
+                last_refresh = now_t
+
+            try:
+                texts = self.get_notification_texts(ignore_ids=ignore_ids)
+            except LookupError:
+                texts = []
+
+            for entry in texts:
+                if self._matches_keywords(entry, req, any_of):
+                    return entry
+
+            if check_history_pages > 0:
+                hist = self.find_in_notification_history(
+                    req,
+                    any_keywords=any_of,
+                    max_pages=check_history_pages,
+                    ignore_ids=ignore_ids,
+                )
+                if hist:
+                    return hist
+            return None
+
+        try:
+            return WebDriverWait(self.driver, max(timeout, 3), poll_frequency=1.0).until(_check)
+        except TimeoutException as exc:
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"System notification matching {list(required_keywords)} "
+                    f"(with any of {list(any_keywords)}) did not appear within {timeout}s."
+                ) from exc
+            raise
+
 
 class EmailNotificationChecker:
     """Email verification helper supporting single-process Windows Outlook COM polling and IMAP."""
@@ -175,6 +294,8 @@ $ProgressPreference = 'SilentlyContinue'
 $account = __ACCOUNT_JSON__ | ConvertFrom-Json
 $rawKeywords = __KEYWORDS_JSON__ | ConvertFrom-Json
 $keywords = @($rawKeywords | ForEach-Object { [string]$_ })
+$rawAnyKeywords = __ANY_KEYWORDS_JSON__ | ConvertFrom-Json
+$anyKeywords = @($rawAnyKeywords | ForEach-Object { [string]$_ } | Where-Object { $_ })
 $minEpoch = [double](__MIN_EPOCH_JSON__ | ConvertFrom-Json)
 $timeoutSec = [double](__TIMEOUT_JSON__ | ConvertFrom-Json)
 $pollSec = [double](__POLL_JSON__ | ConvertFrom-Json)
@@ -212,7 +333,8 @@ while ($true) {
             $items = $folder.Items
             if (-not $items -or $items.Count -le 0) { continue }
             $items.Sort('[ReceivedTime]', $true)
-            $limit = [Math]::Min(25, $items.Count)
+            $maxScan = if ($minEpoch -gt 0) { 25 } else { 50 }
+            $limit = [Math]::Min($maxScan, $items.Count)
             for ($i = 1; $i -le $limit; $i++) {
                 try {
                     $it = $items.Item($i)
@@ -235,6 +357,16 @@ while ($true) {
                             $matched = $false
                             break
                         }
+                    }
+                    if ($matched -and $anyKeywords.Count -gt 0) {
+                        $anyHit = $false
+                        foreach ($akw in $anyKeywords) {
+                            if ($hay.Contains(([string]$akw).ToLowerInvariant())) {
+                                $anyHit = $true
+                                break
+                            }
+                        }
+                        if (-not $anyHit) { $matched = $false }
                     }
                     if ($matched) {
                         @{
@@ -325,6 +457,7 @@ while ($true) {
         poll_interval: float,
         min_received_epoch: float | None = None,
         expected_recipient: str = "",
+        any_wanted: list[str] | None = None,
     ) -> tuple[bool, str]:
         """Poll Windows Outlook COM inside one PowerShell process for fast, low-overhead detection."""
         account = str((self.settings or {}).get("account") or "")
@@ -337,6 +470,7 @@ while ($true) {
             self._OUTLOOK_POLL_SCRIPT
             .replace("__ACCOUNT_JSON__", _ps_json(account))
             .replace("__KEYWORDS_JSON__", _ps_json(wanted))
+            .replace("__ANY_KEYWORDS_JSON__", _ps_json(list(any_wanted or [])))
             .replace("__MIN_EPOCH_JSON__", _ps_json(float(min_received_epoch or 0)))
             .replace("__TIMEOUT_JSON__", _ps_json(float(timeout)))
             .replace("__POLL_JSON__", _ps_json(float(max(poll_interval, 1.0))))
@@ -387,6 +521,7 @@ while ($true) {
         poll_interval: float,
         min_received_epoch: float | None = None,
         expected_recipient: str = "",
+        any_wanted: list[str] | None = None,
     ) -> tuple[bool, str]:
         host = str(self.settings["host"])
         port = int(self.settings.get("port", 993))
@@ -446,7 +581,9 @@ while ($true) {
                             subject = self._decode_header_value(parsed.get("Subject"))
                             body = self._extract_body(parsed)
                             haystack = f"{subject}\n{body}".casefold()
-                            if all(kw in haystack for kw in wanted):
+                            if all(kw in haystack for kw in wanted) and (
+                                not any_wanted or any(akw in haystack for akw in any_wanted)
+                            ):
                                 return True, f"Email found in {target_folder} with subject '{subject}'."
                 except Exception as exc:
                     if client is not None:
@@ -477,8 +614,9 @@ while ($true) {
         poll_interval: float = 2.0,
         min_received_epoch: float | None = None,
         expected_recipient: str = "",
+        any_keywords: Sequence[str] = (),
     ) -> tuple[bool, str]:
-        """Poll recent mailbox messages (Windows Outlook desktop or IMAP) for all `keywords`."""
+        """Poll recent mailbox messages (Windows Outlook desktop or IMAP) for all `keywords` (and optional `any_keywords`)."""
         del since_minutes  # retained for call-site backward compatibility
         if not self.is_configured():
             return False, (
@@ -487,6 +625,7 @@ while ($true) {
             )
 
         wanted = [k.strip().casefold() for k in keywords if k and k.strip()]
+        any_wanted = [k.strip().casefold() for k in any_keywords if k and k.strip()]
         if not wanted:
             return False, "At least one keyword is required to match an email."
 
@@ -498,6 +637,7 @@ while ($true) {
                 poll_interval=poll_interval,
                 min_received_epoch=min_received_epoch,
                 expected_recipient=expected_recipient,
+                any_wanted=any_wanted,
             )
         return self._poll_imap(
             wanted,
@@ -506,4 +646,5 @@ while ($true) {
             poll_interval=poll_interval,
             min_received_epoch=min_received_epoch,
             expected_recipient=expected_recipient,
+            any_wanted=any_wanted,
         )
