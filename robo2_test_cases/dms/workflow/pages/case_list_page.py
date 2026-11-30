@@ -247,6 +247,14 @@ class CaseListPage(BasePage):
         return cleaned
 
     def assert_search_results_match_column(self, column_name: str, term: str) -> int:
+        """Verify a search on `column_name`.
+
+        The Robo2mation search box is a GLOBAL (all-column) search, so:
+        - every returned row must contain the term in SOME column, and
+        - at least one row must contain it in the target column.
+        Low-information terms (e.g. Task '1' / '2', which are just step numbers) also hit
+        App IDs and dates, so rows whose Task cell differs are valid results and must not fail.
+        """
         rows = self.get_visible_rows()
         if not rows:
             raise AssertionError(f"Search by '{column_name}' = '{term}' returned zero rows.")
@@ -259,13 +267,20 @@ class CaseListPage(BasePage):
             ),
             None,
         )
+
+        target_hits = 0
         for idx, row in enumerate(rows, start=1):
-            haystack = row[matched_key] if matched_key is not None else " ".join(row.values())
-            if needle not in haystack.casefold():
+            if needle not in " ".join(row.values()).casefold():
                 raise AssertionError(
-                    f"Row {idx} column '{matched_key or column_name}' ({haystack!r}) "
-                    f"did not match search term '{term}'."
+                    f"Row {idx} does not contain search term '{term}' in any column: {row}"
                 )
+            if matched_key is not None and needle in row[matched_key].casefold():
+                target_hits += 1
+        if matched_key is not None and target_hits == 0:
+            raise AssertionError(
+                f"Search by '{column_name}' = '{term}' returned {len(rows)} row(s), "
+                f"but none had '{term}' in column '{matched_key}'."
+            )
         return len(rows)
 
     def open_filter_panel(self) -> None:
