@@ -334,7 +334,13 @@ class CaseListPage(BasePage):
 
     def double_click_row(self, identifier: str | None = None) -> None:
         row = self._resolve_row(identifier)
-        self.double_click(row)
+        cells = [
+            td for td in row.find_elements(By.TAG_NAME, "td")
+            if td.is_displayed()
+            and not td.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], a")
+        ]
+        target = cells[1] if len(cells) > 1 else (cells[0] if cells else row)
+        self.double_click(target)
         self.wait_for_page_load()
         self.wait_for_ajax_idle()
 

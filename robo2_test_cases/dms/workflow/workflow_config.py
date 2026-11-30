@@ -114,6 +114,7 @@ ROUTE_UNCLAIMED: str = "/workflow/case/non_claimed"
 ROUTE_PARTICIPATED: str = "/workflow/case/participated"
 ROUTE_SELF_DELEGATION: str = "/delegate_user/"
 ROUTE_MANAGE_DELEGATION: str = "/workflow/manage_process/delegatee/"
+ROUTE_REASSIGN: str = "/workflow/manage_process/reassign"
 
 
 def route_url(route: str) -> str:

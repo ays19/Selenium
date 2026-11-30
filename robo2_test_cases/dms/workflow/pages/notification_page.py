@@ -168,10 +168,12 @@ class EmailNotificationChecker:
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $account = __ACCOUNT_JSON__ | ConvertFrom-Json
-$keywords = @(__KEYWORDS_JSON__ | ConvertFrom-Json)
+$rawKeywords = __KEYWORDS_JSON__ | ConvertFrom-Json
+$keywords = @($rawKeywords | ForEach-Object { [string]$_ })
 $minEpoch = [double](__MIN_EPOCH_JSON__ | ConvertFrom-Json)
 $ol = New-Object -ComObject Outlook.Application
 $ns = $ol.GetNamespace('MAPI')
+try { $ns.Logon($null, $null, $false, $false) } catch {}
 try { $ns.SendAndReceive($false) } catch {}
 $store = $null
 if ($account) {
@@ -184,48 +186,53 @@ if (-not $store) {
     try { $store = $ns.GetDefaultFolder(6).Store } catch {}
 }
 $accountName = if ($store) { [string]$store.DisplayName } else { [string]$account }
-foreach ($fid in @(6, 23)) {
-    try {
-        $folder = if ($store) { $store.GetDefaultFolder($fid) } else { $ns.GetDefaultFolder($fid) }
-        if (-not $folder) { continue }
-        $items = $folder.Items
-        if (-not $items -or $items.Count -le 0) { continue }
-        $items.Sort('[ReceivedTime]', $true)
-        $limit = [Math]::Min(25, $items.Count)
-        for ($i = 1; $i -le $limit; $i++) {
-            try {
-                $it = $items.Item($i)
-                if (-not $it) { continue }
-                if ($minEpoch -gt 0) {
-                    $recEpoch = [DateTimeOffset]::new($it.ReceivedTime.ToUniversalTime()).ToUnixTimeSeconds()
-                    if ($recEpoch -lt $minEpoch) { continue }
-                }
-                $subj = [string]$it.Subject
-                $body = [string]$it.Body
-                $hay = ($subj + "`n" + $body).ToLowerInvariant()
-                $matched = $true
-                foreach ($kw in $keywords) {
-                    if (-not $hay.Contains($kw.ToLowerInvariant())) {
-                        $matched = $false
-                        break
+for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    if ($attempt -gt 0) {
+        Start-Sleep -Seconds 6
+    }
+    foreach ($fid in @(6, 23)) {
+        try {
+            $folder = if ($store) { $store.GetDefaultFolder($fid) } else { $ns.GetDefaultFolder($fid) }
+            if (-not $folder) { continue }
+            $items = $folder.Items
+            if (-not $items -or $items.Count -le 0) { continue }
+            $items.Sort('[ReceivedTime]', $true)
+            $limit = [Math]::Min(25, $items.Count)
+            for ($i = 1; $i -le $limit; $i++) {
+                try {
+                    $it = $items.Item($i)
+                    if (-not $it) { continue }
+                    if ($minEpoch -gt 0) {
+                        $recEpoch = [DateTimeOffset]::new($it.ReceivedTime.ToUniversalTime()).ToUnixTimeSeconds()
+                        if ($recEpoch -lt $minEpoch) { continue }
                     }
+                    $subj = [string]$it.Subject
+                    $body = [string]$it.Body
+                    $hay = ($subj + "`n" + $body).ToLowerInvariant()
+                    $matched = $true
+                    foreach ($kw in $keywords) {
+                        if (-not $hay.Contains(([string]$kw).ToLowerInvariant())) {
+                            $matched = $false
+                            break
+                        }
+                    }
+                    if ($matched) {
+                        @{
+                            found = $true
+                            folder = [string]$folder.Name
+                            account = $accountName
+                            subject = $subj
+                            received = ([string]$it.ReceivedTime)
+                        } | ConvertTo-Json -Compress
+                        exit 0
+                    }
+                } catch {
+                    continue
                 }
-                if ($matched) {
-                    @{
-                        found = $true
-                        folder = [string]$folder.Name
-                        account = $accountName
-                        subject = $subj
-                        received = ([string]$it.ReceivedTime)
-                    } | ConvertTo-Json -Compress
-                    exit 0
-                }
-            } catch {
-                continue
             }
+        } catch {
+            continue
         }
-    } catch {
-        continue
     }
 }
 @{ found = $false; account = $accountName } | ConvertTo-Json -Compress
@@ -306,7 +313,7 @@ foreach ($fid in @(6, 23)) {
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=25,
+            timeout=35,
         )
         if proc.returncode != 0:
             err = self._clean_ps_error(proc.stderr or proc.stdout or "")

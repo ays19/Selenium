@@ -9,6 +9,7 @@ from .delegation_page import DelegationPage
 from .global_search_page import GlobalSearchPage
 from .login_page import LoginError, LoginPage
 from .notification_page import EmailNotificationChecker, NotificationPage
+from .reassign_page import ReassignPage
 
 __all__ = [
     "BasePage",
@@ -19,6 +20,7 @@ __all__ = [
     "CaseFormPage",
     "CaseSummaryPage",
     "DelegationPage",
+    "ReassignPage",
     "NotificationPage",
     "EmailNotificationChecker",
     "GlobalSearchPage",

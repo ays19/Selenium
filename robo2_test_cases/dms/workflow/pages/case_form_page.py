@@ -339,12 +339,22 @@ class CaseFormPage(BasePage):
     def has_reject_button(self) -> bool:
         return bool(self.visible_elements(*self.REJECT_BTN_LOCATOR)) or self.find_by_label("Reject") is not None
 
+    def has_approve_button(self) -> bool:
+        if self.visible_elements(*self.SUBMIT_BTN_LOCATOR):
+            return True
+        if not self.visible_elements(*self.EFORM_LOCATOR):
+            return False
+        return any(
+            self.find_by_label(lbl) is not None
+            for lbl in ("Approve", "Submit/Approve", "Submit", "Complete")
+        )
+
     def _submit_action_and_wait(
         self,
         btn: WebElement,
         confirm_labels: tuple[str, ...],
         fallback_msg: str,
-        timeout: int = 15,
+        timeout: int = 25,
     ) -> tuple[bool, str]:
         had_new_form = bool(self.visible_elements(*self.EFORM_LOCATOR))
         boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
@@ -373,6 +383,22 @@ class CaseFormPage(BasePage):
         self.confirm_any(confirm_labels)
 
         def _poll_submit(d):
+            for modal in d.find_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup"):
+                try:
+                    if not modal.is_displayed() or not self._is_swal_prompt(modal):
+                        continue
+                    modal_txt = (modal.text or "").casefold()
+                    if "upload files" in modal_txt and "dms" in modal_txt:
+                        cancel_btns = [
+                            b for b in modal.find_elements(By.CSS_SELECTOR, ".swal2-cancel")
+                            if b.is_displayed() and b.is_enabled()
+                        ]
+                        if cancel_btns:
+                            self.click(cancel_btns[0])
+                            return None
+                except StaleElementReferenceException:
+                    continue
+
             for is_danger, is_success_cls, txt in self._visible_message_boxes(d):
                 if txt in boxes_before:
                     continue
@@ -426,13 +452,14 @@ class CaseFormPage(BasePage):
                 self.find_by_label("Submit")
                 or self.find_by_label("Approve")
                 or self.find_by_label("Submit/Approve")
+                or self.find_by_label("Complete")
             )
         )
         if btn is None:
             raise LookupError("Could not locate 'Submit' or 'Approve' button.")
         return self._submit_action_and_wait(
             btn,
-            ("yes", "ok", "submit", "approve", "confirm"),
+            ("yes", "ok", "submit", "approve", "complete", "confirm"),
             "Application submitted successfully.",
         )
 

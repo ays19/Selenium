@@ -693,6 +693,11 @@ MODULES = {
                 "workflow/wf190_application_delegated_notification.py",
                 "Application Mail/System Notification (Delegated User)",
             ),
+            (
+                "WF-TC191",
+                "workflow/wf191_application_completion_notification.py",
+                "Application Mail/System Notification (Completion of Application)",
+            ),
         ],
     },
     "Report": {
