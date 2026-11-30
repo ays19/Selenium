@@ -1658,6 +1658,17 @@ class WorkflowFlowsMixin:
                         self.cases.wait_for_ajax_idle()
             return self.form.assert_application_opened(expected_app_id=app_id)
 
+    def open_and_verify_inbox_summary(self, app_id: str, via: str = "app_id") -> str:
+        """Open Application Summary for `app_id` from Inbox via `'app_id'` link or `'button'` and assert it loaded."""
+        self.open_inbox()
+        with self.step(f"Open Application Summary for '{app_id}' from Inbox (via {via})"):
+            self.cases.open_summary(app_id, via=via)
+            self.summary.assert_summary_loaded(app_id=app_id)
+            info_text = self.summary.get_general_information()
+            if not info_text.strip():
+                raise AssertionError(f"Application Summary for '{app_id}' shows no application details.")
+            return info_text
+
     def submit_and_verify_inbox_application(
         self,
         process_key: str = "default",
