@@ -723,6 +723,11 @@ MODULES = {
                 "workflow/wf196_inbox_submit_approve.py",
                 "Inbox (Submit/Approve Application)",
             ),
+            (
+                "WF-TC197",
+                "workflow/wf197_inbox_search.py",
+                "Inbox (Search by App ID, Process Name, Task & Sent By)",
+            ),
         ],
     },
     "Report": {

@@ -1698,3 +1698,51 @@ class WorkflowFlowsMixin:
             "next_task": next_task_text,
             "next_user": next_user,
         }
+
+    def verify_queue_search_fields(
+        self,
+        queue_key: str = "inbox",
+        columns: Sequence[str] | None = None,
+        ensure_row_fn: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """Data-driven search verification across every configured searchable column of `queue_key`."""
+        qkey = queue_key.strip().lower()
+        route = data.QUEUE_ROUTES.get(qkey)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        target_columns = tuple(columns) if columns is not None else data.QUEUE_SEARCH_COLUMNS.get(qkey, ())
+        if not target_columns:
+            raise ValueError(f"No search columns configured for queue '{queue_key}'.")
+
+        label = qkey.replace("_", " ").title()
+        self.open_queue(route, label)
+        if self.cases.row_count() == 0 and ensure_row_fn is not None:
+            ensure_row_fn()
+            self.open_queue(route, label)
+
+        total_rows = self.cases.assert_has_rows(qkey)
+        discovered = self.cases.discover_row_values(target_columns)
+        missing = [col for col in target_columns if not discovered.get(col)]
+        if missing:
+            raise SetupError(
+                f"Could not discover sample values for column(s) {missing} on {label} queue."
+            )
+
+        results: list[tuple[str, str, int]] = []
+        for col in target_columns:
+            term = self.cases.normalize_search_term(col, discovered[col])
+            with self.step(f"Search {qkey} by {col} = '{term}'"):
+                self.cases.search(term)
+                matched = self.cases.assert_search_results_match_column(col, term)
+                results.append((col, term, matched))
+
+        with self.step(f"Clear search on {qkey} queue"):
+            self.cases.clear_search()
+            if self.cases.row_count() < 1:
+                raise AssertionError(f"Expected rows to restore after clearing search on {label} queue.")
+
+        return {
+            "queue": qkey,
+            "total_rows": total_rows,
+            "searches": results,
+        }

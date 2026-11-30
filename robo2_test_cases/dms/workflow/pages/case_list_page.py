@@ -1,6 +1,7 @@
 """Page Object for Workflow case queue screens (Inbox, Draft, Query, At Risk, Overdue, Unclaimed, Participated)."""
 from __future__ import annotations
 
+import re
 from typing import Sequence
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
@@ -129,9 +130,18 @@ class CaseListPage(BasePage):
         self.wait_for_ajax_idle()
         return len(self._non_empty_rows())
 
+    def _column_headers(self, table: WebElement) -> list[str]:
+        scroll_ths = self.driver.find_elements(*self.SCROLL_HEAD_HEADER_LOCATOR)
+        if scroll_ths:
+            return [th.text.strip() or f"col_{idx}" for idx, th in enumerate(scroll_ths)]
+        return [
+            th.text.strip() or f"col_{idx}"
+            for idx, th in enumerate(table.find_elements(*self.TABLE_HEADER_LOCATOR))
+        ]
+
     def get_visible_rows(self) -> list[dict[str, str]]:
         table = self.wait_for_table_ready()
-        headers = [th.text.strip() or f"col_{idx}" for idx, th in enumerate(table.find_elements(*self.TABLE_HEADER_LOCATOR))]
+        headers = self._column_headers(table)
         result: list[dict[str, str]] = []
         for tr in self._non_empty_rows():
             cells = tr.find_elements(By.TAG_NAME, "td")
@@ -223,6 +233,39 @@ class CaseListPage(BasePage):
         for idx, tr in enumerate(rows, start=1):
             if needle not in tr.text.casefold():
                 raise AssertionError(f"Row {idx} did not match search term '{term}': {tr.text}")
+        return len(rows)
+
+    @staticmethod
+    def normalize_search_term(column_name: str, raw_value: str) -> str:
+        """Extract searchable token (e.g., parenthesized username for 'Sent By' / 'Initiator' columns)."""
+        cleaned = (raw_value or "").strip()
+        col_norm = BasePage.normalize(column_name)
+        if col_norm in ("sent by", "send by", "initiator"):
+            match = re.search(r"\(([^()]+)\)\s*$", cleaned)
+            if match:
+                return match.group(1).strip()
+        return cleaned
+
+    def assert_search_results_match_column(self, column_name: str, term: str) -> int:
+        rows = self.get_visible_rows()
+        if not rows:
+            raise AssertionError(f"Search by '{column_name}' = '{term}' returned zero rows.")
+        wanted_col = self.normalize(column_name)
+        needle = term.strip().casefold()
+        matched_key = next(
+            (
+                hdr for hdr in rows[0].keys()
+                if wanted_col and (wanted_col == self.normalize(hdr) or wanted_col in self.normalize(hdr))
+            ),
+            None,
+        )
+        for idx, row in enumerate(rows, start=1):
+            haystack = row[matched_key] if matched_key is not None else " ".join(row.values())
+            if needle not in haystack.casefold():
+                raise AssertionError(
+                    f"Row {idx} column '{matched_key or column_name}' ({haystack!r}) "
+                    f"did not match search term '{term}'."
+                )
         return len(rows)
 
     def open_filter_panel(self) -> None:
