@@ -283,6 +283,29 @@ class CaseListPage(BasePage):
             )
         return len(rows)
 
+    def assert_all_rows_match_column(self, column_name: str, expected: str) -> int:
+        """Assert at least one row is shown and every visible row has `expected` in `column_name` (filter check)."""
+        rows = self.get_visible_rows()
+        if not rows:
+            raise AssertionError(f"Filter by '{column_name}' = '{expected}' returned zero rows.")
+        wanted_col = self.normalize(column_name)
+        key = next(
+            (
+                hdr for hdr in rows[0].keys()
+                if wanted_col and (wanted_col == self.normalize(hdr) or wanted_col in self.normalize(hdr))
+            ),
+            None,
+        )
+        if key is None:
+            raise AssertionError(f"Column '{column_name}' was not found. Headers: {list(rows[0].keys())}")
+        wanted = expected.strip().casefold()
+        for idx, row in enumerate(rows, start=1):
+            if wanted not in row[key].casefold():
+                raise AssertionError(
+                    f"Row {idx} column '{key}' ('{row[key]}') does not match filter '{expected}'."
+                )
+        return len(rows)
+
     def open_filter_panel(self) -> None:
         panels = self.visible_elements(*self.FILTER_PANEL_LOCATOR)
         if panels:

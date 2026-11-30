@@ -1783,3 +1783,38 @@ class WorkflowFlowsMixin:
             "total_rows": total_rows,
             "searches": results,
         }
+
+    def verify_queue_process_filter(
+        self,
+        queue_key: str = "inbox",
+        ensure_row_fn: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """Select a process in the `queue_key` filter and verify only that process' applications are shown."""
+        qkey = queue_key.strip().lower()
+        route = data.QUEUE_ROUTES.get(qkey)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        if "Process" not in data.QUEUE_FILTER_TYPES.get(qkey, ()):
+            raise ValueError(f"Queue '{queue_key}' has no Process filter configured.")
+
+        label = qkey.replace("_", " ").title()
+        self.open_queue(route, label)
+        if self.cases.row_count() == 0 and ensure_row_fn is not None:
+            ensure_row_fn()
+            self.open_queue(route, label)
+
+        total_rows = self.cases.assert_has_rows(qkey)
+        process_name = self.cases.discover_row_values(("Process Name",)).get("Process Name", "")
+        if not process_name:
+            raise SetupError(f"Could not discover a Process Name on {label} queue.")
+
+        with self.step(f"Filter {qkey} by Process = '{process_name}'"):
+            chosen = self.cases.filter_by_process(process_name)
+            shown_rows = self.cases.assert_all_rows_match_column("Process Name", process_name)
+
+        return {
+            "queue": qkey,
+            "process": chosen or process_name,
+            "total_rows": total_rows,
+            "shown_rows": shown_rows,
+        }
