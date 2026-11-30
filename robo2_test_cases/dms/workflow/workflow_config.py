@@ -81,9 +81,9 @@ except ValueError:
     DEFAULT_TIMEOUT = 15
 
 try:
-    EMAIL_WAIT_TIMEOUT: int = int(env_str("WORKFLOW_EMAIL_TIMEOUT", default="62"))
+    EMAIL_WAIT_TIMEOUT: int = int(env_str("WORKFLOW_EMAIL_TIMEOUT", default="90"))
 except ValueError:
-    EMAIL_WAIT_TIMEOUT = 62
+    EMAIL_WAIT_TIMEOUT = 90
 
 # Shared directories
 SCREENSHOT_DIR: Path = resolve_dir(
@@ -235,6 +235,20 @@ def is_headless() -> bool:
 
 def require_email_check() -> bool:
     return env_bool("WORKFLOW_REQUIRE_EMAIL", default=False)
+
+
+def allow_approver_reassign() -> bool:
+    """Whether multi-step approval tests may delegate/reassign unconfigured approvers."""
+    return env_bool("WORKFLOW_ALLOW_APPROVER_REASSIGN", default=True)
+
+
+def reuse_inbox_case() -> bool:
+    """Whether action tests may reuse an existing Inbox case instead of initiating a fresh one."""
+    return env_bool("WORKFLOW_REUSE_INBOX_CASE", default=False)
+
+
+def clean_allure_on_run_all() -> bool:
+    return env_bool("WORKFLOW_CLEAN_ALLURE", default=False)
 
 
 def require_env(name: str, hint: str = "") -> str:

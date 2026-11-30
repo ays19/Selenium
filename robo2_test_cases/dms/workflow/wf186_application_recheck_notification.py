@@ -12,15 +12,15 @@ FEATURE = "Application Mail/System Notification"
 
 
 def test_recheck_application_notification(session: c.WorkflowSession) -> str:
-    approver = session.login_as_role("approver")
-    app_id, baseline = session.open_inbox_case_for_action("recheck")
-    recheck_msg = session.recheck_open_case(app_id, tag="WF186")
-
-    back_user = session.login_as_role("back_task_user")
-    notify_summary = session.verify_new_notification(app_id, baseline)
+    res = session.run_inbox_action_notification_flow(
+        action="recheck",
+        recipient_role="back_task_user",
+        event_key="recheck",
+        tag="WF186",
+    )
     return (
-        f"Approver '{approver}' rechecked App ID '{app_id}' ({recheck_msg}). "
-        f"Back task user '{back_user}': {notify_summary}"
+        f"Approver '{res['actor']}' rechecked App ID '{res['app_id']}' ({res['action_msg']}). "
+        f"Back task user '{res['recipient']}': {res['notify_summary']}"
     )
 
 

@@ -12,18 +12,16 @@ FEATURE = "Application Mail/System Notification"
 
 
 def test_query_application_notification(session: c.WorkflowSession) -> str:
-    approver = session.login_as_role("approver")
-    app_id, baseline = session.open_inbox_case_for_action("query")
-    target_user = c.cfg.get_profile("initiator").username
-    _query_text, query_msg = session.send_query_on_open_case(
-        app_id, target_user=target_user, tag="WF188"
+    res = session.run_inbox_action_notification_flow(
+        action="query",
+        recipient_role="initiator",
+        event_key="query",
+        tag="WF188",
+        target_user_role="initiator",
     )
-
-    concerned_user = session.login_as_role("initiator")
-    notify_summary = session.verify_new_notification(app_id, baseline)
     return (
-        f"User '{approver}' sent query on App ID '{app_id}' ({query_msg}). "
-        f"Concerned user '{concerned_user}': {notify_summary}"
+        f"User '{res['actor']}' sent query on App ID '{res['app_id']}' ({res['action_msg']}). "
+        f"Concerned user '{res['recipient']}': {res['notify_summary']}"
     )
 
 

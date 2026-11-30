@@ -13,12 +13,11 @@ import sys
 
 WORKFLOW_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WORKFLOW_DIR.parent
-for _p in (str(WORKFLOW_DIR), str(PROJECT_ROOT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from env_config import env_str  # noqa: E402
-import workflow_config as cfg  # noqa: E402
+from workflow import workflow_config as cfg  # noqa: E402
 
 # Non-secret usernames resolved from config (never hardcoded)
 ADMIN_USER: str = cfg.admin_credentials()[0]
@@ -96,6 +95,54 @@ QUEUE_FILTER_TYPES: dict[str, tuple[str, ...]] = {
     "unclaimed": ("Process",),
     "participated": ("Process", "Status", "Initiator"),
 }
+
+# Event-specific notification keyword contracts (system bell + email)
+# Ensures each test verifies the EXACT notification event rather than any historical alert for an App ID.
+NOTIFICATION_EVENT_KEYWORDS: dict[str, dict[str, tuple[str, ...]]] = {
+    "initiate": {
+        "system": ("task",),
+        "email": ("new task",),
+    },
+    "recheck": {
+        "system": ("task",),
+        "email": ("new task",),
+    },
+    "reject": {
+        "system": ("reject",),
+        "email": ("reject",),
+    },
+    "query": {
+        "system": ("query",),
+        "email": ("query",),
+    },
+    "query_answer": {
+        "system": ("answer",),
+        "email": ("answer",),
+    },
+    "delegated": {
+        "system": ("task",),
+        "email": ("delegate",),
+    },
+    "complete": {
+        "system": ("complet",),
+        "email": ("complet",),
+    },
+}
+
+
+def build_notification_keywords(
+    event_key: str,
+    app_id: str,
+    channel: str = "system",
+) -> list[str]:
+    """Return `[app_id, *event_keywords]` for strict event + application notification verification."""
+    spec = NOTIFICATION_EVENT_KEYWORDS.get(event_key.strip().lower(), {})
+    extras = spec.get(channel, ())
+    keywords = [app_id] if app_id else []
+    for kw in extras:
+        if kw and kw.casefold() not in {k.casefold() for k in keywords}:
+            keywords.append(kw)
+    return keywords
 
 
 def unique_tag(prefix: str = "WF_AUTO") -> str:

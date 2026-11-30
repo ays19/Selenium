@@ -1,9 +1,9 @@
-"""Page Object handling Robo2mation authentication and multi-user session switching."""
+"""Page Object handling Robo2mation authentication and fast multi-user session switching."""
 from __future__ import annotations
 
 from contextlib import nullcontext
 
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.support import expected_conditions as EC
@@ -17,7 +17,7 @@ class LoginError(SetupError):
 
 
 class LoginPage(BasePage):
-    """Encapsulates login, logout, and user switching for Workflow tests."""
+    """Encapsulates login, logout, and cookie-cached multi-user switching for Workflow tests."""
 
     USERNAME_INPUT = (By.XPATH, "//input[contains(@placeholder, 'Username')]")
     PASSWORD_INPUT = (By.XPATH, "//input[contains(@placeholder, 'Password')]")
@@ -36,6 +36,7 @@ class LoginPage(BasePage):
         super().__init__(driver, wait)
         self.base_url = (base_url or "").rstrip("/")
         self.reporter = reporter
+        self._cookie_cache: dict[str, list[dict]] = {}
 
     def _step(self, title: str):
         if self.reporter and self.reporter.test_uuid:
@@ -44,7 +45,7 @@ class LoginPage(BasePage):
 
     def is_login_page_displayed(self, timeout: int = 5) -> bool:
         try:
-            WebDriverWait(self.driver, timeout).until(
+            WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(
                 EC.visibility_of_element_located(self.USERNAME_INPUT)
             )
             return True
@@ -63,22 +64,81 @@ class LoginPage(BasePage):
         except Exception:
             pass
 
+    def _save_cookies(self, username: str) -> None:
+        key = username.strip().casefold()
+        if not key:
+            return
+        try:
+            cookies = self.driver.get_cookies()
+            if cookies:
+                self._cookie_cache[key] = cookies
+        except Exception:
+            pass
+
+    def _try_restore_session(self, username: str, verify_route: str = "/workflow/case/inbox/") -> bool:
+        """Restore cached cookies for `username` and confirm the session is still valid on the server."""
+        key = username.strip().casefold()
+        cached = self._cookie_cache.get(key)
+        if not cached or not self.base_url:
+            return False
+
+        # Ensure browser is on the target origin before adding cookies
+        if self.base_url.casefold() not in (self.driver.current_url or "").casefold():
+            self.driver.get(f"{self.base_url}{self.LOGIN_ROUTE}")
+            self.wait_for_page_load()
+
+        self.clear_session()
+        added = 0
+        for cookie in cached:
+            payload = {
+                k: v for k, v in cookie.items()
+                if k in ("name", "value", "path", "domain", "secure", "httpOnly", "expiry", "sameSite")
+                and v is not None
+            }
+            if payload.get("sameSite") not in ("Strict", "Lax", "None"):
+                payload.pop("sameSite", None)
+            try:
+                self.driver.add_cookie(payload)
+                added += 1
+            except WebDriverException:
+                # Retry without explicit domain if Selenium rejects leading-dot host cookies
+                payload.pop("domain", None)
+                try:
+                    self.driver.add_cookie(payload)
+                    added += 1
+                except WebDriverException:
+                    continue
+
+        if added == 0:
+            self._cookie_cache.pop(key, None)
+            return False
+
+        path = verify_route if verify_route.startswith("/") else f"/{verify_route}"
+        self.driver.get(f"{self.base_url}{path}")
+        self.wait_for_page_load()
+        if "/login" in (self.driver.current_url or "").lower() or self.visible_elements(*self.USERNAME_INPUT):
+            self._cookie_cache.pop(key, None)
+            return False
+
+        self._save_cookies(username)
+        return True
+
     def login_as(self, username: str, password: str) -> None:
         if not self.base_url:
             raise LoginError("BASE_URL is not configured in dms/.env.")
 
         with self._step(f"Sign in as user '{username}'"):
             login_url = f"{self.base_url}{self.LOGIN_ROUTE}"
-            if "/login" not in (self.driver.current_url or "").lower() or not self.is_login_page_displayed(timeout=1):
+            if "/login" not in (self.driver.current_url or "").lower() or not self.visible_elements(*self.USERNAME_INPUT):
                 self.driver.get(login_url)
                 self.wait_for_page_load()
-                if not self.is_login_page_displayed(timeout=3):
+                if not self.visible_elements(*self.USERNAME_INPUT) and not self.is_login_page_displayed(timeout=2):
                     self.clear_session()
                     self.driver.get(login_url)
                     self.wait_for_page_load()
 
             try:
-                WebDriverWait(self.driver, 5).until(
+                WebDriverWait(self.driver, 5, poll_frequency=0.2).until(
                     EC.invisibility_of_element_located(self.PRELOADER)
                 )
             except TimeoutException:
@@ -115,6 +175,8 @@ class LoginPage(BasePage):
                     f"Login as '{username}' failed. Check dms/.env. Page message: {popup}"
                 ) from exc
 
+            self._save_cookies(username)
+
     def logout(self) -> None:
         with self._step("Log out of current session"):
             self.driver.get(f"{self.base_url}{self.LOGOUT_ROUTE}")
@@ -123,7 +185,17 @@ class LoginPage(BasePage):
             self.driver.get(f"{self.base_url}{self.LOGIN_ROUTE}")
             self.wait_for_page_load()
 
-    def switch_user(self, username: str, password: str) -> None:
+    def switch_user(
+        self,
+        username: str,
+        password: str,
+        previous_username: str = "",
+    ) -> None:
         with self._step(f"Switch session to user '{username}'"):
-            self.logout()
+            if previous_username:
+                self._save_cookies(previous_username)
+            if self._try_restore_session(username):
+                return
+            # Clear local browser cookies WITHOUT hitting /login/logout/ so cached sessions remain valid
+            self.clear_session()
             self.login_as(username, password)

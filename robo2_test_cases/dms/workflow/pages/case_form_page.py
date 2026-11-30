@@ -129,19 +129,25 @@ class CaseFormPage(BasePage):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def parse_app_id_from_text(text: str) -> str:
-        """Extract an application ID (e.g. APP-1234, #12345, or 4+ digit ID) from text."""
+    def _is_calendar_year(value: str) -> bool:
+        return value.isdigit() and len(value) == 4 and 1900 <= int(value) <= 2100
+
+    @classmethod
+    def parse_app_id_from_text(cls, text: str) -> str:
+        """Extract an application ID (e.g. APP-1234, #12345, or 5+ digit ID) from text, ignoring calendar years."""
         if not text:
             return ""
         for pattern in (
             r"\bAPP[-_]?\d+\b",
             r"(?:app(?:lication)?\s*(?:id|no\.?|number)?\s*[:#-]?\s*)(\d{3,})",
             r"#(\d{3,})",
-            r"\b\d{4,}\b",
+            r"\b(\d{5,})\b",
+            r"\b(\d{4})\b",
         ):
-            match = re.search(pattern, text, re.I)
-            if match:
-                return match.group(1) if match.lastindex else match.group(0)
+            for match in re.finditer(pattern, text, re.I):
+                candidate = (match.group(1) if match.lastindex else match.group(0)).strip()
+                if candidate and not cls._is_calendar_year(candidate):
+                    return candidate
         return ""
 
     def extract_app_id(self) -> str:
@@ -155,17 +161,17 @@ class CaseFormPage(BasePage):
             try:
                 if not el.is_displayed():
                     continue
-                attr = el.get_attribute("data-app-id") or ""
-                if attr.strip():
-                    return attr.strip()
-                match = re.search(r"\b(?:APP[-_]?\d+|\d{4,})\b", el.text or "", re.I)
-                if match:
-                    return match.group(0)
+                attr = (el.get_attribute("data-app-id") or "").strip()
+                if attr and not self._is_calendar_year(attr):
+                    return attr
+                parsed = self.parse_app_id_from_text(el.text or "")
+                if parsed:
+                    return parsed
             except StaleElementReferenceException:
                 continue
 
-        url_match = re.search(r"/(\d+)(?:/|$|\?)", self.driver.current_url)
-        if url_match:
+        url_match = re.search(r"/(\d{4,})(?:/|$|\?)", self.driver.current_url)
+        if url_match and not self._is_calendar_year(url_match.group(1)):
             return url_match.group(1)
         return ""
 
@@ -203,59 +209,73 @@ class CaseFormPage(BasePage):
         new_forms = self.visible_elements(*self.EFORM_LOCATOR)
         containers = new_forms or self.visible_elements(*self.EFORM_CONTAINER_LOCATOR)
         scope = containers[0] if new_forms else (containers[-1] if containers else None)
-        inputs = (
-            scope.find_elements(By.CSS_SELECTOR, "input:not([type='hidden']), textarea, select")
-            if scope is not None
-            else self.driver.find_elements(By.CSS_SELECTOR, "input:not([type='hidden']), textarea, select")
-        )
 
-        for elem in inputs:
+        # Single-RPC DOM scan identifies only empty, actionable fields to avoid per-element round-trips
+        candidates = self.driver.execute_script(
+            """
+            var root = arguments[0] || document;
+            var nodes = root.querySelectorAll("input:not([type='hidden']), textarea, select");
+            var skipTypes = {submit:1, button:1, reset:1, file:1, checkbox:1, radio:1, search:1};
+            var out = [];
+            for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                if (el.readOnly || el.disabled) continue;
+                var id = (el.id || '').trim();
+                var name = (el.name || '').trim();
+                if (id === 'search_text' || name.indexOf('init_') === 0 || name === '_tasks_label_') continue;
+                if (el.closest('.bs-searchbox, .select2-search')) continue;
+                var tag = el.tagName.toLowerCase();
+                var st = window.getComputedStyle(el);
+                var visible = st && st.display !== 'none' && st.visibility !== 'hidden'
+                    && (el.offsetWidth > 0 || el.offsetHeight > 0);
+                if (tag === 'select') {
+                    var curVal = (el.value || '').trim();
+                    if (curVal) continue;
+                    var firstOpt = '';
+                    for (var j = 0; j < el.options.length; j++) {
+                        if ((el.options[j].value || '').trim()) {
+                            firstOpt = (el.options[j].textContent || '').trim();
+                            break;
+                        }
+                    }
+                    if (!firstOpt) continue;
+                    out.push({el: el, tag: 'select', id: id, name: name, visible: visible, firstOpt: firstOpt});
+                } else {
+                    if (!visible) continue;
+                    var itype = (el.getAttribute('type') || 'text').toLowerCase();
+                    if (skipTypes[itype]) continue;
+                    if ((el.value || '').trim()) continue;
+                    out.push({el: el, tag: tag, id: id, name: name, itype: itype, visible: true});
+                }
+            }
+            return out;
+            """,
+            scope,
+        ) or []
+
+        for item in candidates:
             try:
-                if elem.get_attribute("readonly"):
-                    continue
-                tag_name = elem.tag_name.lower()
-                elem_id = (elem.get_attribute("id") or "").strip()
-                elem_name = (elem.get_attribute("name") or "").strip()
-                if elem_id == "search_text" or elem_name.startswith("init_") or elem_name == "_tasks_label_":
-                    continue
-                in_searchbox = self.driver.execute_script(
-                    "return Boolean(arguments[0].closest('.bs-searchbox, .select2-search'));",
-                    elem,
-                )
-                if in_searchbox:
-                    continue
-
-                if tag_name == "select":
-                    select = Select(elem)
-                    current = select.first_selected_option.get_attribute("value") if select.options else ""
-                    if current:
-                        continue
-                    first_opt = next((o for o in select.options if o.get_attribute("value")), None)
-                    if first_opt is None:
-                        continue
-                    if elem.is_displayed() and elem.is_enabled():
-                        select.select_by_visible_text(first_opt.text)
+                elem = item["el"]
+                elem_id = item.get("id", "")
+                elem_name = item.get("name", "")
+                if item.get("tag") == "select":
+                    first_opt = item.get("firstOpt", "")
+                    if item.get("visible"):
+                        Select(elem).select_by_visible_text(first_opt)
                         filled.append(elem_name or elem_id or "select")
-                    elif elem_id:
-                        bs_btns = self.visible_elements(By.CSS_SELECTOR, f"button[data-id='{elem_id}']")
-                        if bs_btns:
-                            self.pick_bootstrap_select(elem_id, first_opt.text.strip())
-                            filled.append(elem_name or elem_id)
+                    elif elem_id and self.visible_elements(By.CSS_SELECTOR, f"button[data-id='{elem_id}']"):
+                        self.pick_bootstrap_select(elem_id, first_opt)
+                        filled.append(elem_name or elem_id)
                     continue
 
-                if not elem.is_displayed() or not elem.is_enabled():
-                    continue
-                input_type = (elem.get_attribute("type") or "text").lower()
-                if input_type in ("submit", "button", "reset", "file", "checkbox", "radio", "search"):
-                    continue
-                if not (elem.get_attribute("value") or "").strip():
-                    descriptor = f"{elem_id} {elem_name}".lower()
-                    is_numeric = input_type == "number" or any(
-                        w in descriptor for w in ("age", "amount", "price", "qty", "quantity", "count")
-                    )
-                    val = "25" if is_numeric else sample_text
-                    self.safe_send_keys(elem, val, clear=True)
-                    filled.append(elem_name or elem_id or input_type)
+                itype = item.get("itype", "text")
+                descriptor = f"{elem_id} {elem_name}".lower()
+                is_numeric = itype == "number" or any(
+                    w in descriptor for w in ("age", "amount", "price", "qty", "quantity", "count")
+                )
+                val = "25" if is_numeric else sample_text
+                self.safe_send_keys(elem, val, clear=True)
+                filled.append(elem_name or elem_id or itype)
             except StaleElementReferenceException:
                 continue
         return filled
@@ -333,20 +353,34 @@ class CaseFormPage(BasePage):
         body = self.body_text().casefold()
         return any(word in body for word in self.SAVED_STATUS_WORDS)
 
+    def _has_action_button(
+        self,
+        primary_locator: tuple[str, str],
+        fallback_labels: tuple[str, ...],
+        require_eform: bool = False,
+    ) -> bool:
+        if self.visible_elements(*primary_locator):
+            return True
+        if require_eform and not self.visible_elements(*self.EFORM_LOCATOR):
+            return False
+        wanted = tuple(lbl.casefold() for lbl in fallback_labels)
+        for btn in self.visible_elements(By.CSS_SELECTOR, "button, a.btn, input[type='submit'], input[type='button']"):
+            text = (btn.text or btn.get_attribute("value") or "").strip().casefold()
+            if text and any(w in text for w in wanted):
+                return True
+        return False
+
     def has_recheck_button(self) -> bool:
-        return bool(self.visible_elements(*self.RECHECK_BTN_LOCATOR)) or self.find_by_label("Recheck") is not None
+        return self._has_action_button(self.RECHECK_BTN_LOCATOR, ("recheck",))
 
     def has_reject_button(self) -> bool:
-        return bool(self.visible_elements(*self.REJECT_BTN_LOCATOR)) or self.find_by_label("Reject") is not None
+        return self._has_action_button(self.REJECT_BTN_LOCATOR, ("reject",))
 
     def has_approve_button(self) -> bool:
-        if self.visible_elements(*self.SUBMIT_BTN_LOCATOR):
-            return True
-        if not self.visible_elements(*self.EFORM_LOCATOR):
-            return False
-        return any(
-            self.find_by_label(lbl) is not None
-            for lbl in ("Approve", "Submit/Approve", "Submit", "Complete")
+        return self._has_action_button(
+            self.SUBMIT_BTN_LOCATOR,
+            ("approve", "submit/approve", "submit", "complete"),
+            require_eform=True,
         )
 
     def _submit_action_and_wait(
@@ -358,37 +392,24 @@ class CaseFormPage(BasePage):
     ) -> tuple[bool, str]:
         had_new_form = bool(self.visible_elements(*self.EFORM_LOCATOR))
         boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
-        try:
-            self.driver.execute_script("""
-                sessionStorage.removeItem('__last_notify_msg');
-                sessionStorage.removeItem('__last_notify_type');
-                if (typeof window.notify === 'function' && !window.__notify_wrapped_wf) {
-                    var orig = window.__notify_orig || window.notify;
-                    window.__notify_orig = orig;
-                    window.notify = function(title, message, from, type) {
-                        var full = [title, message].filter(Boolean).join(' ').trim();
-                        if (full) {
-                            sessionStorage.setItem('__last_notify_msg', full);
-                            sessionStorage.setItem('__last_notify_type', String(type || '').toLowerCase());
-                        }
-                        return orig.apply(this, arguments);
-                    };
-                    window.__notify_wrapped_wf = true;
-                }
-            """)
-        except Exception:
-            pass
-
+        self._install_notify_hook()
         self.click(btn)
-        self.confirm_any(confirm_labels)
+
+        wanted_confirms = tuple(lbl.strip().lower() for lbl in confirm_labels if lbl and lbl.strip())
+        confirm_clicked = False
 
         def _poll_submit(d):
-            for modal in d.find_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup"):
+            nonlocal confirm_clicked
+            for modal in d.find_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup, .modal.in, .modal.show"):
                 try:
-                    if not modal.is_displayed() or not self._is_swal_prompt(modal):
+                    if not modal.is_displayed():
+                        continue
+                    cls = (modal.get_attribute("class") or "").lower()
+                    is_swal = "swal2-modal" in cls or "swal2-popup" in cls
+                    if is_swal and not self._is_swal_prompt(modal):
                         continue
                     modal_txt = (modal.text or "").casefold()
-                    if "upload files" in modal_txt and "dms" in modal_txt:
+                    if is_swal and "upload files" in modal_txt and "dms" in modal_txt:
                         cancel_btns = [
                             b for b in modal.find_elements(By.CSS_SELECTOR, ".swal2-cancel")
                             if b.is_displayed() and b.is_enabled()
@@ -396,45 +417,36 @@ class CaseFormPage(BasePage):
                         if cancel_btns:
                             self.click(cancel_btns[0])
                             return None
+                    if not confirm_clicked:
+                        has_err = any(
+                            e.is_displayed() for e in modal.find_elements(By.CSS_SELECTOR, ".swal2-error")
+                        )
+                        for cbtn in modal.find_elements(By.CSS_SELECTOR, ".swal2-confirm, button"):
+                            if not (cbtn.is_displayed() and cbtn.is_enabled()):
+                                continue
+                            ccls = (cbtn.get_attribute("class") or "").lower()
+                            if "disabled" in ccls or "swal2-cancel" in ccls:
+                                continue
+                            if any(w in (cbtn.text or "").lower() for w in wanted_confirms) or (
+                                "swal2-confirm" in ccls and not has_err
+                            ):
+                                self.click(cbtn)
+                                confirm_clicked = True
+                                return None
                 except StaleElementReferenceException:
                     continue
 
-            for is_danger, is_success_cls, txt in self._visible_message_boxes(d):
-                if txt in boxes_before:
-                    continue
-                classified = self._classify_message(txt, is_danger=is_danger, is_success_cls=is_success_cls)
-                if classified is not None:
-                    return classified
-            try:
-                saved = d.execute_script("return sessionStorage.getItem('__last_notify_msg') || '';")
-                saved_type = (
-                    d.execute_script("return sessionStorage.getItem('__last_notify_type') || '';") or ""
-                ).lower()
-            except Exception:
-                saved, saved_type = "", ""
-            if saved:
-                classified = self._classify_message(
-                    saved,
-                    is_danger=saved_type in ("danger", "error", "warning"),
-                    is_success_cls=saved_type == "success",
-                )
-                if classified is not None:
-                    return classified
+            result = self._poll_visible_or_hooked_message(d, boxes_before)
+            if result is not None:
+                return result
             if had_new_form and not self.visible_elements(*self.EFORM_LOCATOR):
                 return True, fallback_msg
             return None
 
-        ok, message = WebDriverWait(self.driver, timeout).until(_poll_submit)
-        try:
-            self.driver.execute_script(
-                "sessionStorage.removeItem('__last_notify_msg'); sessionStorage.removeItem('__last_notify_type');"
-            )
-        except Exception:
-            pass
+        ok, message = WebDriverWait(self.driver, timeout, poll_frequency=0.25).until(_poll_submit)
+        self._clear_notify_hook()
         self.dismiss_result_swal()
-        message = re.sub(r"<[^>]+>", " ", message)
-        message = re.sub(r"^[×x]?\s*close\s*", "", " ".join(message.split()), flags=re.I)
-        return ok, message
+        return ok, self._clean_message_text(message)
 
     def submit_or_approve(
         self,
@@ -531,10 +543,17 @@ class CaseFormPage(BasePage):
             raise SetupError("Query To user dropdown (#query_user_to) did not load any users.") from exc
 
         wanted = target_user.strip().casefold()
-        chosen = next(
-            (name for name in available if wanted and wanted in name.casefold()),
-            available[0],
-        )
+        if wanted:
+            chosen = next(
+                (name for name in available if wanted in name.casefold()),
+                None,
+            )
+            if chosen is None:
+                raise SetupError(
+                    f"Target user '{target_user}' not found in #query_user_to. Available: {available}"
+                )
+        else:
+            chosen = available[0]
         self.pick_bootstrap_select("query_user_to", chosen)
 
         def _send():

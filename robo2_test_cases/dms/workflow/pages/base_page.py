@@ -46,6 +46,11 @@ class BasePage:
         ".Toastify__toast, .mat-snack-bar-container, .ant-message, .growl-animated, "
         "[data-notify], [data-growl='container']"
     )
+    TRANSIENT_TOAST_SELECTOR = (
+        ".toast, .swal2-popup, .swal2-modal, .snackbar, .Toastify__toast, "
+        ".mat-snack-bar-container, .ant-message, .growl-animated, "
+        "[data-notify], [data-growl='container']"
+    )
     MODAL_XPATH = (
         "//div[contains(concat(' ', normalize-space(@class), ' '), ' modal ') "
         "and (contains(concat(' ', normalize-space(@class), ' '), ' in ') or contains(@class, 'show'))]"
@@ -84,13 +89,9 @@ class BasePage:
         "claimed",
         "unclaimed",
         "saved",
-        "draft",
         "deleted",
         "created",
         "updated",
-        "reminder",
-        "priority",
-        "query",
         "sent",
         "escalated",
         "completed",
@@ -155,26 +156,35 @@ class BasePage:
     def wait_for_ajax_idle(self, timeout: int = 8) -> None:
         """Wait until visible spinners, DataTables loaders, and jQuery AJAX calls finish."""
         def _is_idle(d: WebDriver) -> bool:
-            if self.visible_elements(By.CSS_SELECTOR, self.LOADING_INDICATORS_SELECTOR):
-                return False
             try:
                 return bool(
                     d.execute_script(
-                        "var els = document.querySelectorAll('[style*=\"--datatable-loading-index\"]');"
-                        "for (var i = 0; i < els.length; i++) {"
-                        "  var v = parseInt(els[i].style.getPropertyValue('--datatable-loading-index'), 10);"
-                        "  if (!isNaN(v) && v > 0) return false;"
-                        "}"
-                        "return !window.jQuery || window.jQuery.active === 0;"
+                        """
+                        var loaders = document.querySelectorAll(arguments[0]);
+                        for (var i = 0; i < loaders.length; i++) {
+                            var st = window.getComputedStyle(loaders[i]);
+                            if (st && st.display !== 'none' && st.visibility !== 'hidden'
+                                && (loaders[i].offsetWidth > 0 || loaders[i].offsetHeight > 0)) {
+                                return false;
+                            }
+                        }
+                        var els = document.querySelectorAll('[style*="--datatable-loading-index"]');
+                        for (var j = 0; j < els.length; j++) {
+                            var v = parseInt(els[j].style.getPropertyValue('--datatable-loading-index'), 10);
+                            if (!isNaN(v) && v > 0) return false;
+                        }
+                        return !window.jQuery || window.jQuery.active === 0;
+                        """,
+                        self.LOADING_INDICATORS_SELECTOR,
                     )
                 )
             except Exception:
                 return True
 
         try:
-            WebDriverWait(self.driver, timeout).until(_is_idle)
+            WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(_is_idle)
         except TimeoutException:
-            pass
+            print(f"   [Debug] wait_for_ajax_idle timed out after {timeout}s on {self.driver.current_url}")
 
     def body_text(self) -> str:
         for _ in range(3):
@@ -411,15 +421,8 @@ class BasePage:
             except (TimeoutException, StaleElementReferenceException, NoSuchElementException):
                 pass
 
-    def message_after(self, action, timeout: int = 20) -> tuple[bool, str]:
-        """Run `action()` and wait for a confirmation/error toast, alert, or SweetAlert message."""
-        try:
-            WebDriverWait(self.driver, 4).until(
-                lambda _d: not self.visible_elements(By.CSS_SELECTOR, self.MESSAGE_BOX_SELECTOR)
-            )
-        except TimeoutException:
-            pass
-
+    def _install_notify_hook(self) -> None:
+        """Wrap `window.notify` once per page so transient toast messages are never missed."""
         try:
             self.driver.execute_script("""
                 sessionStorage.removeItem('__last_notify_msg');
@@ -441,37 +444,26 @@ class BasePage:
         except Exception:
             pass
 
-        boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
-        action()
-
-        def _poll_message(d: WebDriver):
-            for is_danger, is_success_cls, txt in self._visible_message_boxes(d):
-                if txt in boxes_before:
-                    continue
-                classified = self._classify_message(txt, is_danger=is_danger, is_success_cls=is_success_cls)
-                if classified is not None:
-                    return classified
-            try:
-                saved = d.execute_script("return sessionStorage.getItem('__last_notify_msg') || '';")
-                saved_type = (
-                    d.execute_script("return sessionStorage.getItem('__last_notify_type') || '';") or ""
-                ).lower()
-            except Exception:
-                saved, saved_type = "", ""
-            if saved:
-                return self._classify_message(
-                    saved,
-                    is_danger=saved_type in ("danger", "error", "warning"),
-                    is_success_cls=saved_type == "success",
-                )
+    def _read_notify_hook(self, driver: WebDriver | None = None) -> tuple[bool, str] | None:
+        drv = driver or self.driver
+        try:
+            pair = drv.execute_script(
+                "return [sessionStorage.getItem('__last_notify_msg') || '', "
+                "sessionStorage.getItem('__last_notify_type') || ''];"
+            )
+            saved = str(pair[0] or "") if pair else ""
+            saved_type = str(pair[1] or "").lower() if pair else ""
+        except Exception:
             return None
+        if not saved:
+            return None
+        return self._classify_message(
+            saved,
+            is_danger=saved_type in ("danger", "error", "warning"),
+            is_success_cls=saved_type == "success",
+        )
 
-        ok, message = WebDriverWait(
-            self.driver,
-            timeout,
-            ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
-        ).until(_poll_message)
-
+    def _clear_notify_hook(self) -> None:
         try:
             self.driver.execute_script(
                 "sessionStorage.removeItem('__last_notify_msg'); sessionStorage.removeItem('__last_notify_type');"
@@ -479,29 +471,80 @@ class BasePage:
         except Exception:
             pass
 
+    @staticmethod
+    def _clean_message_text(message: str) -> str:
+        cleaned = re.sub(r"<[^>]+>", " ", message or "")
+        return re.sub(r"^[×x]?\s*close\s*", "", " ".join(cleaned.split()), flags=re.I)
+
+    def _poll_visible_or_hooked_message(
+        self,
+        driver: WebDriver,
+        boxes_before: set[str],
+    ) -> tuple[bool, str] | None:
+        for is_danger, is_success_cls, txt in self._visible_message_boxes(driver):
+            if txt in boxes_before:
+                continue
+            classified = self._classify_message(
+                txt, is_danger=is_danger, is_success_cls=is_success_cls
+            )
+            if classified is not None:
+                return classified
+        return self._read_notify_hook(driver)
+
+    def message_after(self, action, timeout: int = 20) -> tuple[bool, str]:
+        """Run `action()` and wait for a confirmation/error toast, alert, or SweetAlert message."""
+        try:
+            WebDriverWait(self.driver, 1.5, poll_frequency=0.2).until(
+                lambda _d: not self.visible_elements(By.CSS_SELECTOR, self.TRANSIENT_TOAST_SELECTOR)
+            )
+        except TimeoutException:
+            pass
+
+        self._install_notify_hook()
+        boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
+        action()
+
+        ok, message = WebDriverWait(
+            self.driver,
+            timeout,
+            poll_frequency=0.25,
+            ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
+        ).until(lambda d: self._poll_visible_or_hooked_message(d, boxes_before))
+
+        self._clear_notify_hook()
         self.dismiss_result_swal()
-        message = re.sub(r"<[^>]+>", " ", message)
-        message = re.sub(r"^[×x]?\s*close\s*", "", " ".join(message.split()), flags=re.I)
-        return ok, message
+        return ok, self._clean_message_text(message)
 
     def confirm(self, label: str = "yes", timeout: int = 15) -> bool:
         """Click the confirmation button inside a SweetAlert2 or Bootstrap modal."""
-        wanted = label.strip().lower()
+        return self.confirm_any((label,), timeout=timeout)
+
+    def confirm_any(
+        self,
+        labels: tuple[str, ...] = ("yes", "ok", "confirm", "submit", "delete"),
+        timeout: float = 2.5,
+    ) -> bool:
+        """Wait once (up to `timeout`) for any matching confirmation button inside a modal or SweetAlert2."""
+        wanted = tuple(lbl.strip().lower() for lbl in labels if lbl and lbl.strip())
 
         def _find_enabled(d: WebDriver):
             has_swal_error = any(
                 e.is_displayed() for e in d.find_elements(By.CSS_SELECTOR, ".swal2-error")
             )
             for btn in d.find_elements(
-                By.CSS_SELECTOR, ".swal2-confirm, .swal2-modal button, .modal.in button, .modal.show button"
+                By.CSS_SELECTOR,
+                ".swal2-confirm, .swal2-modal button, .modal.in button, .modal.show button",
             ):
                 try:
                     if not (btn.is_displayed() and btn.is_enabled()):
                         continue
                     cls = (btn.get_attribute("class") or "").lower()
-                    if "disabled" in cls:
+                    if "disabled" in cls or "swal2-cancel" in cls:
                         continue
-                    if wanted in btn.text.lower() or ("swal2-confirm" in cls and not has_swal_error):
+                    btn_text = (btn.text or "").lower()
+                    if any(w in btn_text for w in wanted) or (
+                        "swal2-confirm" in cls and not has_swal_error
+                    ):
                         return btn
                 except StaleElementReferenceException:
                     continue
@@ -511,18 +554,13 @@ class BasePage:
             btn = WebDriverWait(
                 self.driver,
                 timeout,
+                poll_frequency=0.2,
                 ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
             ).until(_find_enabled)
             self.click(btn)
             return True
         except TimeoutException:
             return False
-
-    def confirm_any(self, labels: tuple[str, ...] = ("yes", "ok", "confirm", "submit", "delete")) -> bool:
-        for label in labels:
-            if self.confirm(label, timeout=2):
-                return True
-        return False
 
     def accept_browser_alert(self, timeout: int = 3) -> str:
         try:

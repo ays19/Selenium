@@ -12,15 +12,15 @@ FEATURE = "Application Mail/System Notification"
 
 
 def test_reject_application_notification(session: c.WorkflowSession) -> str:
-    approver = session.login_as_role("approver")
-    app_id, baseline = session.open_inbox_case_for_action("reject")
-    reject_msg = session.reject_open_case(app_id, tag="WF187")
-
-    initiator = session.login_as_role("initiator")
-    notify_summary = session.verify_new_notification(app_id, baseline)
+    res = session.run_inbox_action_notification_flow(
+        action="reject",
+        recipient_role="initiator",
+        event_key="reject",
+        tag="WF187",
+    )
     return (
-        f"Approver '{approver}' rejected App ID '{app_id}' ({reject_msg}). "
-        f"Initiator '{initiator}': {notify_summary}"
+        f"Approver '{res['actor']}' rejected App ID '{res['app_id']}' ({res['action_msg']}). "
+        f"Initiator '{res['recipient']}': {res['notify_summary']}"
     )
 
 

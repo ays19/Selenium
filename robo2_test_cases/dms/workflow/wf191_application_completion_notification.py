@@ -20,8 +20,16 @@ def test_application_completion_notification(session: c.WorkflowSession) -> str:
 
     approvals, baseline = session.complete_application_by_approvers(app_id, tag="WF191")
 
+    mail_kw = c.data.build_notification_keywords("complete", app_id, channel="email")
+    email_watch = session.start_email_watch(
+        mail_kw,
+        min_email_epoch=float(baseline["epoch"]) if baseline and "epoch" in baseline else None,
+    )
+
     session.login_as_role("initiator")
-    notify_summary = session.verify_new_notification([app_id, "complet"], baseline)
+    notify_summary = session.verify_event_notification(
+        "complete", app_id, baseline=baseline, email_watch=email_watch
+    )
     approver_summary = ", ".join(f"'{user}' ({msg})" for user, msg in approvals)
     return (
         f"Initiator '{initiator}' submitted '{initiated['process_name']}' "

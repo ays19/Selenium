@@ -64,9 +64,9 @@ class ReassignPage(BasePage):
             return False
 
         try:
-            WebDriverWait(self.driver, timeout).until(_ready)
+            WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(_ready)
         except TimeoutException:
-            pass
+            print(f"   [Debug] ReassignPage._wait_table_loaded timed out after {timeout}s")
         self.wait_for_ajax_idle(timeout=5)
 
     def find_row(self, app_id: str) -> WebElement | None:
@@ -95,7 +95,6 @@ class ReassignPage(BasePage):
         box = self._search_box()
         self.safe_send_keys(box, term, clear=True)
         box.send_keys(Keys.ENTER)
-        self.wait_for_ajax_idle()
         self._wait_table_loaded()
 
     def _select_row(self, app_id: str) -> None:

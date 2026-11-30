@@ -1,0 +1,877 @@
+"""Reusable multi-step Workflow business flows composed into WorkflowSession."""
+from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+import re
+import time
+from typing import Callable, Sequence
+
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.support.ui import WebDriverWait
+
+from workflow import workflow_config as cfg
+from workflow import workflow_data as data
+from workflow.pages import CaseFormPage, SetupError
+
+
+class BlockedTest(RuntimeError):
+    """Raised when required Workflow test data, processes, or accounts are missing."""
+
+
+@dataclass
+class PendingEmailWatch:
+    """Represents a background email verification task running concurrently with UI steps."""
+
+    keywords: list[str]
+    timeout: int
+    executor: ThreadPoolExecutor
+    future: Future[tuple[bool, str]]
+
+    def close(self) -> None:
+        self.executor.shutdown(wait=False, cancel_futures=True)
+
+
+class WorkflowFlowsMixin:
+    """High-level Workflow domain flows (initiation, inbox actions, delegation, completion, alerts)."""
+
+    # ------------------------------------------------------------------
+    # Queue & Admin Page Navigation
+    # ------------------------------------------------------------------
+
+    def open_queue(self, route: str, label: str = "") -> None:
+        title = label or route
+        with self.step(f"Open Workflow queue ({title})"):
+            self.cases.open_queue(cfg.BASE_URL, route)
+
+    def open_inbox(self) -> None:
+        self.open_queue(cfg.ROUTE_INBOX, "Inbox")
+
+    def open_draft(self) -> None:
+        self.open_queue(cfg.ROUTE_DRAFT, "Draft")
+
+    def open_query(self) -> None:
+        self.open_queue(cfg.ROUTE_QUERY, "Query")
+
+    def open_at_risk(self) -> None:
+        self.open_queue(cfg.ROUTE_AT_RISK, "At Risk")
+
+    def open_overdue(self) -> None:
+        self.open_queue(cfg.ROUTE_OVERDUE, "Overdue")
+
+    def open_unclaimed(self) -> None:
+        self.open_queue(cfg.ROUTE_UNCLAIMED, "Unclaimed")
+
+    def open_participated(self) -> None:
+        self.open_queue(cfg.ROUTE_PARTICIPATED, "My Participated")
+
+    def open_new_case(self) -> None:
+        with self.step("Open New Case initiation page"):
+            self.form.open_new_case_page(cfg.BASE_URL, cfg.ROUTE_NEW_CASE)
+
+    def open_self_delegation(self) -> None:
+        with self.step("Open Manage Delegatee page"):
+            self.delegation.open_self_delegation(cfg.BASE_URL, cfg.ROUTE_SELF_DELEGATION)
+
+    def open_manage_delegation(self) -> None:
+        with self.step("Open Admin Manage Delegation page"):
+            self.delegation.open_manage_delegation(cfg.BASE_URL, cfg.ROUTE_MANAGE_DELEGATION)
+
+    def open_reassign(self) -> None:
+        with self.step("Open User Reassign page"):
+            self.reassign.open_reassign_page(cfg.BASE_URL, cfg.ROUTE_REASSIGN)
+
+    # ------------------------------------------------------------------
+    # Delegation & Reassignment Flows
+    # ------------------------------------------------------------------
+
+    def setup_temporary_delegation(
+        self,
+        delegator_role: str = "approver",
+        delegatee_role: str = "delegatee",
+    ) -> tuple[str, str]:
+        """Ensure an active self-delegation exists from `delegator_role` to `delegatee_role`, registering cleanup."""
+        delegator = cfg.get_profile(delegator_role).username
+        delegatee = cfg.get_profile(delegatee_role).username
+        if delegator.strip().casefold() == delegatee.strip().casefold():
+            raise BlockedTest(
+                "Delegatee user must differ from delegator user. "
+                "Set WORKFLOW_PROFILE_DELEGATEE_USERNAME and "
+                "WORKFLOW_PROFILE_DELEGATEE_PASSWORD in dms/.env."
+            )
+
+        self.login_as_role(delegator_role)
+        self.open_self_delegation()
+        if self.delegation.find_active_row(delegatee) is not None:
+            return delegator, delegatee
+        if self.delegation.find_active_row("") is not None:
+            raise SetupError(
+                f"User '{delegator}' already has an active delegation to another user; "
+                "revoke it before running delegation tests."
+            )
+
+        with self.step(f"Delegate '{delegator}' tasks to '{delegatee}'"):
+            ok, msg = self.delegation.add_self_delegatee(delegatee)
+            if not ok:
+                raise SetupError(f"Failed to assign delegatee '{delegatee}': {msg}")
+
+        def _cleanup() -> None:
+            self.login_as_role(delegator_role)
+            self.delegation.open_self_delegation(cfg.BASE_URL, cfg.ROUTE_SELF_DELEGATION)
+            revoked, revoke_msg = self.delegation.revoke_active_self_delegation(delegatee)
+            if not revoked:
+                raise RuntimeError(revoke_msg)
+
+        self.register_cleanup(f"revoke delegation {delegator} -> {delegatee}", _cleanup)
+        return delegator, delegatee
+
+    def setup_temporary_managed_delegation(
+        self,
+        delegator_username: str,
+        delegatee_role: str | Sequence[str] = ("approver_2", "delegatee", "approver"),
+        send_pending_task: bool = False,
+    ) -> tuple[str, str]:
+        """Ensure an active managed delegation exists from `delegator_username` to a delegatee role, registering cleanup."""
+        self.login_as_role("approver")
+        role_candidates = (
+            [delegatee_role]
+            if isinstance(delegatee_role, str)
+            else list(delegatee_role)
+        )
+        delegatee = ""
+        for rkey in role_candidates:
+            try:
+                uname = cfg.get_profile(rkey).username
+            except cfg.WorkflowConfigError:
+                continue
+            if uname.strip().casefold() != self.current_username.strip().casefold():
+                delegatee = uname
+                break
+        if not delegatee and role_candidates:
+            delegatee = cfg.get_profile(role_candidates[0]).username
+
+        self.open_manage_delegation()
+        if self.delegation.find_active_managed_row(delegator_username, delegatee) is not None:
+            return delegator_username, delegatee
+
+        with self.step(
+            f"Create managed delegation '{delegator_username}' -> '{delegatee}' "
+            f"(send_pending_task={send_pending_task})"
+        ):
+            ok, msg = self.delegation.add_managed_delegation(
+                delegator_username,
+                delegatee,
+                send_pending_task=send_pending_task,
+            )
+            if not ok:
+                raise SetupError(
+                    f"Failed to assign managed delegatee '{delegatee}' for '{delegator_username}': {msg}"
+                )
+
+        def _cleanup() -> None:
+            self.login_as_role("approver")
+            self.delegation.open_manage_delegation(cfg.BASE_URL, cfg.ROUTE_MANAGE_DELEGATION)
+            revoked, revoke_msg = self.delegation.revoke_active_managed_delegation(
+                delegator_username, delegatee
+            )
+            if not revoked:
+                raise RuntimeError(revoke_msg)
+
+        self.register_cleanup(
+            f"revoke managed delegation {delegator_username} -> {delegatee}",
+            _cleanup,
+        )
+        return delegator_username, delegatee
+
+    def reassign_application_to_user(
+        self,
+        app_id: str,
+        target_usernames: str | Sequence[str],
+    ) -> str:
+        """Reassign a pending application to a matching user via /workflow/manage_process/reassign."""
+        targets = (
+            [target_usernames]
+            if isinstance(target_usernames, str)
+            else list(target_usernames)
+        )
+        self.open_reassign()
+        with self.step(f"Reassign application '{app_id}' to {targets}"):
+            ok, msg = self.reassign.reassign_application(app_id, targets)
+            if not ok:
+                raise SetupError(
+                    f"Failed to reassign application '{app_id}' to {targets}: {msg}"
+                )
+        return msg
+
+    # ------------------------------------------------------------------
+    # Initiation & Case Actions
+    # ------------------------------------------------------------------
+
+    def initiate_application(
+        self,
+        process_key: str = "default",
+        process_name: str = "",
+        field_values: dict[str, str] | None = None,
+        comment: str = "",
+        assign_user: str | None = None,
+        tag: str = "",
+    ) -> dict[str, str]:
+        """Start, fill, and submit a new Workflow application and return its metadata."""
+        target_process = (process_name or data.get_process_name(process_key)).strip()
+        if not target_process:
+            raise BlockedTest(
+                f"Workflow process for '{process_key}' is not configured. "
+                "Set WORKFLOW_PROCESS_DEFAULT in dms/.env or DEFAULT_PROCESS_NAME in workflow_data.py."
+            )
+
+        self.open_new_case()
+        with self.step(f"Start new application for process '{target_process}'"):
+            self.form.start_process(target_process)
+            app_id = self.form.extract_app_id()
+
+        with self.step("Fill application eForm fields"):
+            if field_values:
+                self.form.fill_eform(field_values)
+            self.form.fill_required_fields_defaults(tag=tag or data.unique_tag())
+
+        with self.step("Submit application"):
+            ok, message = self.form.submit_or_approve(comment=comment, assign_user=assign_user)
+            if not ok:
+                raise AssertionError(f"Application submission failed: {message}")
+            app_id = app_id or self.form.parse_app_id_from_text(message) or self.form.extract_app_id()
+
+        return {
+            "process_name": target_process,
+            "app_id": app_id,
+            "message": message,
+        }
+
+    def _run_case_action(self, title: str, fn: Callable[[], tuple[bool, str]], verb: str) -> str:
+        with self.step(title):
+            ok, message = fn()
+            if not ok:
+                raise AssertionError(f"Application {verb} failed: {message}")
+        return message
+
+    def recheck_open_case(self, app_id: str, tag: str = "WF") -> str:
+        comment = f"Automated recheck {data.unique_tag(tag)}"
+        return self._run_case_action(
+            f"Recheck application '{app_id}'",
+            lambda: self.form.recheck(comment=comment),
+            "recheck",
+        )
+
+    def reject_open_case(self, app_id: str, tag: str = "WF") -> str:
+        comment = f"Automated reject {data.unique_tag(tag)}"
+        return self._run_case_action(
+            f"Reject application '{app_id}'",
+            lambda: self.form.reject(comment=comment),
+            "rejection",
+        )
+
+    def send_query_on_open_case(
+        self,
+        app_id: str,
+        target_user: str = "",
+        tag: str = "WF",
+    ) -> tuple[str, str]:
+        query_text = f"Automated query {data.unique_tag(tag)}"
+        msg = self._run_case_action(
+            f"Send query on application '{app_id}'",
+            lambda: self.form.send_query(query_text, target_user=target_user),
+            "query",
+        )
+        return query_text, msg
+
+    def answer_open_query(self, app_id: str, tag: str = "WF") -> tuple[str, str]:
+        answer_text = f"Automated query answer {data.unique_tag(tag)}"
+        msg = self._run_case_action(
+            f"Answer query on application '{app_id}'",
+            lambda: self.form.answer_query(answer_text),
+            "query answer",
+        )
+        return answer_text, msg
+
+    def approve_open_case(
+        self,
+        app_id: str,
+        tag: str = "WF",
+        fill_defaults: bool = True,
+    ) -> str:
+        """Optionally fill empty required fields and approve/complete the open application."""
+        if fill_defaults:
+            self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+        comment = f"Automated approval {data.unique_tag(tag)}"
+        return self._run_case_action(
+            f"Approve application '{app_id}'",
+            lambda: self.form.submit_or_approve(comment=comment),
+            "approval",
+        )
+
+    # ------------------------------------------------------------------
+    # Concurrent Email & System Notification Verification
+    # ------------------------------------------------------------------
+
+    def snapshot_alert_baseline(self) -> dict[str, object]:
+        """Capture current notification IDs, timestamp, and actor so checks only match newly created alerts."""
+        return {
+            "notif_ids": self.notifications.snapshot_notification_ids(),
+            "epoch": time.time() - 2.0,
+            "actor": self.current_username,
+        }
+
+    def start_email_watch(
+        self,
+        keywords: Sequence[str],
+        email_timeout: int | None = None,
+        min_email_epoch: float | None = None,
+        expected_recipient: str = "",
+    ) -> PendingEmailWatch | None:
+        """Start background email polling so it overlaps with user switching and UI bell verification."""
+        if not self.email_checker.is_configured():
+            return None
+        mail_wait = email_timeout if email_timeout is not None else cfg.EMAIL_WAIT_TIMEOUT
+        mail_keywords = [k for k in keywords if k]
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wf-email")
+        future = executor.submit(
+            self.email_checker.wait_for_email,
+            mail_keywords,
+            timeout=mail_wait,
+            min_received_epoch=min_email_epoch,
+            expected_recipient=expected_recipient,
+        )
+        watch = PendingEmailWatch(
+            keywords=mail_keywords,
+            timeout=mail_wait,
+            executor=executor,
+            future=future,
+        )
+        self._active_email_watches.append(watch)
+        return watch
+
+    def verify_system_and_email_notification(
+        self,
+        keywords: Sequence[str],
+        require_email: bool = False,
+        timeout: int = 25,
+        email_timeout: int | None = None,
+        ignore_notification_ids: set[str] | None = None,
+        min_email_epoch: float | None = None,
+        email_keywords: Sequence[str] | None = None,
+        email_watch: PendingEmailWatch | None = None,
+        expected_recipient: str = "",
+    ) -> str:
+        """Verify system bell notification and email notification concurrently."""
+        sys_keywords = [k for k in keywords if k]
+        mail_keywords = [
+            k for k in (email_keywords if email_keywords is not None else sys_keywords) if k
+        ]
+        mail_wait = email_timeout if email_timeout is not None else cfg.EMAIL_WAIT_TIMEOUT
+
+        owned_watch = False
+        watch = email_watch
+        if watch is None and self.email_checker.is_configured():
+            watch = self.start_email_watch(
+                mail_keywords,
+                email_timeout=mail_wait,
+                min_email_epoch=min_email_epoch,
+                expected_recipient=expected_recipient,
+            )
+            owned_watch = True
+
+        try:
+            with self.step(f"Verify system notification for {sys_keywords}"):
+                sys_msg = self.notifications.wait_for_notification(
+                    sys_keywords,
+                    timeout=timeout,
+                    ignore_ids=ignore_notification_ids,
+                )
+
+            email_note = "Email check skipped (email not configured)."
+            if watch is not None:
+                with self.step(
+                    f"Verify email notification for {watch.keywords} (wait up to {watch.timeout}s)"
+                ):
+                    ok_mail, mail_msg = watch.future.result(timeout=watch.timeout + 35)
+                    if not ok_mail:
+                        raise AssertionError(mail_msg)
+                    email_note = mail_msg
+            elif require_email:
+                raise BlockedTest(
+                    "Configure WORKFLOW_EMAIL_BACKEND=outlook (with WORKFLOW_OUTLOOK_ACCOUNT) "
+                    "or WORKFLOW_IMAP_* in dms/.env to verify email delivery."
+                )
+            return f"System notification verified ('{sys_msg}'). {email_note}"
+        finally:
+            if watch is not None and (owned_watch or watch in self._active_email_watches):
+                watch.close()
+                if watch in self._active_email_watches:
+                    self._active_email_watches.remove(watch)
+
+    def verify_new_notification(
+        self,
+        keyword: str | Sequence[str],
+        baseline: dict[str, object] | None = None,
+        email_keywords: Sequence[str] | None = None,
+        email_watch: PendingEmailWatch | None = None,
+        expected_recipient: str = "",
+    ) -> str:
+        """Verify a newly arrived system & email notification using a pre-action baseline."""
+        ignore_ids = None
+        min_epoch = None
+        if baseline:
+            actor = str(baseline.get("actor") or "").strip().casefold()
+            if actor and actor == self.current_username.strip().casefold():
+                raw_ids = baseline.get("notif_ids")
+                if isinstance(raw_ids, set):
+                    ignore_ids = raw_ids
+            raw_epoch = baseline.get("epoch")
+            if isinstance(raw_epoch, (int, float)):
+                min_epoch = float(raw_epoch)
+
+        sys_keywords = [keyword] if isinstance(keyword, str) else list(keyword)
+        return self.verify_system_and_email_notification(
+            keywords=sys_keywords,
+            require_email=cfg.require_email_check(),
+            ignore_notification_ids=ignore_ids,
+            min_email_epoch=min_epoch,
+            email_keywords=email_keywords,
+            email_watch=email_watch,
+            expected_recipient=expected_recipient,
+        )
+
+    def verify_event_notification(
+        self,
+        event_key: str,
+        app_id: str,
+        baseline: dict[str, object] | None = None,
+        email_watch: PendingEmailWatch | None = None,
+    ) -> str:
+        """Verify event-specific system + email notifications using `workflow_data.NOTIFICATION_EVENT_KEYWORDS`."""
+        sys_kw = data.build_notification_keywords(event_key, app_id, channel="system")
+        mail_kw = data.build_notification_keywords(event_key, app_id, channel="email")
+        return self.verify_new_notification(
+            sys_kw,
+            baseline=baseline,
+            email_keywords=mail_kw,
+            email_watch=email_watch,
+        )
+
+    # ------------------------------------------------------------------
+    # Case Preparation & Reusable Notification Test Flows
+    # ------------------------------------------------------------------
+
+    def _find_case_in_inbox(self, app_id: str, retry_timeout: float = 0.0) -> bool:
+        """Check current user's Inbox for `app_id`, optionally polling briefly after routing."""
+        def _lookup() -> bool:
+            self.open_inbox()
+            if self.cases.find_row(app_id) is not None:
+                return True
+            if self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    return False
+                return self.cases.find_row(app_id) is not None
+            return False
+
+        if _lookup():
+            return True
+        if retry_timeout <= 0:
+            return False
+
+        deadline = time.monotonic() + retry_timeout
+        while time.monotonic() < deadline:
+            if _lookup():
+                return True
+        return False
+
+    def open_inbox_case_for_action(
+        self,
+        action: str,
+        process_key: str = "default",
+        fresh: bool | None = None,
+        tag: str = "WF",
+    ) -> tuple[str, dict[str, object]]:
+        """Open an Inbox application supporting `action` ('recheck'/'reject'/'query'), initiating a fresh one by default."""
+        action_key = action.strip().lower()
+        validators = {
+            "recheck": self.form.has_recheck_button,
+            "reject": self.form.has_reject_button,
+            "query": self.form.has_query_composer,
+        }
+        has_action = validators.get(action_key)
+        if has_action is None:
+            raise ValueError(f"Unsupported inbox case action '{action}'.")
+
+        process_name = data.get_process_name(process_key).strip()
+        if not process_name:
+            raise BlockedTest(
+                f"Workflow process for '{process_key}' is not configured. "
+                f"Set WORKFLOW_PROCESS_{process_key.upper()} in dms/.env."
+            )
+
+        use_fresh = (not cfg.reuse_inbox_case()) if fresh is None else fresh
+        if not use_fresh:
+            self.open_inbox()
+            row = self.cases.find_row(process_name)
+            if row is not None:
+                app_id = CaseFormPage.parse_app_id_from_text(row.text) or row.text.split()[0]
+                with self.step(f"Open application '{app_id}' from Inbox"):
+                    self.cases.open_application(app_id, via="double_click")
+                if has_action():
+                    return app_id, self.snapshot_alert_baseline()
+
+        initiated = self.as_role(
+            "initiator",
+            lambda: self.initiate_application(
+                process_name=process_name,
+                tag=data.unique_tag(tag),
+            ),
+        )
+        app_id = initiated["app_id"]
+        if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            raise SetupError(
+                f"Newly initiated application '{app_id}' was not found in '{self.current_username}' Inbox."
+            )
+
+        target = app_id or process_name
+        with self.step(f"Open newly initiated application '{target}' from Inbox"):
+            self.cases.open_application(target, via="double_click")
+            if not app_id:
+                app_id = self.form.extract_app_id()
+        if not has_action():
+            raise SetupError(
+                f"Opened application '{app_id}' in Inbox does not expose a '{action_key}' button."
+            )
+        return app_id, self.snapshot_alert_baseline()
+
+    def run_inbox_action_notification_flow(
+        self,
+        action: str,
+        recipient_role: str,
+        event_key: str,
+        tag: str,
+        target_user_role: str = "",
+        process_key: str = "default",
+    ) -> dict[str, str]:
+        """Shared flow for Inbox action -> recipient system & email notification tests (WF-TC186..188)."""
+        approver = self.login_as_role("approver")
+        app_id, baseline = self.open_inbox_case_for_action(
+            action,
+            process_key=process_key,
+            tag=tag,
+        )
+
+        action_key = action.strip().lower()
+        if action_key == "recheck":
+            action_msg = self.recheck_open_case(app_id, tag=tag)
+        elif action_key == "reject":
+            action_msg = self.reject_open_case(app_id, tag=tag)
+        elif action_key == "query":
+            target_user = (
+                cfg.get_profile(target_user_role).username
+                if target_user_role
+                else ""
+            )
+            _q_text, action_msg = self.send_query_on_open_case(
+                app_id, target_user=target_user, tag=tag
+            )
+        else:
+            raise ValueError(f"Unsupported inbox action '{action}'.")
+
+        # Start email watch immediately so it runs concurrently with role switch & bell check
+        mail_kw = data.build_notification_keywords(event_key, app_id, channel="email")
+        email_watch = self.start_email_watch(
+            mail_kw,
+            min_email_epoch=float(baseline["epoch"]),
+        )
+
+        recipient = self.login_as_role(recipient_role)
+        notify_summary = self.verify_event_notification(
+            event_key,
+            app_id,
+            baseline=baseline,
+            email_watch=email_watch,
+        )
+        return {
+            "actor": approver,
+            "app_id": app_id,
+            "action_msg": action_msg,
+            "recipient": recipient,
+            "notify_summary": notify_summary,
+        }
+
+    def open_query_case_for_answer(
+        self,
+        process_key: str = "default",
+        fresh: bool | None = None,
+        tag: str = "WF",
+    ) -> tuple[str, dict[str, object]]:
+        """Open a pending query from /workflow/case/query/ for reply, creating an isolated one by default."""
+        process_name = data.get_process_name(process_key).strip()
+        use_fresh = (not cfg.reuse_inbox_case()) if fresh is None else fresh
+        row = None
+
+        if not use_fresh:
+            self.open_query()
+            row = self.cases.find_row(process_name) if process_name else None
+            if row is None and self.cases.row_count() > 0:
+                row = self.cases.find_first_row()
+
+        if row is None:
+            responder_user = self.current_username
+
+            def _create_query() -> str:
+                q_app_id, _ = self.open_inbox_case_for_action(
+                    "query", process_key=process_key, fresh=True, tag=tag
+                )
+                self.send_query_on_open_case(
+                    q_app_id, target_user=responder_user, tag=f"{tag}_Q"
+                )
+                return q_app_id
+
+            created_app_id = self.as_role("approver", _create_query)
+            self.open_query()
+            row = self.cases.find_row(created_app_id)
+            if row is None and self.cases.row_count() > 0:
+                try:
+                    self.cases.search(created_app_id)
+                except LookupError:
+                    pass
+                row = self.cases.find_row(created_app_id)
+            if row is None:
+                raise SetupError(
+                    f"Newly created query for App ID '{created_app_id}' was not found in Query queue."
+                )
+
+        app_id = CaseFormPage.parse_app_id_from_text(row.text) or row.text.split()[0]
+        with self.step(f"Open query for application '{app_id}'"):
+            self.cases.double_click_row(app_id)
+            WebDriverWait(self.driver, 10, poll_frequency=0.2).until(
+                lambda _d: self.form.has_answer_form()
+            )
+        return app_id, self.snapshot_alert_baseline()
+
+    # ------------------------------------------------------------------
+    # Multi-Step Approval & Completion Flow (WF-TC191)
+    # ------------------------------------------------------------------
+
+    def _resolve_approver_roles(
+        self,
+        approver_roles: Sequence[str] | None = None,
+    ) -> list[tuple[str, str]]:
+        if approver_roles is not None:
+            candidate_roles = list(approver_roles)
+        else:
+            candidate_roles = ["approver"]
+            for extra_role in ("approver_2", "approver_3"):
+                if cfg.env_str(f"WORKFLOW_PROFILE_{extra_role.upper()}_USERNAME"):
+                    candidate_roles.append(extra_role)
+            if "approver_2" not in candidate_roles:
+                other_user = cfg.env_str("OTHER_USERNAME")
+                if other_user and cfg.env_str("OTHER_PASSWORD"):
+                    candidate_roles.append("approver_2")
+
+        resolved: list[tuple[str, str]] = []
+        seen_users: set[str] = set()
+        for role_key in candidate_roles:
+            profile = cfg.get_profile(role_key)
+            uname_key = profile.username.strip().casefold()
+            if uname_key in seen_users:
+                continue
+            seen_users.add(uname_key)
+            resolved.append((role_key, profile.username))
+        return resolved
+
+    def _inspect_application_status(self, app_id: str) -> tuple[str, str]:
+        """Inspect `Application Status` and `Current Task User` for `app_id` in initiator's My Participated."""
+        self.login_as_role("initiator")
+        self.open_participated()
+        if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
+            try:
+                self.cases.search(app_id)
+            except LookupError:
+                pass
+        if self.cases.find_row(app_id) is None:
+            return "", ""
+
+        with self.step(f"Inspect application status for '{app_id}'"):
+            self.cases.open_summary(app_id, via="app_id")
+            info_text = self.summary.get_general_information()
+
+        status_match = re.search(r"Application Status\s*\n\s*([^\n]+)", info_text, re.I)
+        user_match = re.search(r"Current Task User\s*\n\s*([^\n]+)", info_text, re.I)
+        status_text = status_match.group(1).strip() if status_match else ""
+        current_task_user = user_match.group(1).strip() if user_match else ""
+        return status_text, current_task_user
+
+    def _open_case_for_approval(self, app_id: str) -> None:
+        with self.step(f"Open application '{app_id}' from '{self.current_username}' Inbox"):
+            self.cases.open_application(app_id, via="double_click")
+        try:
+            WebDriverWait(self.driver, 5, poll_frequency=0.2).until(
+                lambda _d: self.form.has_approve_button()
+            )
+            return
+        except TimeoutException as exc:
+            row = self.cases.find_row(app_id)
+            if row is None:
+                raise SetupError(
+                    f"Opened application '{app_id}' in '{self.current_username}' Inbox "
+                    "does not expose an Approve/Submit button."
+                ) from exc
+            self.driver.execute_script(
+                "if (window.jQuery) { window.jQuery(arguments[0]).trigger('dblclick'); }",
+                row,
+            )
+            self.cases.wait_for_page_load()
+            self.cases.wait_for_ajax_idle()
+            try:
+                WebDriverWait(self.driver, 10, poll_frequency=0.2).until(
+                    lambda _d: self.form.has_approve_button()
+                )
+            except TimeoutException as retry_exc:
+                raise SetupError(
+                    f"Opened application '{app_id}' in '{self.current_username}' Inbox "
+                    "does not expose an Approve/Submit button."
+                ) from retry_exc
+
+    @staticmethod
+    def _parse_next_user_from_message(message: str) -> str:
+        """Extract username from Robo2mation routing toast, e.g. 'Next User: Full Name(username)'."""
+        match = re.search(r"Next\s+User\s*:[^\n()]*\(([^()]+)\)", message or "", re.I)
+        return match.group(1).strip() if match else ""
+
+    def complete_application_by_approvers(
+        self,
+        app_id: str,
+        approver_roles: Sequence[str] | None = None,
+        tag: str = "WF",
+        max_approvals: int = 10,
+        allow_reassign: bool | None = None,
+    ) -> tuple[list[tuple[str, str]], dict[str, object]]:
+        """Approve all sequential approver tasks for `app_id`, minimizing redundant role switches."""
+        candidates = self._resolve_approver_roles(approver_roles)
+        candidate_by_user = {uname.strip().casefold(): rkey for rkey, uname in candidates}
+        can_reassign = cfg.allow_approver_reassign() if allow_reassign is None else allow_reassign
+        approvals: list[tuple[str, str]] = []
+        last_baseline: dict[str, object] = {}
+        reassigned_just_now = False
+        delegated_users: set[str] = set()
+        preferred_role: str | None = candidates[0][0] if candidates else None
+        known_unconfigured_assignee: str = ""
+
+        for _ in range(max_approvals):
+            acted = False
+            if not known_unconfigured_assignee:
+                # Try preferred/last-active approver first to avoid unnecessary role switching
+                ordered_candidates = sorted(
+                    candidates,
+                    key=lambda item: 0 if item[0] == preferred_role else 1,
+                )
+                for role_key, _username in ordered_candidates:
+                    self.login_as_role(role_key)
+                    retry_s = 3.0 if (not approvals or reassigned_just_now) else 0.0
+                    if not self._find_case_in_inbox(app_id, retry_timeout=retry_s):
+                        continue
+
+                    reassigned_just_now = False
+                    self._open_case_for_approval(app_id)
+                    last_baseline = self.snapshot_alert_baseline()
+                    msg = self.approve_open_case(app_id, tag=tag)
+                    approvals.append((self.current_username, msg))
+                    acted = True
+
+                    # Use the server's routing toast to skip unnecessary Inbox / Summary lookups
+                    next_user = self._parse_next_user_from_message(msg)
+                    if next_user:
+                        next_role = candidate_by_user.get(next_user.casefold())
+                        if next_role:
+                            preferred_role = next_role
+                        else:
+                            known_unconfigured_assignee = next_user
+                    elif any(w in msg.casefold() for w in ("complet", "finish")):
+                        return approvals, last_baseline
+                    else:
+                        preferred_role = role_key
+                    break
+
+            if acted and not known_unconfigured_assignee:
+                continue
+
+            if known_unconfigured_assignee:
+                status_text = "Pending"
+                current_task_user = f"({known_unconfigured_assignee})"
+                assignee_username = known_unconfigured_assignee
+                known_unconfigured_assignee = ""
+            else:
+                status_text, current_task_user = self._inspect_application_status(app_id)
+                if status_text and any(
+                    w in status_text.casefold() for w in ("complet", "approv", "finish", "done")
+                ):
+                    break
+                if not status_text and approvals:
+                    break
+                user_match = re.search(r"\(([^()]+)\)\s*$", current_task_user)
+                assignee_username = user_match.group(1).strip() if user_match else ""
+
+            assignee_note = (
+                f" Current Task User: '{current_task_user}'."
+                if current_task_user
+                else ""
+            )
+            if not can_reassign:
+                raise BlockedTest(
+                    f"Application '{app_id}' is still '{status_text or 'Pending'}' after exhausting "
+                    f"configured approvers.{assignee_note} Configure the next approver profile in dms/.env "
+                    "or set WORKFLOW_ALLOW_APPROVER_REASSIGN=true."
+                )
+            if reassigned_just_now:
+                raise BlockedTest(
+                    f"Application '{app_id}' is still '{status_text or 'Pending'}' after reassigning.{assignee_note}"
+                )
+
+            candidate_usernames = [uname for _role, uname in candidates]
+            if (
+                assignee_username
+                and assignee_username.casefold() not in candidate_by_user
+                and assignee_username.casefold() not in delegated_users
+            ):
+                try:
+                    self.setup_temporary_managed_delegation(
+                        assignee_username,
+                        delegatee_role=[r for r, _u in candidates] + ["delegatee"],
+                        send_pending_task=False,
+                    )
+                    delegated_users.add(assignee_username.casefold())
+                except Exception as exc:
+                    print(
+                        f"   [Warning] Managed delegation setup for '{assignee_username}' skipped: {exc}"
+                    )
+
+            try:
+                self.login_as_role("approver")
+                reassign_msg = self.reassign_application_to_user(app_id, candidate_usernames)
+                reassigned_just_now = True
+                # Jump straight to the reassigned target role on the next iteration
+                for rkey, uname in candidates:
+                    if f"({uname.casefold()})" in reassign_msg.casefold():
+                        preferred_role = rkey
+                        break
+                continue
+            except Exception as exc:
+                raise BlockedTest(
+                    f"Application '{app_id}' is still '{status_text or 'Pending'}' after exhausting "
+                    f"configured approvers.{assignee_note} Reassignment to {candidate_usernames} failed: {exc}"
+                ) from exc
+
+        if not approvals:
+            raise SetupError(
+                f"Initiated application '{app_id}' was not found in any approver Inbox."
+            )
+        if len(approvals) >= max_approvals and self._find_case_in_inbox(app_id):
+            raise SetupError(
+                f"Application '{app_id}' still remained in Inbox after {max_approvals} approval steps."
+            )
+        return approvals, last_baseline

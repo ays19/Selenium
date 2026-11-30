@@ -14,11 +14,18 @@ FEATURE = "Application Mail/System Notification"
 def test_initiate_application_notification(session: c.WorkflowSession) -> str:
     initiator = session.login_as_role("initiator")
     baseline = session.snapshot_alert_baseline()
-    initiated = session.initiate_application()
-    keyword = initiated["app_id"] or initiated["process_name"]
+    initiated = session.initiate_application(tag=c.data.unique_tag("WF185"))
+    app_id = initiated["app_id"] or initiated["process_name"]
+
+    mail_kw = c.data.build_notification_keywords("initiate", app_id, channel="email")
+    email_watch = session.start_email_watch(
+        mail_kw, min_email_epoch=float(baseline["epoch"])
+    )
 
     approver = session.login_as_role("approver")
-    notify_summary = session.verify_new_notification(keyword, baseline)
+    notify_summary = session.verify_event_notification(
+        "initiate", app_id, baseline=baseline, email_watch=email_watch
+    )
     return (
         f"Initiator '{initiator}' submitted '{initiated['process_name']}' "
         f"(App ID: {initiated['app_id']}) ({initiated['message']}). "

@@ -15,11 +15,18 @@ def test_delegated_application_notification(session: c.WorkflowSession) -> str:
     delegator, delegatee = session.setup_temporary_delegation("approver", "delegatee")
     initiator = session.login_as_role("initiator")
     baseline = session.snapshot_alert_baseline()
-    initiated = session.initiate_application()
-    keyword = initiated["app_id"] or initiated["process_name"]
+    initiated = session.initiate_application(tag=c.data.unique_tag("WF190"))
+    app_id = initiated["app_id"] or initiated["process_name"]
+
+    mail_kw = c.data.build_notification_keywords("delegated", app_id, channel="email")
+    email_watch = session.start_email_watch(
+        mail_kw, min_email_epoch=float(baseline["epoch"])
+    )
 
     session.login_as_role("delegatee")
-    notify_summary = session.verify_new_notification(keyword, baseline)
+    notify_summary = session.verify_event_notification(
+        "delegated", app_id, baseline=baseline, email_watch=email_watch
+    )
     return (
         f"Delegator '{delegator}' delegated tasks to '{delegatee}'. "
         f"Initiator '{initiator}' submitted '{initiated['process_name']}' "
