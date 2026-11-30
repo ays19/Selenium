@@ -546,18 +546,21 @@ class CaseListPage(BasePage):
         self.click(dots[0])
         self.wait_for_ajax_idle(timeout=3)
 
-    def set_reminder(self, identifier: str, reminder_datetime: str) -> tuple[bool, str]:
-        """Select the row, click toolbar 'Set Reminder', enter the date/time and save."""
-        self.select_row(identifier)
+    def _open_reminder_modal(self) -> WebElement:
+        """Click toolbar 'Set Reminder' for the selected row and return the date/time input."""
         buttons = self.visible_elements(*self.REMINDER_BTN_LOCATOR)
         button = buttons[0] if buttons else self.find_by_label("Set Reminder")
         if button is None:
             raise LookupError("Could not locate the 'Set Reminder' button.")
         self.click(button)
-
-        field = WebDriverWait(self.driver, 10).until(
+        return WebDriverWait(self.driver, 10).until(
             lambda _d: (self.visible_elements(*self.REMINDER_INPUT_LOCATOR) or [None])[0]
         )
+
+    def set_reminder(self, identifier: str, reminder_datetime: str) -> tuple[bool, str]:
+        """Select the row, click toolbar 'Set Reminder', enter the date/time and save."""
+        self.select_row(identifier)
+        field = self._open_reminder_modal()
         self.safe_send_keys(field, reminder_datetime, clear=True)
         field.send_keys(Keys.TAB)
 
@@ -565,6 +568,35 @@ class CaseListPage(BasePage):
             self.click(self.driver.find_element(*self.REMINDER_SAVE_LOCATOR))
 
         return self.message_after(_save)
+
+    def read_reminder_state(self, identifier: str) -> tuple[bool, str]:
+        """Open the Set Reminder modal and return (has_reminder, previous_time_text), then close it.
+
+        The modal fills 'Previous Time' / shows 'Remove Reminder' only when a reminder exists, and it may
+        load a moment after opening, so wait briefly for either signal.
+        """
+        self.select_row(identifier)
+        field = self._open_reminder_modal()
+
+        def _state() -> tuple[bool, str]:
+            prev = self.driver.find_element(By.ID, "prev-reminder-time").get_attribute("textContent") or ""
+            prev = prev.replace("Previous Time:", "").strip()
+            remove_shown = self.driver.find_element(By.ID, "remove-reminder-time").is_displayed()
+            return (remove_shown or bool(prev)), prev
+
+        try:
+            WebDriverWait(self.driver, 5).until(lambda _d: _state()[0])
+        except TimeoutException:
+            pass
+        has_reminder, prev_text = _state()
+
+        cancel = field.find_element(
+            By.XPATH,
+            "ancestor::div[contains(@class,'modal')]//button[@data-dismiss='modal' and contains(@class,'bgm-gray')]",
+        )
+        self.click(cancel)
+        WebDriverWait(self.driver, 5).until(lambda _d: not field.is_displayed())
+        return has_reminder, prev_text
 
     def delete_reminder(self, identifier: str) -> tuple[bool, str]:
         row = self._resolve_row(identifier)

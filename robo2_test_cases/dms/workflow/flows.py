@@ -1900,3 +1900,36 @@ class WorkflowFlowsMixin:
             self.cases.filter_by_reminder(False)
 
         return {"app_id": app_id, "reminder": when, "message": message}
+
+    def update_inbox_reminder(self, app_id: str) -> dict[str, object]:
+        """Change the existing reminder of Inbox `app_id` and verify the reminder is saved with the new time."""
+        if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            raise SetupError(f"Application '{app_id}' was not found in '{self.current_username}' Inbox.")
+
+        # Start from an application that already has a reminder.
+        has_reminder, before = self.cases.read_reminder_state(app_id)
+        if not has_reminder:
+            with self.step(f"Set an initial reminder for '{app_id}'"):
+                self.set_inbox_reminder(app_id, data.future_reminder_datetime(15))
+            if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                raise SetupError(f"Application '{app_id}' disappeared from Inbox after setting a reminder.")
+            has_reminder, before = self.cases.read_reminder_state(app_id)
+            if not has_reminder:
+                raise SetupError(f"Application '{app_id}' shows no reminder in the Set Reminder window after setting one.")
+
+        new_when = data.future_reminder_datetime(45)
+        with self.step(f"Update reminder of application '{app_id}' to '{new_when}'"):
+            ok, message = self.cases.set_reminder(app_id, new_when)
+            if not ok:
+                raise AssertionError(f"Updating reminder for '{app_id}' failed: '{message}'")
+
+        with self.step(f"Verify the reminder of application '{app_id}' was updated"):
+            if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                raise AssertionError(f"Application '{app_id}' was not found in Inbox after updating the reminder.")
+            has_reminder, after = self.cases.read_reminder_state(app_id)
+            if not has_reminder:
+                raise AssertionError(f"Application '{app_id}' has no reminder after the update.")
+            if before and after == before:
+                raise AssertionError(f"Reminder time of '{app_id}' did not change (still '{after}').")
+
+        return {"app_id": app_id, "before": before or "existing reminder", "after": after or new_when, "message": message}
