@@ -56,6 +56,10 @@ class CaseListPage(BasePage):
         By.CSS_SELECTOR,
         ".modal.show, .modal.in, #reminder_modal, #set_reminder_modal",
     )
+    OPEN_APPLICATION_BTN_LOCATOR = (By.ID, "open_button")
+    SUMMARY_BTN_LOCATOR = (By.ID, "summary_button")
+    PRIORITY_BTN_LOCATOR = (By.ID, "set_priority_button")
+    REMINDER_BTN_LOCATOR = (By.ID, "set_reminder_button")
 
     # ------------------------------------------------------------------
     # Navigation & Table Inspection
@@ -314,8 +318,19 @@ class CaseListPage(BasePage):
             box = boxes[0]
             if not box.is_selected():
                 self.click(box)
-        else:
-            self.click(row)
+            if identifier:
+                row = self._resolve_row(identifier)
+
+        row_classes = (row.get_attribute("class") or "").split()
+        if "selected" not in row_classes:
+            cells = [
+                td for td in row.find_elements(By.TAG_NAME, "td")
+                if td.is_displayed()
+                and not td.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], a")
+            ]
+            self.click(cells[0] if cells else row)
+            if identifier:
+                row = self._resolve_row(identifier)
         return row
 
     def select_rows(self, identifiers: Sequence[str]) -> list[WebElement]:
@@ -347,7 +362,13 @@ class CaseListPage(BasePage):
     def open_application(self, identifier: str | None = None, via: str = "double_click") -> None:
         if via == "button":
             self.select_row(identifier)
-            self.click_label("Open Application")
+            try:
+                open_btn = WebDriverWait(self.driver, 6, poll_frequency=0.2).until(
+                    EC.element_to_be_clickable(self.OPEN_APPLICATION_BTN_LOCATOR)
+                )
+                self.click(open_btn)
+            except TimeoutException:
+                self.click_label("Open Application")
             self.wait_for_page_load()
             self.wait_for_ajax_idle()
         else:
@@ -366,7 +387,8 @@ class CaseListPage(BasePage):
         row = self._resolve_row(identifier)
         if via == "button":
             self.select_row(identifier)
-            btn = self.find_by_label("Application Summary") or self.find_by_label("Summary")
+            btns = self.visible_elements(*self.SUMMARY_BTN_LOCATOR)
+            btn = btns[0] if btns else (self.find_by_label("Application Summary") or self.find_by_label("Summary"))
             if btn is None:
                 raise LookupError("Could not find 'Application Summary' or 'Summary' button.")
             self.click(btn)
@@ -376,7 +398,8 @@ class CaseListPage(BasePage):
                 self.click(links[0])
             else:
                 self.select_row(identifier)
-                btn = self.find_by_label("Application Summary") or self.find_by_label("Summary")
+                btns = self.visible_elements(*self.SUMMARY_BTN_LOCATOR)
+                btn = btns[0] if btns else (self.find_by_label("Application Summary") or self.find_by_label("Summary"))
                 if btn is None:
                     raise LookupError("No App ID link or Summary button found for the row.")
                 self.click(btn)

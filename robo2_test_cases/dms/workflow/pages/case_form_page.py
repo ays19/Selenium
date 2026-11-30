@@ -189,6 +189,34 @@ class CaseFormPage(BasePage):
             return url_match.group(1)
         return ""
 
+    def assert_application_opened(self, expected_app_id: str = "", timeout: int = 12) -> str:
+        """Wait for the eForm or Submit/Approve bar to appear and assert the expected application opened."""
+        try:
+            WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(
+                lambda _d: bool(
+                    self.visible_elements(*self.EFORM_LOCATOR)
+                    or self.visible_elements(*self.SUBMIT_BTN_LOCATOR)
+                )
+            )
+        except TimeoutException as exc:
+            raise AssertionError(
+                f"Application form (#new_form) did not open within {timeout}s"
+                f"{f' for App ID {expected_app_id!r}' if expected_app_id else ''}."
+            ) from exc
+
+        self.assert_accessible()
+        opened_app_id = self.extract_app_id()
+        if expected_app_id:
+            wanted = expected_app_id.strip().casefold()
+            in_extracted = opened_app_id.strip().casefold() == wanted
+            in_body = wanted in self.body_text().casefold()
+            if not (in_extracted or in_body):
+                raise AssertionError(
+                    f"Opened application does not match expected App ID '{expected_app_id}' "
+                    f"(extracted: '{opened_app_id}')."
+                )
+        return opened_app_id or expected_app_id
+
     def get_sla_info(self) -> str:
         parts = []
         for el in self.visible_elements(*self.SLA_BADGE_LOCATORS):

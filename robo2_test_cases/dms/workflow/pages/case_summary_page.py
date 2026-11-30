@@ -16,7 +16,21 @@ class CaseSummaryPage(BasePage):
 
     TAB_LINKS_SELECTOR = ".nav-tabs a, ul.nav li a, [role='tab'], .tab-header a"
     ACTIVE_TAB_PANE_SELECTOR = ".tab-pane.active, .tab-content > .active, [role='tabpanel']:not([hidden])"
-    ATTACHMENT_LINK_SELECTOR = "a[href], button[data-url], .attachment-item a, .file-link"
+    ATTACHMENT_LINK_SELECTOR = "tbody a[href], .attachment-item a, .file-link, a[href*='/media/'], button[data-url]"
+    GENERATED_DOC_ROWS_LOCATOR = (By.CSS_SELECTOR, "#generated_doc_body tr")
+    TAB_PANE_CSS_MAP = {
+        "general information": "#general_info",
+        "application information": "#general_info",
+        "uploaded document": "#upload_doc",
+        "uploaded documents": "#upload_doc",
+        "generated document": "#generated_document",
+        "generated documents": "#generated_document",
+        "process map": "#process_map",
+        "process flowchart": "#process_flowchart",
+        "comments": "#comment_tab",
+        "query": "#query_tab",
+        "queries": "#query_tab",
+    }
     FLOWCHART_LOCATORS = (
         By.CSS_SELECTOR,
         "svg, canvas, .flowchart, #flowchart, .mermaid, .jsplumb-connector, .diagram-container",
@@ -41,10 +55,21 @@ class CaseSummaryPage(BasePage):
                 break
         if matched is None:
             raise LookupError(f"Summary tab '{tab_name}' was not found.")
+        pane_id = ""
+        href = (matched.get_attribute("href") or "").strip()
+        if "#" in href:
+            pane_id = "#" + href.split("#", 1)[1].strip()
         self.click(matched)
         self.wait_for_ajax_idle()
+
+        for css in (pane_id, self.TAB_PANE_CSS_MAP.get(target, "")):
+            if css and css != "#":
+                direct = self.visible_elements(By.CSS_SELECTOR, css)
+                if direct:
+                    return direct[0]
+
         panes = self.visible_elements(By.CSS_SELECTOR, self.ACTIVE_TAB_PANE_SELECTOR)
-        return panes[0] if panes else self.driver.find_element(*self.BODY_LOCATOR)
+        return panes[-1] if panes else self.driver.find_element(*self.BODY_LOCATOR)
 
     def _active_pane_text(self, tab_name: str) -> str:
         pane = self.open_tab(tab_name)
@@ -91,20 +116,92 @@ class CaseSummaryPage(BasePage):
             "downloaded_file": str(downloaded) if downloaded else None,
         }
 
+    def get_generated_document_entries(self) -> list[dict[str, str]]:
+        """Return structured metadata for rows in the Generated Documents tab."""
+        pane = self.open_tab("Generated Document")
+        entries: list[dict[str, str]] = []
+        rows = pane.find_elements(By.CSS_SELECTOR, "#generated_doc_body tr, tbody tr")
+        for tr in rows:
+            if not tr.is_displayed():
+                continue
+            links = [a for a in tr.find_elements(By.CSS_SELECTOR, "a[href]") if a.is_displayed()]
+            if not links:
+                continue
+            cells = [td.text.strip() for td in tr.find_elements(By.TAG_NAME, "td")]
+            entries.append(
+                {
+                    "name": links[0].text.strip(),
+                    "href": (links[0].get_attribute("href") or "").strip(),
+                    "task": cells[2] if len(cells) > 2 else "",
+                    "date": cells[3] if len(cells) > 3 else "",
+                }
+            )
+        return entries
+
     def get_generated_documents(self) -> list[str]:
+        entries = self.get_generated_document_entries()
+        if entries:
+            return [e["name"] or e["href"] for e in entries]
         return [el.text.strip() or (el.get_attribute("href") or "") for el in self._list_document_links("Generated Document")]
 
-    def open_generated_document(self, index: int = 0) -> bool:
+    def open_generated_document(self, index: int = 0) -> dict[str, object]:
+        """Click the generated document at `index`, verify new tab + HTTP 200 payload, and return details."""
         links = self._list_document_links("Generated Document")
         if index >= len(links):
             raise AssertionError("No generated document attachment link is available to open.")
+        target = links[index]
+        name = target.text.strip()
+        href = (target.get_attribute("href") or "").strip()
+
+        file_check: dict[str, object] = {}
+        if href:
+            file_check = self.driver.execute_async_script(
+                r"""
+                var url = arguments[0];
+                var cb = arguments[arguments.length - 1];
+                fetch(url, {credentials: 'same-origin'}).then(function(resp) {
+                    var ct = resp.headers.get('content-type') || '';
+                    return resp.arrayBuffer().then(function(buf) {
+                        var bytes = new Uint8Array(buf);
+                        var head = '';
+                        for (var i = 0; i < Math.min(8, bytes.length); i++) {
+                            head += String.fromCharCode(bytes[i]);
+                        }
+                        cb({ok: resp.ok, status: resp.status, content_type: ct, size: bytes.length, header: head});
+                    });
+                }).catch(function(err) {
+                    cb({ok: false, status: 0, error: String(err)});
+                });
+                """,
+                href,
+            ) or {}
+
         main_tab = self.driver.current_window_handle
         old_tabs = list(self.driver.window_handles)
-        self.click(links[index])
+        self.click(target)
         opened_tab = self.switch_to_new_tab(old_tabs, timeout=8)
+        tab_url = ""
+        tab_content_type = ""
         if opened_tab:
+            tab_url = self.driver.current_url or ""
+            try:
+                tab_content_type = str(self.driver.execute_script("return document.contentType || '';") or "")
+            except Exception:
+                tab_content_type = ""
             self.close_extra_tabs(main_tab)
-        return opened_tab
+
+        return {
+            "name": name,
+            "href": href,
+            "opened_tab": opened_tab,
+            "tab_url": tab_url,
+            "tab_content_type": tab_content_type,
+            "http_ok": bool(file_check.get("ok")),
+            "http_status": file_check.get("status", 0),
+            "content_type": str(file_check.get("content_type") or tab_content_type),
+            "size_bytes": int(file_check.get("size") or 0),
+            "header": str(file_check.get("header") or ""),
+        }
 
     def get_process_map_rows(self) -> list[str]:
         pane = self.open_tab("Process Map")

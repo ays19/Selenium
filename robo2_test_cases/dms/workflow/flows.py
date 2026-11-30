@@ -1441,3 +1441,218 @@ class WorkflowFlowsMixin:
                 email_watch.close()
                 if email_watch in self._active_email_watches:
                     self._active_email_watches.remove(email_watch)
+
+    # ------------------------------------------------------------------
+    # Output Document Generation Flow (WF-TC194, WF-TC211)
+    # ------------------------------------------------------------------
+
+    def get_configured_output_document_names(self, process_name: str) -> list[str]:
+        """Return configured Output Document titles/generated names for `process_name`, or empty list."""
+        if not process_name:
+            return []
+        try:
+            names = self.driver.execute_async_script(
+                r"""
+                var procName = (arguments[0] || '').trim().toLowerCase();
+                var cb = arguments[arguments.length - 1];
+                function get(u) {
+                    return new Promise(function(resolve) {
+                        if (!window.jQuery) { resolve([]); return; }
+                        jQuery.getJSON(u, resolve).fail(function(){ resolve([]); });
+                    });
+                }
+                get('/api/v1/workflow/project/?limit=500').then(function(projs) {
+                    var arr = Array.isArray(projs) ? projs : ((projs && (projs.results || projs.data)) || []);
+                    var proc = arr.find(function(p) {
+                        return p && p.published && String(p.title || '').trim().toLowerCase() === procName;
+                    });
+                    if (!proc) { cb([]); return; }
+                    get('/api/v1/workflow/output_document/?project=' + proc.id).then(function(docs) {
+                        var out = [];
+                        (docs || []).forEach(function(d) {
+                            var label = String((d && (d.generated_name || d.title)) || '').trim();
+                            if (label) out.push(label);
+                        });
+                        cb(out);
+                    });
+                }).catch(function(){ cb([]); });
+                """,
+                process_name,
+            )
+            return [str(n) for n in (names or []) if n]
+        except Exception:
+            return []
+
+    def open_participated_summary(self, app_id: str) -> None:
+        """Open Application Summary for `app_id` from My Participated."""
+        self.open_participated()
+        if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
+            try:
+                self.cases.search(app_id)
+            except LookupError:
+                pass
+        if self.cases.find_row(app_id) is None:
+            raise SetupError(f"Application '{app_id}' was not found in My Participated.")
+        with self.step(f"Open Application Summary for '{app_id}'"):
+            self.cases.open_summary(app_id, via="app_id")
+            self.summary.assert_summary_loaded(app_id=app_id)
+
+    def verify_output_document_generation(
+        self,
+        process_key: str = "output_doc",
+        tag: str = "WF194",
+    ) -> dict[str, object]:
+        """Initiate (and approve if needed) an application and verify generated output document + template integrity."""
+        process_name = data.get_process_name(process_key).strip()
+        if not process_name:
+            raise BlockedTest(
+                "Configure WORKFLOW_PROCESS_OUTPUT_DOC (or WORKFLOW_PROCESS_DEFAULT) in dms/.env "
+                "with a published process that has an Output Document assigned."
+            )
+
+        initiator = self.login_as_role("initiator")
+        expected_templates = self.get_configured_output_document_names(process_name)
+        if not expected_templates:
+            try:
+                expected_templates = self.as_role(
+                    "approver", lambda: self.get_configured_output_document_names(process_name)
+                )
+            except Exception:
+                expected_templates = []
+
+        initiated = self.initiate_application(
+            process_name=process_name,
+            tag=data.unique_tag(tag),
+        )
+        app_id = initiated["app_id"]
+        if not app_id:
+            raise SetupError("Could not extract App ID after initiating application.")
+
+        self.open_participated_summary(app_id)
+        entries = self.summary.get_generated_document_entries()
+        approval_steps: list[tuple[str, str]] = []
+
+        if not entries:
+            approver = self.login_as_role("approver")
+            if self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                self._open_case_for_approval(app_id)
+                approve_msg = self.approve_open_case(app_id, tag=tag)
+                approval_steps.append((approver, approve_msg))
+
+            self.login_as_role("initiator")
+            self.open_participated_summary(app_id)
+            entries = self.summary.get_generated_document_entries()
+
+        if not entries:
+            extra_approvals, _ = self.complete_application_by_approvers(app_id, tag=tag)
+            approval_steps.extend(extra_approvals)
+            self.login_as_role("initiator")
+            self.open_participated_summary(app_id)
+            entries = self.summary.get_generated_document_entries()
+
+        if not entries:
+            if not expected_templates:
+                raise BlockedTest(
+                    f"Process '{process_name}' has no Output Document assigned and generated no documents "
+                    f"for App ID '{app_id}'. Set WORKFLOW_PROCESS_OUTPUT_DOC in dms/.env."
+                )
+            raise AssertionError(
+                f"Expected generated output document(s) {expected_templates} for App ID '{app_id}', "
+                "but the Generated Documents tab is empty."
+            )
+
+        generated_names = [e["name"] for e in entries]
+        if expected_templates:
+            expected_low = {t.casefold() for t in expected_templates}
+            if not any(
+                any(exp in name.casefold() for exp in expected_low)
+                for name in generated_names
+            ):
+                raise AssertionError(
+                    f"Generated documents {generated_names} for App ID '{app_id}' did not match "
+                    f"configured template(s) {expected_templates}."
+                )
+
+        with self.step(f"Open & validate generated output document '{entries[0]['name']}'"):
+            opened = self.summary.open_generated_document(index=0)
+            if not opened.get("opened_tab"):
+                raise AssertionError(
+                    f"Clicking generated output document '{entries[0]['name']}' did not open in a new tab."
+                )
+            if not opened.get("http_ok") or int(opened.get("size_bytes") or 0) <= 0:
+                raise AssertionError(
+                    f"Generated output document '{entries[0]['name']}' failed payload validation: "
+                    f"HTTP {opened.get('http_status')}, size={opened.get('size_bytes')} bytes."
+                )
+            href_low = str(opened.get("href") or "").lower()
+            if href_low.endswith(".pdf") and not str(opened.get("header") or "").startswith("%PDF"):
+                raise AssertionError(
+                    f"Generated PDF '{entries[0]['name']}' does not have a valid %PDF header "
+                    f"(got {opened.get('header')!r})."
+                )
+
+        return {
+            "initiator": initiator,
+            "process_name": process_name,
+            "app_id": app_id,
+            "init_message": initiated["message"],
+            "approval_steps": approval_steps,
+            "expected_templates": expected_templates,
+            "entries": entries,
+            "opened": opened,
+        }
+
+    # ------------------------------------------------------------------
+    # Inbox Operations Flow (WF-TC195..WF-TC207)
+    # ------------------------------------------------------------------
+
+    def ensure_inbox_case(self, process_key: str = "default", tag: str = "WF") -> str:
+        """Return an App ID present in the current user's Inbox, initiating one only if Inbox is empty."""
+        self.open_inbox()
+        process_name = data.get_process_name(process_key).strip()
+        row = self.cases.find_row(process_name) if process_name else None
+        if row is None and self.cases.row_count() > 0:
+            row = self.cases.find_first_row()
+
+        if row is not None:
+            app_id = CaseFormPage.parse_app_id_from_text(row.text) or row.text.split()[0]
+            if app_id:
+                return app_id
+
+        initiated = self.as_role(
+            "initiator",
+            lambda: self.initiate_application(
+                process_key=process_key,
+                tag=data.unique_tag(tag),
+            ),
+        )
+        app_id = initiated["app_id"]
+        if not app_id or not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            raise SetupError(
+                f"Could not locate an application in '{self.current_username}' Inbox."
+            )
+        return app_id
+
+    def open_and_verify_inbox_application(self, app_id: str, via: str = "double_click") -> str:
+        """Open `app_id` from Inbox via `'double_click'` or `'button'` and assert the eForm opened."""
+        self.open_inbox()
+        with self.step(f"Open application '{app_id}' from Inbox (via {via})"):
+            self.cases.open_application(app_id, via=via)
+            if via == "double_click":
+                try:
+                    WebDriverWait(self.driver, 5, poll_frequency=0.2).until(
+                        lambda _d: bool(
+                            self.form.visible_elements(*self.form.EFORM_LOCATOR)
+                            or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
+                        )
+                    )
+                except TimeoutException:
+                    row = self.cases.find_row(app_id)
+                    if row is not None:
+                        self.driver.execute_script(
+                            "if (window.jQuery) { window.jQuery(arguments[0]).trigger('dblclick'); }",
+                            row,
+                        )
+                        self.cases.wait_for_page_load()
+                        self.cases.wait_for_ajax_idle()
+            return self.form.assert_application_opened(expected_app_id=app_id)

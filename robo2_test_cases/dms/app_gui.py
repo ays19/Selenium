@@ -708,6 +708,16 @@ MODULES = {
                 "workflow/wf193_application_overdue_notification.py",
                 "Application Mail/System Notification (Overdue Application)",
             ),
+            (
+                "WF-TC194",
+                "workflow/wf194_output_document_generation.py",
+                "Output Document (Generate & Verify Template)",
+            ),
+            (
+                "WF-TC195",
+                "workflow/wf195_inbox_open_application.py",
+                "Inbox (Open Application - Double Click & Button)",
+            ),
         ],
     },
     "Report": {
