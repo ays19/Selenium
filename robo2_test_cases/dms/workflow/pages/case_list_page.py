@@ -471,7 +471,7 @@ class CaseListPage(BasePage):
     def edit_draft(self, identifier: str | None = None, via: str = "double_click") -> None:
         if via == "button":
             self.select_row(identifier)
-            self.click_label("Edit")
+            self.click_label("Open Application")
             self.wait_for_page_load()
             self.wait_for_ajax_idle()
         else:

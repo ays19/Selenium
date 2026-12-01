@@ -252,7 +252,7 @@ class CaseSummaryPage(BasePage):
         return [line.strip() for line in text.splitlines() if line.strip()]
 
     def get_queries(self) -> list[str]:
-        pane = self.open_tab("Query")
+        pane = self.open_tab("Queries")
         items = [
             el.text.strip()
             for el in pane.find_elements(By.CSS_SELECTOR, "tbody tr, .query-item, .thread-item, .card, li")
