@@ -5,6 +5,7 @@ import re
 from typing import Sequence
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.webdriver import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webelement import WebElement
@@ -538,12 +539,15 @@ class CaseListPage(BasePage):
             return True, "Priority state toggled."
 
     def _open_row_three_dots(self, row: WebElement) -> None:
-        dots = [el for el in row.find_elements(By.CSS_SELECTOR, self.THREE_DOT_SELECTOR) if el.is_displayed()]
-        if not dots:
-            dots = self.visible_elements(By.CSS_SELECTOR, "#three-dot > li.dropdown > a, .dropdown-toggle")
+        """Click the row's 3-dot icon (hidden until the row is hovered)."""
+        dots = row.find_elements(By.CSS_SELECTOR, "i.dot-class") or row.find_elements(By.CSS_SELECTOR, self.THREE_DOT_SELECTOR)
         if not dots:
             raise LookupError("Could not locate 3-dot action menu.")
-        self.click(dots[0])
+        ActionChains(self.driver).move_to_element(row).perform()
+        if dots[0].is_displayed():
+            self.click(dots[0])
+        else:
+            self.driver.execute_script("arguments[0].click();", dots[0])
         self.wait_for_ajax_idle(timeout=3)
 
     def _open_reminder_modal(self) -> WebElement:
@@ -598,20 +602,22 @@ class CaseListPage(BasePage):
         WebDriverWait(self.driver, 5).until(lambda _d: not field.is_displayed())
         return has_reminder, prev_text
 
+    def _reminder_remove_control(self) -> WebElement | None:
+        """Return the visible 'Remove/Delete Reminder' control (modal button or menu item), if any."""
+        shown = [el for el in self.driver.find_elements(By.ID, "remove-reminder-time") if el.is_displayed()]
+        if shown:
+            return shown[0]
+        return self.find_by_label("Delete Reminder") or self.find_by_label("Remove Reminder")
+
     def delete_reminder(self, identifier: str) -> tuple[bool, str]:
-        row = self._resolve_row(identifier)
+        """Select the row, click its 3 dots and remove the reminder date & time."""
         self.select_row(identifier)
+        row = self._resolve_row(identifier)
         self._open_row_three_dots(row)
 
         def _delete():
-            delete_item = (
-                self.find_by_label("Delete Reminder")
-                or self.find_by_label("Remove Reminder")
-                or self.find_by_label("Delete")
-            )
-            if delete_item is None:
-                raise LookupError("Delete Reminder option not found in 3-dot menu.")
-            self.click(delete_item)
+            control = WebDriverWait(self.driver, 10).until(lambda _d: self._reminder_remove_control())
+            self.click(control)
             self.confirm_any(("yes", "ok", "delete", "confirm"))
 
         return self.message_after(_delete)

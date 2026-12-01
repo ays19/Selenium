@@ -1933,3 +1933,245 @@ class WorkflowFlowsMixin:
                 raise AssertionError(f"Reminder time of '{app_id}' did not change (still '{after}').")
 
         return {"app_id": app_id, "before": before or "existing reminder", "after": after or new_when, "message": message}
+
+    # ------------------------------------------------------------------
+    # WF-TC206 to WF-TC220: reminder delete, save, summary tabs, drafts
+    # ------------------------------------------------------------------
+
+    def delete_inbox_reminder(self, app_id: str) -> dict[str, object]:
+        """Set a reminder on Inbox `app_id`, delete it via the 3 dots and verify it is gone."""
+        with self.step(f"Set a reminder on application '{app_id}' to delete"):
+            self.set_inbox_reminder(app_id)
+        if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            raise SetupError(f"Application '{app_id}' was not found in '{self.current_username}' Inbox.")
+
+        with self.step(f"Delete reminder of application '{app_id}' via 3 dots"):
+            ok, message = self.cases.delete_reminder(app_id)
+            if not ok:
+                raise AssertionError(f"Deleting reminder for '{app_id}' failed: '{message}'")
+
+        with self.step(f"Verify application '{app_id}' is no longer under the Reminder filter"):
+            self.open_inbox()
+            self.cases.filter_by_reminder(True)
+            self.cases.search(app_id)
+            if self.cases.find_row(app_id) is not None:
+                raise AssertionError(f"Application '{app_id}' still has a reminder after deleting it.")
+            self.cases.filter_by_reminder(False)
+
+        return {"app_id": app_id, "message": message}
+
+    def save_inbox_application(self, app_id: str, tag: str = "WF207") -> dict[str, str]:
+        """Open Inbox `app_id`, update an eForm field, save, and verify the saved status and persisted value."""
+        self.open_and_verify_inbox_application(app_id, via="double_click")
+        new_value = f"Auto {data.unique_tag(tag)}"
+        with self.step("Update eForm information"):
+            field = self.form.update_first_text_field(new_value)
+
+        with self.step(f"Save application '{app_id}'"):
+            ok, message = self.form.save_changes()
+            if not ok:
+                raise AssertionError(f"Saving application '{app_id}' failed: '{message}'")
+            if not self.form.has_saved_status():
+                raise AssertionError(f"Saved status was not shown after saving application '{app_id}'.")
+
+        with self.step(f"Verify the updated value persisted for application '{app_id}'"):
+            self.open_and_verify_inbox_application(app_id, via="double_click")
+            if new_value not in self.form.read_eform_field_values().values():
+                raise AssertionError(f"Updated value '{new_value}' was not found after reopening '{app_id}'.")
+
+        return {"app_id": app_id, "field": field, "value": new_value, "message": message}
+
+    def _visible_app_ids(self, limit: int = 5) -> list[str]:
+        """App IDs of the first `limit` rows currently shown in the queue table."""
+        app_ids: list[str] = []
+        for row in self.cases.get_visible_rows()[:limit]:
+            cell = next((v for k, v in row.items() if "app id" in k.casefold()), "")
+            app_id = CaseFormPage.parse_app_id_from_text(cell) or (cell.split()[0] if cell.strip() else "")
+            if app_id:
+                app_ids.append(app_id)
+        return app_ids
+
+    def _open_summary_from_queue(self, route: str, label: str, app_id: str) -> None:
+        """Open Application Summary of `app_id` from a queue via its App ID link, falling back to the Summary button."""
+        self.open_queue(route, label)
+        try:
+            self.cases.open_summary(app_id, via="app_id")
+            self.summary.assert_summary_loaded(app_id=app_id)
+        except (AssertionError, LookupError):
+            self.open_queue(route, label)
+            self.cases.open_summary(app_id, via="button")
+            self.summary.assert_summary_loaded(app_id=app_id)
+
+    def verify_summary_tab(
+        self,
+        tab_name: str,
+        queue_keys: Sequence[str] = ("inbox", "draft", "participated"),
+        need_content: bool = False,
+        open_attachment: bool = False,
+        max_apps: int = 5,
+    ) -> dict[str, object]:
+        """Open Application Summary from queues and verify `tab_name` ('' = summary only) is shown.
+
+        need_content=False: check the first application of every non-empty queue.
+        need_content=True: search up to `max_apps` applications per queue for one whose tab has content.
+        """
+        def _flowchart() -> list[str]:
+            info = self.summary.assert_process_flowchart_visible()
+            return [f"{info['diagram_count']} diagram(s), {info['colored_elements']} colored element(s)"]
+
+        checks: dict[str, Callable[[], list[str]]] = {
+            "General Information": lambda: [self.summary.get_general_information()],
+            "Uploaded Document": self.summary.get_uploaded_documents,
+            "Generated Document": self.summary.get_generated_documents,
+            "Process Map": self.summary.get_process_map_rows,
+            "Process Flowchart": _flowchart,
+            "Comments": self.summary.get_comments,
+            "Query": self.summary.get_queries,
+        }
+        if tab_name and tab_name not in checks:
+            raise ValueError(f"Unknown Application Summary tab '{tab_name}'.")
+
+        checked: list[dict[str, object]] = []
+        skipped: list[str] = []
+        for qkey in queue_keys:
+            route = data.QUEUE_ROUTES.get(qkey)
+            if not route:
+                raise ValueError(f"Unknown workflow queue '{qkey}'.")
+            label = qkey.replace("_", " ").title()
+            self.open_queue(route, label)
+            app_ids = self._visible_app_ids(max_apps if need_content else 1)
+            if not app_ids:
+                skipped.append(qkey)
+                continue
+
+            for app_id in app_ids:
+                title = f"Open Application Summary of '{app_id}' from {label}"
+                with self.step(f"{title} and check '{tab_name}'" if tab_name else title):
+                    self._open_summary_from_queue(route, label, app_id)
+                    items = [i for i in checks[tab_name]() if i.strip()] if tab_name else ["summary loaded"]
+                if items:
+                    checked.append({"queue": qkey, "app_id": app_id, "items": items})
+                    if need_content:
+                        break
+                elif not need_content:
+                    raise AssertionError(f"'{tab_name}' shows nothing for application '{app_id}' in {label}.")
+            if need_content and checked:
+                break
+
+        if not checked:
+            where = list(queue_keys)
+            raise SetupError(
+                f"No application with '{tab_name}' content was found in {where}."
+                if need_content
+                else f"No applications were available in {where} to open the summary."
+            )
+
+        opened = None
+        if need_content and open_attachment:
+            with self.step(f"Open the first '{tab_name}' attachment"):
+                if tab_name == "Uploaded Document":
+                    opened = self.summary.open_uploaded_document(cfg.DOWNLOAD_DIR)
+                else:
+                    opened = self.summary.open_generated_document(0)
+
+        return {"checked": checked, "skipped": skipped, "opened": opened}
+
+    def _find_case_in_draft(self, app_id: str, retry_timeout: float = 4.0) -> bool:
+        """Check current user's Draft queue for `app_id`."""
+        def _lookup() -> bool:
+            self.open_draft()
+            if self.cases.find_row(app_id) is not None:
+                return True
+            if self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    return False
+                return self.cases.find_row(app_id) is not None
+            return False
+
+        if _lookup():
+            return True
+        deadline = time.monotonic() + retry_timeout
+        while time.monotonic() < deadline:
+            if _lookup():
+                return True
+        return False
+
+    def create_draft_application(self, process_key: str = "default", tag: str = "WF") -> dict[str, str]:
+        """Start a new application, fill it, 'Save as Draft', and verify it is listed in the Draft queue."""
+        target_process = data.get_process_name(process_key).strip()
+        if not target_process:
+            raise BlockedTest(
+                f"Workflow process for '{process_key}' is not configured. "
+                "Set WORKFLOW_PROCESS_DEFAULT in dms/.env or DEFAULT_PROCESS_NAME in workflow_data.py."
+            )
+
+        self.open_new_case()
+        with self.step(f"Start new application for process '{target_process}'"):
+            self.form.start_process(target_process)
+            app_id = self.form.extract_app_id()
+
+        with self.step("Fill application eForm fields"):
+            self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+
+        with self.step("Save application as draft"):
+            ok, message = self.form.save_as_draft()
+            if not ok:
+                raise AssertionError(f"Saving application as draft failed: '{message}'")
+            app_id = app_id or self.form.parse_app_id_from_text(message) or self.form.extract_app_id()
+
+        with self.step(f"Verify draft '{app_id}' is stored in the Draft queue"):
+            if not app_id or not self._find_case_in_draft(app_id):
+                raise AssertionError(f"Draft application '{app_id}' was not found in the Draft queue.")
+
+        return {"process_name": target_process, "app_id": app_id, "message": message}
+
+    def open_and_verify_draft_application(self, app_id: str, via: str = "double_click") -> str:
+        """Open draft `app_id` via `'double_click'` or the `'button'` (Edit icon) and assert the eForm opened."""
+        self.open_draft()
+        with self.step(f"Open draft '{app_id}' (via {via})"):
+            self.cases.edit_draft(app_id, via=via)
+            return self.form.assert_application_opened(expected_app_id=app_id)
+
+    def delete_draft_applications(self, app_ids: Sequence[str]) -> dict[str, object]:
+        """Delete one draft, then the remaining drafts together, and verify they leave the Draft queue."""
+        if len(app_ids) < 3:
+            raise ValueError("Provide at least 3 draft App IDs (1 single delete + 2 multiple delete).")
+        single, multiple = app_ids[0], list(app_ids[1:])
+
+        with self.step(f"Delete single draft '{single}'"):
+            self.open_draft()
+            self.cases.select_row(single)
+            ok, message = self.cases.delete_selected_drafts()
+            if not ok:
+                raise AssertionError(f"Deleting draft '{single}' failed: '{message}'")
+            self.cases.assert_app_not_visible(single)
+
+        with self.step(f"Delete multiple drafts {multiple}"):
+            self.open_draft()
+            self.cases.select_rows(multiple)
+            ok, message = self.cases.delete_selected_drafts()
+            if not ok:
+                raise AssertionError(f"Deleting drafts {multiple} failed: '{message}'")
+            for app_id in multiple:
+                self.cases.assert_app_not_visible(app_id)
+
+        return {"single": single, "multiple": multiple, "message": message}
+
+    def submit_draft_application(self, app_id: str, tag: str = "WF220") -> dict[str, str]:
+        """Open draft `app_id`, fill the required fields, submit, and verify it left the Draft queue."""
+        self.open_and_verify_draft_application(app_id, via="double_click")
+        with self.step("Fill required eForm fields"):
+            self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+
+        with self.step(f"Submit draft application '{app_id}'"):
+            ok, message = self.form.submit_or_approve()
+            if not ok:
+                raise AssertionError(f"Submitting draft '{app_id}' failed: '{message}'")
+
+        with self.step(f"Verify application '{app_id}' is no longer in the Draft queue"):
+            self.open_draft()
+            self.cases.assert_app_not_visible(app_id, timeout=10)
+
+        return {"app_id": app_id, "message": message}
