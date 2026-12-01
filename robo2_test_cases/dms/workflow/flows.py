@@ -3,15 +3,11 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Callable, Sequence
 
 from selenium.common.exceptions import TimeoutException
-from selenium.webdriver import ActionChains
-from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 from workflow import workflow_config as cfg
@@ -2078,51 +2074,6 @@ class WorkflowFlowsMixin:
 
         return {"checked": checked, "skipped": skipped, "opened": opened}
 
-    def verify_uploaded_document(
-        self,
-        queue_keys: Sequence[str] = ("participated", "inbox", "draft"),
-        max_apps: int = 15,
-        process_key: str = "default",
-        tag: str = "WF210",
-    ) -> dict[str, object]:
-        """Verify Uploaded Document tab + attachment open/download, uploading a sample file if none exist."""
-        try:
-            return self.verify_summary_tab(
-                "Uploaded Document",
-                queue_keys=queue_keys,
-                need_content=True,
-                open_attachment=True,
-                max_apps=max_apps,
-            )
-        except SetupError:
-            pass
-
-        tmp_file = Path(tempfile.gettempdir()) / f"{tag.lower()}_sample.txt"
-        tmp_file.write_text(f"{tag} automated uploaded document test\n", encoding="utf-8")
-
-        app_id = self.ensure_inbox_case(process_key=process_key, tag=tag)
-        self.open_and_verify_inbox_application(app_id, via="double_click")
-        with self.step(f"Upload sample document to Inbox App ID '{app_id}' and save"):
-            self.form.upload_attachment(tmp_file)
-            ok, msg = self.form.save_changes()
-            if not ok:
-                raise AssertionError(f"Saving attachment on '{app_id}' failed: '{msg}'")
-
-        with self.step(f"Open Application Summary of '{app_id}' and verify Uploaded Document"):
-            self.open_and_verify_inbox_summary(app_id, via="app_id")
-            items = [i for i in self.summary.get_uploaded_documents() if i.strip()]
-            if not items:
-                raise AssertionError(
-                    f"Uploaded Document tab is empty for App ID '{app_id}' even after uploading '{tmp_file.name}'."
-                )
-            opened = self.summary.open_uploaded_document(cfg.DOWNLOAD_DIR)
-
-        return {
-            "checked": [{"queue": "inbox", "app_id": app_id, "items": items}],
-            "skipped": [],
-            "opened": opened,
-        }
-
     def _find_case_in_draft(self, app_id: str, retry_timeout: float = 4.0) -> bool:
         """Check current user's Draft queue for `app_id`."""
         def _lookup() -> bool:
@@ -2198,115 +2149,13 @@ class WorkflowFlowsMixin:
         with self.step(f"Delete multiple drafts {multiple}"):
             self.open_draft()
             self.cases.select_rows(multiple)
-
-            if self._selected_row_count() != len(multiple):
-                # select_rows did not add every row: redo it with Ctrl held down
-                self.open_draft()
-                ActionChains(self.driver).key_down(Keys.CONTROL).perform()
-                try:
-                    for app_id in multiple:
-                        self.cases.select_row(app_id)
-                finally:
-                    ActionChains(self.driver).key_up(Keys.CONTROL).perform()
-
-            selected = self._selected_row_count()
-            if selected != len(multiple):
-                raise AssertionError(
-                    f"Expected {len(multiple)} selected drafts before delete, but the page shows {selected}."
-                )
-
-            # Each Draft row also has a checkbox (input.delete-draft-app): make sure every one is ticked.
-            self._tick_draft_checkboxes(multiple)
-
-            # Click "Delete Application" ourselves (the page helper does not click it for multiple rows).
-            self._click_delete_button()
-            dialog = self._confirm_swal_if_open()
-            message = f"confirmed dialog: {dialog[:80]}" if dialog else "Delete Application clicked"
-
-            remaining = list(multiple)
-            for _ in range(3):
-                time.sleep(2)
-                self.open_draft()  # reload the queue so the list is not stale
-                remaining = [a for a in multiple if self.cases.find_row(a) is not None]
-                if not remaining:
-                    break
-            if remaining:
-                raise AssertionError(
-                    f"Drafts {remaining} are still in the Draft queue after clicking Delete Application "
-                    f"(dialog: '{dialog[:200]}')."
-                )
+            ok, message = self.cases.delete_selected_drafts()
+            if not ok:
+                raise AssertionError(f"Deleting drafts {multiple} failed: '{message}'")
+            for app_id in multiple:
+                self.cases.assert_app_not_visible(app_id)
 
         return {"single": single, "multiple": multiple, "message": message}
-
-    def _click_delete_button(self, timeout: float = 10) -> None:
-        """Click the 'Delete Application' toolbar button (#delete_button) of the queue page."""
-        end = time.time() + timeout
-        last_error = None
-        while time.time() < end:
-            try:
-                button = self.driver.find_element("id", "delete_button")
-                if button.is_displayed():
-                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
-                    button.click()
-                    return
-            except Exception as exc:  # not there yet, or covered for a moment
-                last_error = exc
-            time.sleep(0.3)
-        clicked = self.driver.execute_script(
-            "var b = document.getElementById('delete_button'); if (b) { b.click(); return true; } return false;"
-        )
-        if not clicked:
-            raise AssertionError(f"'Delete Application' button was not found or clickable: {last_error}")
-
-    def _selected_row_count(self) -> int:
-        """Number shown in the 'N Selected' toolbar counter of the queue page (0 if not shown)."""
-        text = self.driver.execute_script(
-            "var e = document.getElementById('total_selected_row'); return e ? e.textContent : '0';"
-        )
-        try:
-            return int(str(text).strip())
-        except ValueError:
-            return 0
-
-    def _tick_draft_checkboxes(self, app_ids: Sequence[str]) -> None:
-        """Tick the row checkbox (input.delete-draft-app) of every given App ID on the Draft queue."""
-        script = """
-            var id = arguments[0];
-            var links = document.querySelectorAll('#draft_case a#app_number');
-            for (var i = 0; i < links.length; i++) {
-                if (links[i].textContent.trim() === id) {
-                    var row = links[i].closest('tr');
-                    var box = row ? row.querySelector('input.delete-draft-app') : null;
-                    if (!box) { return 'no checkbox'; }
-                    if (!box.checked) { box.click(); }
-                    return box.checked ? 'ok' : 'not checked';
-                }
-            }
-            return 'row not found';
-        """
-        for app_id in app_ids:
-            result = self.driver.execute_script(script, str(app_id))
-            if result != "ok":
-                raise AssertionError(f"Could not tick the checkbox of draft '{app_id}': {result}.")
-
-    def _confirm_swal_if_open(self, timeout: float = 5) -> str:
-        """If a visible SweetAlert2 dialog is open, click its Confirm button and return its text ('' if none)."""
-        script = """
-            var m = document.querySelector('.swal2-modal');
-            if (!m || m.offsetParent === null || getComputedStyle(m).display === 'none') { return null; }
-            var text = m.innerText;
-            var b = m.querySelector('.swal2-confirm');
-            if (b) { b.click(); }
-            return text;
-        """
-        end = time.time() + timeout
-        while time.time() < end:
-            text = self.driver.execute_script(script)
-            if text is not None:
-                time.sleep(1)  # let the delete request finish
-                return str(text).strip()
-            time.sleep(0.3)
-        return ""
 
     def submit_draft_application(self, app_id: str, tag: str = "WF220") -> dict[str, str]:
         """Open draft `app_id`, fill the required fields, submit, and verify it left the Draft queue."""
@@ -2324,3 +2173,277 @@ class WorkflowFlowsMixin:
             self.cases.assert_app_not_visible(app_id, timeout=10)
 
         return {"app_id": app_id, "message": message}
+
+    # ------------------------------------------------------------------
+    # WF-TC221 to WF-TC235: Query, At Risk, Overdue and Unclaimed queues
+    # ------------------------------------------------------------------
+
+    def _find_case_in_query(self, app_id: str, retry_timeout: float = 4.0) -> bool:
+        """Check current user's Query queue for `app_id`."""
+        def _lookup() -> bool:
+            self.open_query()
+            if self.cases.find_row(app_id) is not None:
+                return True
+            if self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    return False
+                return self.cases.find_row(app_id) is not None
+            return False
+
+        if _lookup():
+            return True
+        deadline = time.monotonic() + retry_timeout
+        while time.monotonic() < deadline:
+            if _lookup():
+                return True
+        return False
+
+    def send_inbox_query(self, tag: str = "WF221", target_role: str = "initiator") -> dict[str, str]:
+        """Send a query from an open Inbox application and verify it reaches the selected user's Query queue."""
+        approver = self.login_as_role("approver")
+        app_id, _baseline = self.open_inbox_case_for_action("query", tag=tag)
+        target_user = cfg.get_profile(target_role).username
+        query_text, message = self.send_query_on_open_case(app_id, target_user=target_user, tag=tag)
+
+        def _check() -> None:
+            if not self._find_case_in_query(app_id):
+                raise AssertionError(f"Query for application '{app_id}' was not found in '{target_user}' Query queue.")
+
+        with self.step(f"Verify the query reaches '{target_user}' Query queue"):
+            self.as_role(target_role, _check)
+
+        return {"actor": approver, "app_id": app_id, "target_user": target_user, "query": query_text, "message": message}
+
+    def answer_query_from_queue(self, tag: str = "WF222") -> dict[str, str]:
+        """Open a pending query from the Query queue (double click), answer it and verify it was sent."""
+        responder = self.current_username
+        app_id, _baseline = self.open_query_case_for_answer(tag=tag)
+        answer_text, message = self.answer_open_query(app_id, tag=tag)
+        return {"responder": responder, "app_id": app_id, "answer": answer_text, "message": message}
+
+    def create_pending_query(self, tag: str = "WF") -> str:
+        """Have the approver send a query to the current user so the Query queue has a row."""
+        responder = self.current_username
+
+        def _create() -> str:
+            q_app_id, _ = self.open_inbox_case_for_action("query", fresh=True, tag=tag)
+            self.send_query_on_open_case(q_app_id, target_user=responder, tag=f"{tag}_Q")
+            return q_app_id
+
+        return self.as_role("approver", _create)
+
+    def require_queue_rows(self, queue_key: str) -> int:
+        """Open `queue_key`; block the test (not fail) when the queue has no applications to work with."""
+        route = data.QUEUE_ROUTES.get(queue_key)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        label = queue_key.replace("_", " ").title()
+        self.open_queue(route, label)
+        rows = self.cases.row_count()
+        if rows <= 0:
+            raise BlockedTest(
+                f"{label} queue has no applications for '{self.current_username}'. "
+                f"Create an application that lands in {label} first, then rerun."
+            )
+        return rows
+
+    def verify_queue_list(self, queue_key: str) -> dict[str, object]:
+        """Open a queue and verify its application list (table with columns) is shown."""
+        route = data.QUEUE_ROUTES.get(queue_key)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        label = queue_key.replace("_", " ").title()
+        self.open_queue(route, label)
+        with self.step(f"Verify {label} application list is shown"):
+            headers = self.cases.get_headers()
+            if not any("app id" in h.casefold() for h in headers):
+                raise AssertionError(f"{label} list was not shown. Table headers found: {headers}")
+            rows = self.cases.row_count()
+        return {"queue": queue_key, "headers": headers, "rows": rows}
+
+    def _mark_first_row(self, kind: str) -> None:
+        """Mark the first row of the open queue as priority or give it a reminder (filter test setup)."""
+        app_ids = self._visible_app_ids(1)
+        if not app_ids:
+            raise SetupError("No application row is available to prepare the filter test.")
+        if kind == "priority":
+            ok, message = self.cases.toggle_priority(app_ids[0], mark=True)
+        else:
+            ok, message = self.cases.set_reminder(app_ids[0], data.future_reminder_datetime())
+        if not ok:
+            raise AssertionError(f"Preparing '{app_ids[0]}' with {kind} failed: '{message}'")
+
+    def verify_queue_reminder_filter(
+        self,
+        queue_key: str,
+        ensure_reminder_fn: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """Turn on the Reminder filter of `queue_key` and verify only applications with a reminder are shown."""
+        route = data.QUEUE_ROUTES.get(queue_key)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        label = queue_key.replace("_", " ").title()
+        self.open_queue(route, label)
+        if self.cases.reminder_row_count() == 0 and ensure_reminder_fn is not None:
+            ensure_reminder_fn()
+            self.open_queue(route, label)
+
+        total_rows = self.cases.assert_has_rows(queue_key)
+        if self.cases.reminder_row_count() == 0:
+            raise SetupError(f"No application with a reminder is available in {label} queue to filter.")
+
+        with self.step(f"Turn on Reminder filter in {queue_key} queue"):
+            self.cases.filter_by_reminder(True)
+            shown_rows = self.cases.assert_all_rows_reminder()
+
+        with self.step(f"Turn off Reminder filter in {queue_key} queue"):
+            self.cases.filter_by_reminder(False)
+
+        return {"queue": queue_key, "total_rows": total_rows, "shown_rows": shown_rows}
+
+    def verify_queue_filters(self, queue_key: str, filters: Sequence[str] | None = None) -> dict[str, dict[str, object]]:
+        """Verify each filter configured for `queue_key` (Process, Priority, Reminder)."""
+        wanted = tuple(filters) if filters else data.QUEUE_FILTER_TYPES.get(queue_key, ())
+        if not wanted:
+            raise ValueError(f"Queue '{queue_key}' has no filters configured.")
+        results: dict[str, dict[str, object]] = {}
+        for name in wanted:
+            if name == "Process":
+                results[name] = self.verify_queue_process_filter(queue_key)
+            elif name == "Priority":
+                results[name] = self.verify_queue_priority_filter(
+                    queue_key, ensure_priority_fn=lambda: self._mark_first_row("priority")
+                )
+            elif name == "Reminder":
+                results[name] = self.verify_queue_reminder_filter(
+                    queue_key, ensure_reminder_fn=lambda: self._mark_first_row("reminder")
+                )
+            else:
+                raise ValueError(f"Unsupported filter '{name}' for queue '{queue_key}'.")
+        return results
+
+    def prepare_unclaimed_application(self, tag: str = "WF") -> dict[str, object]:
+        """Initiate an application whose next task routes to the Unclaimed queue of the assigned users."""
+        process_name = cfg.env_str("WORKFLOW_PROCESS_UNCLAIMED")
+        if not process_name:
+            raise BlockedTest(
+                "Set WORKFLOW_PROCESS_UNCLAIMED in dms/.env to a published Workflow process "
+                "whose next task uses Self-Service (Unclaimed) assignment."
+            )
+        assignees = self.resolve_unclaimed_assignee_roles()
+        if len(assignees) < 2:
+            raise BlockedTest(
+                "At least 2 distinct assigned users are required. Configure "
+                "WORKFLOW_PROFILE_UNCLAIMED_USER_1_* and WORKFLOW_PROFILE_UNCLAIMED_USER_2_* in dms/.env."
+            )
+
+        initiator_username = cfg.get_profile("initiator").username
+        with self.step(f"Ensure temporary unclaimed-task assignees for '{process_name}'"):
+            self.ensure_temporary_unclaimed_assignments(
+                process_name=process_name,
+                initiator_username=initiator_username,
+                assignee_usernames=[uname for _role, uname in assignees],
+            )
+
+        self.login_as_role("initiator")
+        initiated = self.initiate_application(process_name=process_name, tag=data.unique_tag(tag))
+        app_id = initiated["app_id"]
+        if not app_id:
+            raise SetupError("Could not extract App ID after initiating the unclaimed-task application.")
+        return {"app_id": app_id, "assignees": assignees, "process_name": process_name}
+
+    def prepare_unclaimed_queue(self, tag: str = "WF") -> tuple[str, str]:
+        """Log in as the first assigned user and make sure their Unclaimed queue has an application."""
+        assignees = self.resolve_unclaimed_assignee_roles()
+        if not assignees:
+            raise BlockedTest("No unclaimed-task user is configured in dms/.env.")
+        role, username = assignees[0]
+        self.login_as_role(role)
+        self.open_unclaimed()
+        if self.cases.row_count() == 0:
+            self.prepare_unclaimed_application(tag=tag)
+            self.login_as_role(role)
+            self.open_unclaimed()
+            deadline = time.monotonic() + 10
+            while self.cases.row_count() == 0 and time.monotonic() < deadline:
+                self.open_unclaimed()
+            if self.cases.row_count() == 0:
+                raise SetupError(f"The new application did not reach '{username}' Unclaimed queue.")
+        return role, username
+
+    def claim_unclaimed_application(self, tag: str = "WF231") -> dict[str, object]:
+        """Claim an Unclaimed application by double click; verify it moves to Inbox and leaves the others' lists."""
+        prep = self.prepare_unclaimed_application(tag=tag)
+        app_id = str(prep["app_id"])
+        assignees = list(prep["assignees"])
+        claimer_role, claimer = assignees[0]
+        others = assignees[1:]
+
+        self.login_as_role(claimer_role)
+        with self.step(f"Claim application '{app_id}' by double click in '{claimer}' Unclaimed queue"):
+            if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
+                raise AssertionError(f"Application '{app_id}' was not found in '{claimer}' Unclaimed queue.")
+            ok, message = self.cases.claim_application(app_id)
+            if not ok:
+                raise AssertionError(f"Claiming application '{app_id}' failed: '{message}'")
+
+        with self.step(f"Verify application '{app_id}' appears in '{claimer}' Inbox"):
+            if not self._find_case_in_inbox(app_id, retry_timeout=6.0):
+                raise AssertionError(f"Claimed application '{app_id}' was not found in '{claimer}' Inbox.")
+
+        for role, username in others:
+            with self.step(f"Verify application '{app_id}' is removed from '{username}' Unclaimed list"):
+                self.login_as_role(role)
+                self.open_unclaimed()
+                self.cases.assert_app_not_visible(app_id, timeout=10)
+
+        return {
+            "app_id": app_id,
+            "claimer": claimer,
+            "claimer_role": claimer_role,
+            "others": [u for _r, u in others],
+            "assignees": assignees,
+            "message": message,
+        }
+
+    def unclaim_claimed_application(self, tag: str = "WF232") -> dict[str, object]:
+        """Unclaim a claimed Inbox application; verify it leaves Inbox and returns to the assigned users' Unclaimed lists."""
+        claimed = self.claim_unclaimed_application(tag=tag)
+        app_id = str(claimed["app_id"])
+        claimer_role = str(claimed["claimer_role"])
+        claimer = str(claimed["claimer"])
+
+        self.login_as_role(claimer_role)
+        with self.step(f"Unclaim application '{app_id}' from '{claimer}' Inbox"):
+            if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                raise SetupError(f"Claimed application '{app_id}' was not found in '{claimer}' Inbox.")
+            ok, message = self.cases.unclaim_application(app_id)
+            if not ok:
+                raise AssertionError(f"Unclaiming application '{app_id}' failed: '{message}'")
+
+        with self.step(f"Verify application '{app_id}' is removed from '{claimer}' Inbox"):
+            self.open_inbox()
+            self.cases.assert_app_not_visible(app_id, timeout=10)
+
+        for role, username in claimed["assignees"]:
+            with self.step(f"Verify application '{app_id}' is back in '{username}' Unclaimed list"):
+                self.login_as_role(role)
+                if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
+                    raise AssertionError(f"Application '{app_id}' was not found in '{username}' Unclaimed list.")
+
+        return {"app_id": app_id, "claimer": claimer, "assignees": [u for _r, u in claimed["assignees"]], "message": message}
+
+    def preview_unclaimed_application(self, tag: str = "WF233") -> dict[str, str]:
+        """Select an Unclaimed application, click Preview and verify the matched eForm history is shown."""
+        _role, username = self.prepare_unclaimed_queue(tag=tag)
+        app_ids = self._visible_app_ids(1)
+        if not app_ids:
+            raise SetupError(f"No application row is available in '{username}' Unclaimed queue.")
+        app_id = app_ids[0]
+        with self.step(f"Preview eForm history of application '{app_id}'"):
+            preview_text = self.cases.preview_application(app_id)
+            if not preview_text:
+                raise AssertionError(f"Preview of application '{app_id}' shows no eForm history.")
+        return {"user": username, "app_id": app_id, "preview": preview_text}

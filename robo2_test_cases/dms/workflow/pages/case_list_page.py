@@ -471,7 +471,7 @@ class CaseListPage(BasePage):
     def edit_draft(self, identifier: str | None = None, via: str = "double_click") -> None:
         if via == "button":
             self.select_row(identifier)
-            self.click_label("Open Application")
+            self.click_label("Edit")
             self.wait_for_page_load()
             self.wait_for_ajax_idle()
         else:
@@ -544,6 +544,22 @@ class CaseListPage(BasePage):
     def is_row_reminder_set(self, identifier: str) -> bool:
         row = self._resolve_row(identifier)
         return bool(row.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR))
+
+    def reminder_row_count(self) -> int:
+        """Number of visible rows that have a reminder."""
+        return sum(
+            1 for tr in self._non_empty_rows() if tr.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR)
+        )
+
+    def assert_all_rows_reminder(self) -> int:
+        """Assert at least one row is shown and every visible row has a reminder."""
+        rows = self._non_empty_rows()
+        if not rows:
+            raise AssertionError("Reminder filter returned zero rows.")
+        for idx, tr in enumerate(rows, start=1):
+            if not tr.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR):
+                raise AssertionError(f"Row {idx} has no reminder: {tr.text}")
+        return len(rows)
 
     def _open_reminder_modal_via_dots(self, row: WebElement) -> bool:
         """Hover the row, click its 3-dot icon (hidden until hover); return True when the Set Reminder window opens."""
@@ -636,20 +652,9 @@ class CaseListPage(BasePage):
         def _delete():
             control = WebDriverWait(self.driver, 10).until(lambda _d: self._reminder_remove_control())
             self.click(control)
-            self.confirm_any(("yes", "ok", "delete", "remove", "confirm"))
+            self.confirm_any(("yes", "ok", "delete", "confirm"))
 
-        try:
-            ok, message = self.message_after(_delete, timeout=10)
-        except TimeoutException:
-            self.wait_for_ajax_idle()
-            modal_still_open = bool(
-                self.visible_elements(*self.REMINDER_INPUT_LOCATOR)
-                or self.visible_elements(*self.DOT_MODAL_LOCATOR)
-            )
-            if modal_still_open:
-                raise
-            ok, message = True, "Reminder removed."
-
+        ok, message = self.message_after(_delete)
         return ok, f"{message} [opened via {via}]"
 
     def click_eform_reuse(self, identifier: str | None = None) -> None:
@@ -698,4 +703,3 @@ class CaseListPage(BasePage):
             self.confirm_any(("yes", "ok", "submit", "confirm"))
 
         return self.message_after(_bulk, timeout=30)
-
