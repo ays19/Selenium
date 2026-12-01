@@ -83,7 +83,7 @@ QUEUE_SEARCH_COLUMNS: dict[str, tuple[str, ...]] = {
     "inbox": ("App ID", "Process Name", "Task", "Sent By"),
     "draft": ("App ID", "Process Name"),
     "query": ("Query", "Process Name", "Sent By", "App ID"),
-    "at_risk": ("Process Name", "Send By", "App ID"),
+    "at_risk": ("Process Name", "Sent By", "App ID"),
     "overdue": ("Process Name", "Send By", "App ID"),
     "unclaimed": ("Process Name", "Send By", "App ID"),
     "participated": ("Process Name", "Send By", "App ID"),
