@@ -60,6 +60,9 @@ class CaseListPage(BasePage):
     SUMMARY_BTN_LOCATOR = (By.ID, "summary_button")
     PRIORITY_BTN_LOCATOR = (By.ID, "set_priority_button")
     REMINDER_BTN_LOCATOR = (By.ID, "set_reminder_button")
+    # Marked rows show a blue alarm clock: <span title="Reminder Notification"><i class="fa-solid fa-alarm-clock">
+    REMINDER_MARK_SELECTOR = "span[title='Reminder Notification'], i.fa-solid.fa-alarm-clock"
+    DOT_MODAL_LOCATOR = (By.ID, "dot-modal")
     REMINDER_INPUT_LOCATOR = (By.ID, "reminder-expiry-date")
     REMINDER_SAVE_LOCATOR = (By.ID, "set-reminder-time")
 
@@ -538,17 +541,27 @@ class CaseListPage(BasePage):
             self.wait_for_ajax_idle()
             return True, "Priority state toggled."
 
-    def _open_row_three_dots(self, row: WebElement) -> None:
-        """Click the row's 3-dot icon (hidden until the row is hovered)."""
-        dots = row.find_elements(By.CSS_SELECTOR, "i.dot-class") or row.find_elements(By.CSS_SELECTOR, self.THREE_DOT_SELECTOR)
+    def is_row_reminder_set(self, identifier: str) -> bool:
+        row = self._resolve_row(identifier)
+        return bool(row.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR))
+
+    def _open_reminder_modal_via_dots(self, row: WebElement) -> bool:
+        """Hover the row, click its 3-dot icon (hidden until hover); return True when the Set Reminder window opens."""
+        dots = row.find_elements(By.CSS_SELECTOR, "i.dot-class")
         if not dots:
-            raise LookupError("Could not locate 3-dot action menu.")
-        ActionChains(self.driver).move_to_element(row).perform()
+            return False
+        ActionChains(self.driver).move_to_element(dots[0].find_element(By.XPATH, "../..")).perform()
         if dots[0].is_displayed():
             self.click(dots[0])
         else:
             self.driver.execute_script("arguments[0].click();", dots[0])
-        self.wait_for_ajax_idle(timeout=3)
+        try:
+            WebDriverWait(self.driver, 4).until(
+                lambda _d: self.driver.find_element(*self.DOT_MODAL_LOCATOR).is_displayed()
+            )
+            return True
+        except TimeoutException:
+            return False
 
     def _open_reminder_modal(self) -> WebElement:
         """Click toolbar 'Set Reminder' for the selected row and return the date/time input."""
@@ -610,17 +623,34 @@ class CaseListPage(BasePage):
         return self.find_by_label("Delete Reminder") or self.find_by_label("Remove Reminder")
 
     def delete_reminder(self, identifier: str) -> tuple[bool, str]:
-        """Select the row, click its 3 dots and remove the reminder date & time."""
+        """Open the Set Reminder window (3 dots, else toolbar) and click 'Remove Reminder'."""
         self.select_row(identifier)
         row = self._resolve_row(identifier)
-        self._open_row_three_dots(row)
+        via = "3 dots"
+        if not self._open_reminder_modal_via_dots(row):
+            # The 3-dot click can toggle the row selection, which hides the toolbar - select the row again.
+            via = "toolbar 'Reminder Settings' (3 dots did not open the window)"
+            self.select_row(identifier)
+            self._open_reminder_modal()
 
         def _delete():
             control = WebDriverWait(self.driver, 10).until(lambda _d: self._reminder_remove_control())
             self.click(control)
-            self.confirm_any(("yes", "ok", "delete", "confirm"))
+            self.confirm_any(("yes", "ok", "delete", "remove", "confirm"))
 
-        return self.message_after(_delete)
+        try:
+            ok, message = self.message_after(_delete, timeout=10)
+        except TimeoutException:
+            self.wait_for_ajax_idle()
+            modal_still_open = bool(
+                self.visible_elements(*self.REMINDER_INPUT_LOCATOR)
+                or self.visible_elements(*self.DOT_MODAL_LOCATOR)
+            )
+            if modal_still_open:
+                raise
+            ok, message = True, "Reminder removed."
+
+        return ok, f"{message} [opened via {via}]"
 
     def click_eform_reuse(self, identifier: str | None = None) -> None:
         if identifier:
@@ -668,3 +698,4 @@ class CaseListPage(BasePage):
             self.confirm_any(("yes", "ok", "submit", "confirm"))
 
         return self.message_after(_bulk, timeout=30)
+

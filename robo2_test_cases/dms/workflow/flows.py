@@ -1950,13 +1950,11 @@ class WorkflowFlowsMixin:
             if not ok:
                 raise AssertionError(f"Deleting reminder for '{app_id}' failed: '{message}'")
 
-        with self.step(f"Verify application '{app_id}' is no longer under the Reminder filter"):
-            self.open_inbox()
-            self.cases.filter_by_reminder(True)
-            self.cases.search(app_id)
-            if self.cases.find_row(app_id) is not None:
-                raise AssertionError(f"Application '{app_id}' still has a reminder after deleting it.")
-            self.cases.filter_by_reminder(False)
+        with self.step(f"Verify application '{app_id}' no longer shows a reminder"):
+            if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                raise AssertionError(f"Application '{app_id}' was not found in Inbox after deleting the reminder.")
+            if self.cases.is_row_reminder_set(app_id):
+                raise AssertionError(f"Application '{app_id}' still shows a reminder after deleting it.")
 
         return {"app_id": app_id, "message": message}
 
