@@ -10,6 +10,8 @@ import time
 from typing import Callable, Sequence
 
 from selenium.common.exceptions import TimeoutException
+from selenium.webdriver import ActionChains
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 from workflow import workflow_config as cfg
@@ -2196,13 +2198,115 @@ class WorkflowFlowsMixin:
         with self.step(f"Delete multiple drafts {multiple}"):
             self.open_draft()
             self.cases.select_rows(multiple)
-            ok, message = self.cases.delete_selected_drafts()
-            if not ok:
-                raise AssertionError(f"Deleting drafts {multiple} failed: '{message}'")
-            for app_id in multiple:
-                self.cases.assert_app_not_visible(app_id)
+
+            if self._selected_row_count() != len(multiple):
+                # select_rows did not add every row: redo it with Ctrl held down
+                self.open_draft()
+                ActionChains(self.driver).key_down(Keys.CONTROL).perform()
+                try:
+                    for app_id in multiple:
+                        self.cases.select_row(app_id)
+                finally:
+                    ActionChains(self.driver).key_up(Keys.CONTROL).perform()
+
+            selected = self._selected_row_count()
+            if selected != len(multiple):
+                raise AssertionError(
+                    f"Expected {len(multiple)} selected drafts before delete, but the page shows {selected}."
+                )
+
+            # Each Draft row also has a checkbox (input.delete-draft-app): make sure every one is ticked.
+            self._tick_draft_checkboxes(multiple)
+
+            # Click "Delete Application" ourselves (the page helper does not click it for multiple rows).
+            self._click_delete_button()
+            dialog = self._confirm_swal_if_open()
+            message = f"confirmed dialog: {dialog[:80]}" if dialog else "Delete Application clicked"
+
+            remaining = list(multiple)
+            for _ in range(3):
+                time.sleep(2)
+                self.open_draft()  # reload the queue so the list is not stale
+                remaining = [a for a in multiple if self.cases.find_row(a) is not None]
+                if not remaining:
+                    break
+            if remaining:
+                raise AssertionError(
+                    f"Drafts {remaining} are still in the Draft queue after clicking Delete Application "
+                    f"(dialog: '{dialog[:200]}')."
+                )
 
         return {"single": single, "multiple": multiple, "message": message}
+
+    def _click_delete_button(self, timeout: float = 10) -> None:
+        """Click the 'Delete Application' toolbar button (#delete_button) of the queue page."""
+        end = time.time() + timeout
+        last_error = None
+        while time.time() < end:
+            try:
+                button = self.driver.find_element("id", "delete_button")
+                if button.is_displayed():
+                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
+                    button.click()
+                    return
+            except Exception as exc:  # not there yet, or covered for a moment
+                last_error = exc
+            time.sleep(0.3)
+        clicked = self.driver.execute_script(
+            "var b = document.getElementById('delete_button'); if (b) { b.click(); return true; } return false;"
+        )
+        if not clicked:
+            raise AssertionError(f"'Delete Application' button was not found or clickable: {last_error}")
+
+    def _selected_row_count(self) -> int:
+        """Number shown in the 'N Selected' toolbar counter of the queue page (0 if not shown)."""
+        text = self.driver.execute_script(
+            "var e = document.getElementById('total_selected_row'); return e ? e.textContent : '0';"
+        )
+        try:
+            return int(str(text).strip())
+        except ValueError:
+            return 0
+
+    def _tick_draft_checkboxes(self, app_ids: Sequence[str]) -> None:
+        """Tick the row checkbox (input.delete-draft-app) of every given App ID on the Draft queue."""
+        script = """
+            var id = arguments[0];
+            var links = document.querySelectorAll('#draft_case a#app_number');
+            for (var i = 0; i < links.length; i++) {
+                if (links[i].textContent.trim() === id) {
+                    var row = links[i].closest('tr');
+                    var box = row ? row.querySelector('input.delete-draft-app') : null;
+                    if (!box) { return 'no checkbox'; }
+                    if (!box.checked) { box.click(); }
+                    return box.checked ? 'ok' : 'not checked';
+                }
+            }
+            return 'row not found';
+        """
+        for app_id in app_ids:
+            result = self.driver.execute_script(script, str(app_id))
+            if result != "ok":
+                raise AssertionError(f"Could not tick the checkbox of draft '{app_id}': {result}.")
+
+    def _confirm_swal_if_open(self, timeout: float = 5) -> str:
+        """If a visible SweetAlert2 dialog is open, click its Confirm button and return its text ('' if none)."""
+        script = """
+            var m = document.querySelector('.swal2-modal');
+            if (!m || m.offsetParent === null || getComputedStyle(m).display === 'none') { return null; }
+            var text = m.innerText;
+            var b = m.querySelector('.swal2-confirm');
+            if (b) { b.click(); }
+            return text;
+        """
+        end = time.time() + timeout
+        while time.time() < end:
+            text = self.driver.execute_script(script)
+            if text is not None:
+                time.sleep(1)  # let the delete request finish
+                return str(text).strip()
+            time.sleep(0.3)
+        return ""
 
     def submit_draft_application(self, app_id: str, tag: str = "WF220") -> dict[str, str]:
         """Open draft `app_id`, fill the required fields, submit, and verify it left the Draft queue."""
