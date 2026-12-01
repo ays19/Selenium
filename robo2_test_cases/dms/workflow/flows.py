@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 import re
+import tempfile
 import time
 from typing import Callable, Sequence
 
@@ -2073,6 +2075,51 @@ class WorkflowFlowsMixin:
                     opened = self.summary.open_generated_document(0)
 
         return {"checked": checked, "skipped": skipped, "opened": opened}
+
+    def verify_uploaded_document(
+        self,
+        queue_keys: Sequence[str] = ("participated", "inbox", "draft"),
+        max_apps: int = 15,
+        process_key: str = "default",
+        tag: str = "WF210",
+    ) -> dict[str, object]:
+        """Verify Uploaded Document tab + attachment open/download, uploading a sample file if none exist."""
+        try:
+            return self.verify_summary_tab(
+                "Uploaded Document",
+                queue_keys=queue_keys,
+                need_content=True,
+                open_attachment=True,
+                max_apps=max_apps,
+            )
+        except SetupError:
+            pass
+
+        tmp_file = Path(tempfile.gettempdir()) / f"{tag.lower()}_sample.txt"
+        tmp_file.write_text(f"{tag} automated uploaded document test\n", encoding="utf-8")
+
+        app_id = self.ensure_inbox_case(process_key=process_key, tag=tag)
+        self.open_and_verify_inbox_application(app_id, via="double_click")
+        with self.step(f"Upload sample document to Inbox App ID '{app_id}' and save"):
+            self.form.upload_attachment(tmp_file)
+            ok, msg = self.form.save_changes()
+            if not ok:
+                raise AssertionError(f"Saving attachment on '{app_id}' failed: '{msg}'")
+
+        with self.step(f"Open Application Summary of '{app_id}' and verify Uploaded Document"):
+            self.open_and_verify_inbox_summary(app_id, via="app_id")
+            items = [i for i in self.summary.get_uploaded_documents() if i.strip()]
+            if not items:
+                raise AssertionError(
+                    f"Uploaded Document tab is empty for App ID '{app_id}' even after uploading '{tmp_file.name}'."
+                )
+            opened = self.summary.open_uploaded_document(cfg.DOWNLOAD_DIR)
+
+        return {
+            "checked": [{"queue": "inbox", "app_id": app_id, "items": items}],
+            "skipped": [],
+            "opened": opened,
+        }
 
     def _find_case_in_draft(self, app_id: str, retry_timeout: float = 4.0) -> bool:
         """Check current user's Draft queue for `app_id`."""
