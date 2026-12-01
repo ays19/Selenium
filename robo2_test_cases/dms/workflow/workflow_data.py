@@ -84,9 +84,9 @@ QUEUE_SEARCH_COLUMNS: dict[str, tuple[str, ...]] = {
     "draft": ("App ID", "Process Name"),
     "query": ("Query", "Process Name", "Sent By", "App ID"),
     "at_risk": ("Process Name", "Sent By", "App ID"),
-    "overdue": ("Process Name", "Send By", "App ID"),
-    "unclaimed": ("Process Name", "Send By", "App ID"),
-    "participated": ("Process Name", "Send By", "App ID"),
+    "overdue": ("Process Name", "Sent By", "App ID"),
+    "unclaimed": ("Process Name", "Sent By", "App ID"),
+    "participated": ("Process Name", "Sent By", "App ID"),
 }
 
 # Filter dropdowns per queue (WF-TC200, WF-TC203, WF-TC226, WF-TC229, WF-TC235-236, WF-TC239-240)
