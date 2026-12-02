@@ -2524,7 +2524,37 @@ class WorkflowFlowsMixin:
 
         with self.step(f"Filter {queue_key} by {filter_name} = '{value}'"):
             chosen = apply_filter(value)
-            shown_rows = self.cases.assert_all_rows_match_column(column, value)
+            if filter_name == "Initiator" and self.cases.normalize(column) in ("sent by", "send by"):
+                # My Participated filters by application Initiator, which is not a visible table column:
+                # self-initiated Task 1 rows legitimately have an empty 'Sent By' cell.
+                shown_rows = self.cases.assert_has_rows(f"{queue_key} {filter_name}={chosen or value}")
+                token = self.cases.normalize_search_term(column, chosen or value).casefold()
+                mismatches = self.driver.execute_script(
+                    """
+                    var token = arguments[0];
+                    if (!window.jQuery || !window.jQuery.fn.DataTable) return [];
+                    var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
+                    if (!tbl) return [];
+                    var rows = window.jQuery(tbl).DataTable().rows().data().toArray();
+                    var bad = [];
+                    rows.forEach(function(r, idx) {
+                        if (Number(r.index_pos) === 1 || !r.sent_by) {
+                            var who = ((r.user || '') + ' ' + (r.username || '')).toLowerCase();
+                            if (who.trim() && who.indexOf(token) === -1) {
+                                bad.push({row: idx + 1, app: r.app_number, who: who});
+                            }
+                        }
+                    });
+                    return bad;
+                    """,
+                    token,
+                )
+                if mismatches:
+                    raise AssertionError(
+                        f"Initiator filter '{chosen or value}' returned non-matching Task 1 row(s): {mismatches[:3]}"
+                    )
+            else:
+                shown_rows = self.cases.assert_all_rows_match_column(column, value)
 
         return {"queue": queue_key, "filter": filter_name, "value": chosen or value, "total_rows": total_rows, "shown_rows": shown_rows}
 

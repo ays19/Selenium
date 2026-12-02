@@ -64,6 +64,10 @@ class CaseListPage(BasePage):
     ACTION_POPUP_OPEN_LOCATOR = (By.CSS_SELECTOR, ".datatable-popup.toggled")
     UNCLAIM_BTN_LOCATOR = (By.ID, "unclaimed_button")
     PREVIEW_BTN_LOCATOR = (By.ID, "preview_eform_button")
+    BULK_SUBMIT_BTN_LOCATOR = (By.ID, "bulk_submit_button")
+    BULK_CONFIRM_BTN_LOCATOR = (By.ID, "submit_applications")
+    BULK_MODAL_LOCATOR = (By.ID, "bulk_submission_modal")
+    BULK_SUMMARY_LOCATOR = (By.ID, "total_failed_success_count")
     # Marked rows show a blue alarm clock: <span title="Reminder Notification"><i class="fa-solid fa-alarm-clock">
     REMINDER_MARK_SELECTOR = "span[title='Reminder Notification'], i.fa-solid.fa-alarm-clock"
     DOT_MODAL_LOCATOR = (By.ID, "dot-modal")
@@ -820,9 +824,81 @@ class CaseListPage(BasePage):
         self.wait_for_ajax_idle()
         return target.text.strip()
 
-    def bulk_submit_selected(self) -> tuple[bool, str]:
-        def _bulk():
-            self.click_label("Bulk Submission")
-            self.confirm_any(("yes", "ok", "submit", "confirm"))
+    def bulk_submit_selected(self, timeout: int = 30) -> tuple[bool, str]:
+        """Click toolbar 'Bulk Submit', confirm the dialog, and wait for the bulk log summary."""
+        try:
+            bulk_btn = WebDriverWait(
+                self.driver,
+                10,
+                poll_frequency=0.2,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(EC.element_to_be_clickable(self.BULK_SUBMIT_BTN_LOCATOR))
+        except TimeoutException:
+            bulk_btn = self.find_by_label("Bulk Submit") or self.find_by_label("Bulk Submission")
+            if bulk_btn is None:
+                raise LookupError("Could not locate the 'Bulk Submit' toolbar button.")
 
-        return self.message_after(_bulk, timeout=30)
+        self._install_notify_hook()
+        self.click(bulk_btn)
+        try:
+            confirm_btn = WebDriverWait(self.driver, 2.5, poll_frequency=0.2).until(
+                EC.element_to_be_clickable(self.BULK_CONFIRM_BTN_LOCATOR)
+            )
+        except TimeoutException:
+            # Check if an error toast appeared (e.g. hold application not allowed)
+            hooked = self._read_notify_hook()
+            if hooked is not None:
+                self._clear_notify_hook()
+                return hooked
+            # Fallback when Chrome silently swallows the native click on the toolbar link
+            self.driver.execute_script("arguments[0].click();", bulk_btn)
+            confirm_btn = WebDriverWait(self.driver, 8, poll_frequency=0.2).until(
+                EC.element_to_be_clickable(self.BULK_CONFIRM_BTN_LOCATOR)
+            )
+
+        self.click(confirm_btn)
+        try:
+            WebDriverWait(self.driver, 2.0, poll_frequency=0.2).until(
+                lambda d: bool(self.visible_elements(*self.BULK_MODAL_LOCATOR))
+            )
+        except TimeoutException:
+            try:
+                if confirm_btn.is_displayed():
+                    self.driver.execute_script("arguments[0].click();", confirm_btn)
+            except StaleElementReferenceException:
+                pass
+
+        def _bulk_done(d) -> tuple[bool, str] | None:
+            hooked = self._read_notify_hook(d)
+            if hooked is not None and not hooked[0]:
+                return hooked
+            els = d.find_elements(*self.BULK_SUMMARY_LOCATOR)
+            if els:
+                txt = (els[0].text or "").strip()
+                m = re.search(
+                    r"Total\s+Submitted\s*:\s*(\d+)\s*,\s*Success\s*:\s*(\d+)\s*,\s*Failed\s*:\s*(\d+)",
+                    txt,
+                    re.I,
+                )
+                if m:
+                    total, succ, fail = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    if total > 0 and (succ + fail) >= total:
+                        if fail > 0:
+                            reasons = [
+                                (el.text or "").strip()
+                                for el in d.find_elements(By.CSS_SELECTOR, "#bulk_submission_modal [class*='comment_']")
+                                if (el.text or "").strip()
+                            ]
+                            if reasons:
+                                txt = f"{txt} ({'; '.join(dict.fromkeys(reasons))})"
+                        return (fail == 0 and succ == total), txt
+            return None
+
+        ok, summary = WebDriverWait(
+            self.driver,
+            timeout,
+            poll_frequency=0.25,
+            ignored_exceptions=(StaleElementReferenceException,),
+        ).until(_bulk_done)
+        self._clear_notify_hook()
+        return ok, summary
