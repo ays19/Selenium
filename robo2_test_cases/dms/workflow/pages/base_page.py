@@ -560,7 +560,37 @@ class BasePage:
                 poll_frequency=0.2,
                 ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
             ).until(_find_enabled)
+            btn_text_before = (btn.text or "").strip().lower()
+            had_swal_cancel = any(
+                el.is_displayed()
+                for el in self.driver.find_elements(By.CSS_SELECTOR, ".swal2-cancel")
+            )
             self.click(btn)
+
+            def _prompt_dismissed(d: WebDriver) -> bool:
+                try:
+                    if not btn.is_displayed():
+                        return True
+                    if (btn.text or "").strip().lower() != btn_text_before:
+                        return True
+                    if had_swal_cancel and not any(
+                        el.is_displayed()
+                        for el in d.find_elements(By.CSS_SELECTOR, ".swal2-cancel")
+                    ):
+                        return True
+                    return False
+                except (StaleElementReferenceException, NoSuchElementException):
+                    return True
+
+            try:
+                WebDriverWait(self.driver, 0.6, poll_frequency=0.1).until(_prompt_dismissed)
+            except TimeoutException:
+                # Fallback when Chrome silently swallows the native click on an animating/unfocused modal
+                try:
+                    if btn.is_displayed():
+                        self.driver.execute_script("arguments[0].click();", btn)
+                except (StaleElementReferenceException, NoSuchElementException):
+                    pass
             return True
         except TimeoutException:
             return False

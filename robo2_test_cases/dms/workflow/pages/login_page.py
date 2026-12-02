@@ -54,6 +54,10 @@ class LoginPage(BasePage):
 
     def clear_session(self) -> None:
         try:
+            self.driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+        except Exception:
+            pass
+        try:
             self.driver.delete_all_cookies()
         except Exception:
             pass
@@ -71,7 +75,17 @@ class LoginPage(BasePage):
         try:
             cookies = self.driver.get_cookies()
             if cookies:
-                self._cookie_cache[key] = cookies
+                # Keep one cookie per (name, path), preferring host-only over leading-dot domain cookies
+                dedup: dict[tuple[str, str], dict] = {}
+                for ck in cookies:
+                    ck_key = (str(ck.get("name", "")), str(ck.get("path", "/")))
+                    existing = dedup.get(ck_key)
+                    if existing is None or (
+                        str(existing.get("domain", "")).startswith(".")
+                        and not str(ck.get("domain", "")).startswith(".")
+                    ):
+                        dedup[ck_key] = ck
+                self._cookie_cache[key] = list(dedup.values())
         except Exception:
             pass
 
@@ -95,6 +109,10 @@ class LoginPage(BasePage):
                 if k in ("name", "value", "path", "domain", "secure", "httpOnly", "expiry", "sameSite")
                 and v is not None
             }
+            # Passing a host-only domain (no leading dot) to Chrome's add_cookie turns it into a
+            # '.domain' cookie, which collides with Django's host-only sessionid/csrftoken cookies.
+            if not str(payload.get("domain") or "").startswith("."):
+                payload.pop("domain", None)
             if payload.get("sameSite") not in ("Strict", "Lax", "None"):
                 payload.pop("sameSite", None)
             try:

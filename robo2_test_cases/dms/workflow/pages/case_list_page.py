@@ -60,6 +60,10 @@ class CaseListPage(BasePage):
     SUMMARY_BTN_LOCATOR = (By.ID, "summary_button")
     PRIORITY_BTN_LOCATOR = (By.ID, "set_priority_button")
     REMINDER_BTN_LOCATOR = (By.ID, "set_reminder_button")
+    ACTION_POPUP_LOCATOR = (By.CSS_SELECTOR, ".datatable-popup")
+    ACTION_POPUP_OPEN_LOCATOR = (By.CSS_SELECTOR, ".datatable-popup.toggled")
+    UNCLAIM_BTN_LOCATOR = (By.ID, "unclaimed_button")
+    PREVIEW_BTN_LOCATOR = (By.ID, "preview_eform_button")
     # Marked rows show a blue alarm clock: <span title="Reminder Notification"><i class="fa-solid fa-alarm-clock">
     REMINDER_MARK_SELECTOR = "span[title='Reminder Notification'], i.fa-solid.fa-alarm-clock"
     DOT_MODAL_LOCATOR = (By.ID, "dot-modal")
@@ -405,27 +409,80 @@ class CaseListPage(BasePage):
             return row
         return self.find_first_row()
 
-    def select_row(self, identifier: str | None = None) -> WebElement:
-        row = self._resolve_row(identifier)
-        boxes = row.find_elements(By.CSS_SELECTOR, self.ROW_CHECKBOX_SELECTOR)
-        if boxes:
-            box = boxes[0]
-            if not box.is_selected():
-                self.click(box)
-            if identifier:
-                row = self._resolve_row(identifier)
+    def _is_row_selected(self, row: WebElement) -> bool:
+        try:
+            if "selected" in (row.get_attribute("class") or "").split():
+                return True
+            boxes = row.find_elements(By.CSS_SELECTOR, self.ROW_CHECKBOX_SELECTOR)
+            return bool(boxes and boxes[0].is_selected())
+        except StaleElementReferenceException:
+            return False
 
-        row_classes = (row.get_attribute("class") or "").split()
-        if "selected" not in row_classes:
-            cells = [
-                td for td in row.find_elements(By.TAG_NAME, "td")
-                if td.is_displayed()
-                and not td.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], a")
-            ]
-            self.click(cells[0] if cells else row)
-            if identifier:
+    def _is_action_toolbar_open(self) -> bool:
+        popups = self.driver.find_elements(*self.ACTION_POPUP_LOCATOR)
+        if not popups:
+            return True
+        return bool(self.driver.find_elements(*self.ACTION_POPUP_OPEN_LOCATOR))
+
+    @staticmethod
+    def _row_click_target(row: WebElement) -> WebElement:
+        cells = [
+            td for td in row.find_elements(By.TAG_NAME, "td")
+            if td.is_displayed()
+            and not td.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], a")
+        ]
+        return cells[0] if cells else row
+
+    def _selection_target(self, row: WebElement) -> WebElement:
+        boxes = row.find_elements(By.CSS_SELECTOR, self.ROW_CHECKBOX_SELECTOR)
+        return boxes[0] if boxes else self._row_click_target(row)
+
+    def select_row(self, identifier: str | None = None, timeout: int = 5) -> WebElement:
+        """Select the target row (or first row) and wait for row selection and toolbar state."""
+        self.wait_for_ajax_idle()
+        row = self._resolve_row(identifier)
+        if self._is_row_selected(row) and self._is_action_toolbar_open():
+            return row
+
+        def _selection_ready(_d) -> WebElement | bool:
+            current = self._resolve_row(identifier) if identifier is not None else self._resolve_row(None)
+            return current if (self._is_row_selected(current) and self._is_action_toolbar_open()) else False
+
+        def _make_wait(seconds: float) -> WebDriverWait:
+            return WebDriverWait(
+                self.driver,
+                seconds,
+                poll_frequency=0.1,
+                ignored_exceptions=(StaleElementReferenceException, SetupError),
+            )
+
+        self.click(self._selection_target(row))
+        try:
+            return _make_wait(min(timeout, 1.5)).until(_selection_ready)
+        except TimeoutException:
+            row = self._resolve_row(identifier)
+
+        # Fallback when native WebElement.click() is silently swallowed by Chrome/DataTables scroll container
+        if not self._is_row_selected(row):
+            target = self._selection_target(row)
+            self.driver.execute_script("arguments[0].click();", target)
+            try:
+                return _make_wait(timeout).until(_selection_ready)
+            except TimeoutException as exc:
                 row = self._resolve_row(identifier)
-        return row
+                row_class = row.get_attribute("class") or ""
+                raise AssertionError(
+                    f"Failed to select row '{identifier or 'first'}' and open the action toolbar "
+                    f"(row_class={row_class!r}, row_selected={self._is_row_selected(row)}, "
+                    f"toolbar_open={self._is_action_toolbar_open()})."
+                ) from exc
+
+        row_class = row.get_attribute("class") or ""
+        raise AssertionError(
+            f"Row '{identifier or 'first'}' was selected, but the action toolbar did not open "
+            f"(row_class={row_class!r}, row_selected={self._is_row_selected(row)}, "
+            f"toolbar_open={self._is_action_toolbar_open()})."
+        )
 
     def select_rows(self, identifiers: Sequence[str]) -> list[WebElement]:
         return [self.select_row(ident) for ident in identifiers]
@@ -679,23 +736,80 @@ class CaseListPage(BasePage):
 
         return self.message_after(_claim)
 
-    def unclaim_application(self, identifier: str) -> tuple[bool, str]:
+    def unclaim_application(self, identifier: str, timeout: int = 10) -> tuple[bool, str]:
+        """Select a claimed Inbox application, click the toolbar Unclaim action, and confirm."""
         self.select_row(identifier)
 
-        def _unclaim():
-            self.click_label("Unclaim")
-            self.confirm_any(("yes", "ok", "unclaim", "confirm"))
+        def _unclaim() -> None:
+            try:
+                control = WebDriverWait(
+                    self.driver,
+                    timeout,
+                    poll_frequency=0.2,
+                    ignored_exceptions=(StaleElementReferenceException,),
+                ).until(EC.element_to_be_clickable(self.UNCLAIM_BTN_LOCATOR))
+            except TimeoutException as exc:
+                raise AssertionError(
+                    f"Unclaim button ('{self.UNCLAIM_BTN_LOCATOR[1]}') did not become clickable "
+                    f"after selecting application '{identifier}'."
+                ) from exc
+            self.click(control)
+            confirmed = self.confirm_any(("yes", "ok", "unclaim", "confirm"))
+            if not confirmed:
+                buttons = self.visible_elements(*self.UNCLAIM_BTN_LOCATOR)
+                if buttons:
+                    self.driver.execute_script("arguments[0].click();", buttons[0])
+                self.confirm_any(("yes", "ok", "unclaim", "confirm"), timeout=5)
 
         return self.message_after(_unclaim)
 
-    def preview_application(self, identifier: str | None = None) -> str:
+    def preview_application(self, identifier: str | None = None, timeout: int = 10) -> str:
+        """Select a row, click toolbar Preview, and read the eForm history (new tab or modal)."""
         self.select_row(identifier)
-        self.click_label("Preview")
-        modal = WebDriverWait(self.driver, 10).until(
-            lambda _d: (self.visible_elements(*self.PREVIEW_MODAL_LOCATOR) or [None])[0]
-        )
+        handles_before = list(self.driver.window_handles)
+
+        try:
+            button = WebDriverWait(
+                self.driver,
+                timeout,
+                poll_frequency=0.2,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(EC.element_to_be_clickable(self.PREVIEW_BTN_LOCATOR))
+        except TimeoutException:
+            button = self.find_by_label("Preview")
+            if button is None:
+                raise LookupError("Could not locate the 'Preview' button.")
+
+        def _preview_opened(d) -> tuple[str, object] | None:
+            new_handles = [h for h in d.window_handles if h not in handles_before]
+            if new_handles:
+                return ("tab", new_handles[-1])
+            modals = self.visible_elements(*self.PREVIEW_MODAL_LOCATOR)
+            if modals:
+                return ("modal", modals[0])
+            return None
+
+        self.click(button)
+        try:
+            kind, target = WebDriverWait(self.driver, 2.5, poll_frequency=0.2).until(_preview_opened)
+        except TimeoutException:
+            # Fallback when Chrome silently swallows the native click on the toolbar link
+            self.driver.execute_script("arguments[0].click();", button)
+            kind, target = WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(_preview_opened)
+
+        if kind == "tab":
+            self.driver.switch_to.window(target)
+            self.wait_for_page_load()
+            self.wait_for_ajax_idle()
+            self.assert_accessible()
+            if "e_form_history" not in (self.driver.current_url or "").lower():
+                raise AssertionError(
+                    f"Preview opened unexpected URL: '{self.driver.current_url}'."
+                )
+            return self.body_text().strip()
+
         self.wait_for_ajax_idle()
-        return modal.text.strip()
+        return target.text.strip()
 
     def bulk_submit_selected(self) -> tuple[bool, str]:
         def _bulk():
