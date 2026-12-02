@@ -541,7 +541,16 @@ class CaseListPage(BasePage):
     def edit_draft(self, identifier: str | None = None, via: str = "double_click") -> None:
         if via == "button":
             self.select_row(identifier)
-            self.click_label("Edit")
+            try:
+                btn = WebDriverWait(self.driver, 6, poll_frequency=0.2).until(
+                    EC.element_to_be_clickable(self.OPEN_APPLICATION_BTN_LOCATOR)
+                )
+                self.click(btn)
+            except TimeoutException:
+                btn = self.find_by_label("Open Application") or self.find_by_label("Edit")
+                if btn is None:
+                    raise LookupError("Could not locate 'Open Application' or 'Edit' button on Draft toolbar.")
+                self.click(btn)
             self.wait_for_page_load()
             self.wait_for_ajax_idle()
         else:
@@ -736,9 +745,16 @@ class CaseListPage(BasePage):
 
     def delete_selected_drafts(self) -> tuple[bool, str]:
         def _delete():
-            self.click_label("Delete")
-            if not self.confirm_any(("yes", "ok", "delete", "confirm")):
-                self.accept_browser_alert(timeout=2)
+            btn = WebDriverWait(self.driver, 10, poll_frequency=0.2).until(
+                lambda _d: self.find_by_label("Delete Application") or self.find_by_label("Delete")
+            )
+            self.click(btn)
+            confirmed = self.confirm_any(("yes", "ok", "delete", "confirm"))
+            if not confirmed and not self.accept_browser_alert(timeout=1):
+                # Fallback when Chrome silently swallows the native click on the toolbar link
+                self.driver.execute_script("arguments[0].click();", btn)
+                if not self.confirm_any(("yes", "ok", "delete", "confirm"), timeout=5):
+                    self.accept_browser_alert(timeout=1)
 
         return self.message_after(_delete)
 

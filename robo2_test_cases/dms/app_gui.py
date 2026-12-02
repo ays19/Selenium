@@ -728,6 +728,246 @@ MODULES = {
                 "workflow/wf197_inbox_search.py",
                 "Inbox (Search by App ID, Process Name, Task & Sent By)",
             ),
+            (
+                "WF-TC198",
+                "workflow/wf198_inbox_application_summary.py",
+                "Inbox (Application Summary)",
+            ),
+            (
+                "WF-TC199",
+                "workflow/wf199_inbox_eform_reuse.py",
+                "Inbox (eForm Reuse)",
+            ),
+            (
+                "WF-TC200",
+                "workflow/wf200_inbox_filter_process.py",
+                "Inbox (Filter by Process)",
+            ),
+            (
+                "WF-TC201",
+                "workflow/wf201_inbox_mark_priority.py",
+                "Inbox (Mark Application Priority)",
+            ),
+            (
+                "WF-TC202",
+                "workflow/wf202_inbox_unmark_priority.py",
+                "Inbox (Unmark Application Priority)",
+            ),
+            (
+                "WF-TC203",
+                "workflow/wf203_inbox_filter_priority.py",
+                "Inbox (Filter by Priority)",
+            ),
+            (
+                "WF-TC204",
+                "workflow/wf204_inbox_set_reminder.py",
+                "Inbox (Set Application Reminder)",
+            ),
+            (
+                "WF-TC205",
+                "workflow/wf205_inbox_update_reminder.py",
+                "Inbox (Update Application Reminder)",
+            ),
+            (
+                "WF-TC206",
+                "workflow/wf206_inbox_delete_reminder.py",
+                "Inbox (Delete Application Reminder)",
+            ),
+            (
+                "WF-TC207",
+                "workflow/wf207_inbox_save_application.py",
+                "Inbox (Save Application)",
+            ),
+            (
+                "WF-TC208",
+                "workflow/wf208_application_summary.py",
+                "Application Summary",
+            ),
+            (
+                "WF-TC209",
+                "workflow/wf209_general_information.py",
+                "Application Summary (General Information)",
+            ),
+            (
+                "WF-TC210",
+                "workflow/wf210_uploaded_document.py",
+                "Application Summary (Uploaded Document)",
+            ),
+            (
+                "WF-TC211",
+                "workflow/wf211_generated_document.py",
+                "Application Summary (Generated Document)",
+            ),
+            (
+                "WF-TC212",
+                "workflow/wf212_process_map.py",
+                "Application Summary (Process Map)",
+            ),
+            (
+                "WF-TC213",
+                "workflow/wf213_process_flowchart.py",
+                "Application Summary (Process Flowchart)",
+            ),
+            (
+                "WF-TC214",
+                "workflow/wf214_comments.py",
+                "Application Summary (Comments)",
+            ),
+            (
+                "WF-TC215",
+                "workflow/wf215_query.py",
+                "Application Summary (Query)",
+            ),
+            (
+                "WF-TC216",
+                "workflow/wf216_draft_open_application.py",
+                "Draft (Open Application)",
+            ),
+            (
+                "WF-TC217",
+                "workflow/wf217_save_as_draft.py",
+                "Draft (Save as Draft)",
+            ),
+            (
+                "WF-TC218",
+                "workflow/wf218_draft_search.py",
+                "Draft (Search)",
+            ),
+            (
+                "WF-TC219",
+                "workflow/wf219_draft_delete.py",
+                "Draft (Delete Single & Multiple)",
+            ),
+            (
+                "WF-TC220",
+                "workflow/wf220_draft_submit.py",
+                "Draft (Submit)",
+            ),
+            (
+                "WF-TC221",
+                "workflow/wf221_inbox_query_send.py",
+                "Query (Send Query from Inbox)",
+            ),
+            (
+                "WF-TC222",
+                "workflow/wf222_query_answer.py",
+                "Query (Answer Query)",
+            ),
+            (
+                "WF-TC223",
+                "workflow/wf223_query_search.py",
+                "Query (Search)",
+            ),
+            (
+                "WF-TC224",
+                "workflow/wf224_at_risk_list.py",
+                "At Risk (Application List)",
+            ),
+            (
+                "WF-TC225",
+                "workflow/wf225_at_risk_search.py",
+                "At Risk (Search)",
+            ),
+            (
+                "WF-TC226",
+                "workflow/wf226_at_risk_filter.py",
+                "At Risk (Filter)",
+            ),
+            (
+                "WF-TC227",
+                "workflow/wf227_overdue_list.py",
+                "Overdue (Application List)",
+            ),
+            (
+                "WF-TC228",
+                "workflow/wf228_overdue_search.py",
+                "Overdue (Search)",
+            ),
+            (
+                "WF-TC229",
+                "workflow/wf229_overdue_filter.py",
+                "Overdue (Filter)",
+            ),
+            (
+                "WF-TC230",
+                "workflow/wf230_unclaimed_list.py",
+                "Unclaimed (Application List)",
+            ),
+            (
+                "WF-TC231",
+                "workflow/wf231_unclaimed_claim.py",
+                "Unclaimed (Claim)",
+            ),
+            (
+                "WF-TC232",
+                "workflow/wf232_inbox_unclaim.py",
+                "Unclaimed (Unclaim)",
+            ),
+            (
+                "WF-TC233",
+                "workflow/wf233_unclaimed_preview.py",
+                "Unclaimed (Preview)",
+            ),
+            (
+                "WF-TC234",
+                "workflow/wf234_unclaimed_search.py",
+                "Unclaimed (Search)",
+            ),
+            (
+                "WF-TC235",
+                "workflow/wf235_unclaimed_filter.py",
+                "Unclaimed (Filter)",
+            ),
+            (
+                "WF-TC236",
+                "workflow/wf236_unclaimed_process_filter.py",
+                "Unclaimed (Filter by Process)",
+            ),
+            (
+                "WF-TC237",
+                "workflow/wf237_participated_list.py",
+                "My Participated (Application List)",
+            ),
+            (
+                "WF-TC238",
+                "workflow/wf238_participated_search.py",
+                "My Participated (Search)",
+            ),
+            (
+                "WF-TC239",
+                "workflow/wf239_participated_process_filter.py",
+                "My Participated (Filter by Process)",
+            ),
+            (
+                "WF-TC240",
+                "workflow/wf240_participated_status_initiator_filter.py",
+                "My Participated (Filter by Status & Initiator)",
+            ),
+            (
+                "WF-TC243",
+                "workflow/wf243_inbox_bulk_submission.py",
+                "Bulk Submission",
+            ),
+            (
+                "WF-TC244",
+                "workflow/wf244_global_search_no_permission.py",
+                "Global Search (Without Search Permission)",
+            ),
+            (
+                "WF-TC245",
+                "workflow/wf245_global_search_related_assigned.py",
+                "Global Search (Related Process - Assigned)",
+            ),
+            (
+                "WF-TC246",
+                "workflow/wf246_global_search_related_unassigned.py",
+                "Global Search (Related Process - Unassigned)",
+            ),
+            (
+                "WF-TC247",
+                "workflow/wf247_global_search_all.py",
+                "Global Search (All Process Information)",
+            ),
         ],
     },
     "Report": {

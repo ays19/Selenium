@@ -2074,6 +2074,78 @@ class WorkflowFlowsMixin:
 
         return {"checked": checked, "skipped": skipped, "opened": opened}
 
+    def _pick_sample_upload_file(self) -> str:
+        """Return an absolute path to a small sample file in `cfg.SAMPLE_DIR` suitable for eForm upload."""
+        sample_dir = cfg.SAMPLE_DIR
+        if sample_dir.is_dir():
+            for ext in (".pdf", ".png", ".jpg", ".jpeg", ".txt", ".docx", ".csv"):
+                matches = sorted(sample_dir.glob(f"*{ext}"))
+                if matches:
+                    return str(matches[0].resolve())
+            any_files = sorted(p for p in sample_dir.iterdir() if p.is_file())
+            if any_files:
+                return str(any_files[0].resolve())
+        raise SetupError(f"No sample file found in '{sample_dir}' to upload for Uploaded Document test.")
+
+    def verify_uploaded_document(
+        self,
+        queue_keys: Sequence[str] = ("inbox", "participated", "draft"),
+        max_apps: int = 3,
+        tag: str = "WF210",
+    ) -> dict[str, object]:
+        """Verify Uploaded Document tab & attachment open/download; creates an app with an attachment if none is found."""
+        try:
+            return self.verify_summary_tab(
+                "Uploaded Document",
+                queue_keys=queue_keys,
+                need_content=True,
+                open_attachment=True,
+                max_apps=max_apps,
+            )
+        except SetupError:
+            pass
+
+        sample_file = self._pick_sample_upload_file()
+        target_process = data.get_process_name("default").strip()
+        if not target_process:
+            raise BlockedTest(
+                "No application with 'Uploaded Document' content was found and WORKFLOW_PROCESS_DEFAULT is not set."
+            )
+
+        self.open_new_case()
+        with self.step(f"Start new application for '{target_process}' and attach '{sample_file}'"):
+            self.form.start_process(target_process)
+            app_id = self.form.extract_app_id()
+            self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+            file_inputs = [
+                el for el in self.driver.find_elements("css selector", "input[type='file']")
+                if "signature" not in (el.get_attribute("id") or "").lower()
+                and "signature" not in (el.get_attribute("name") or "").lower()
+            ]
+            if not file_inputs:
+                raise SetupError(f"Process '{target_process}' has no eForm file upload input.")
+            file_inputs[0].send_keys(sample_file)
+            self.cases.wait_for_ajax_idle()
+
+        with self.step("Submit application with uploaded document"):
+            ok, message = self.form.submit_or_approve()
+            if not ok:
+                raise AssertionError(f"Submitting application with uploaded document failed: '{message}'")
+            app_id = app_id or self.form.parse_app_id_from_text(message) or self.form.extract_app_id()
+
+        with self.step(f"Open Uploaded Document tab of '{app_id}' and open/download attachment"):
+            qkey = self._open_summary_any_queue(app_id, queue_keys=("participated", "inbox"))
+            items = [i for i in self.summary.get_uploaded_documents() if i.strip()]
+            if not items:
+                raise AssertionError(f"Uploaded Document tab shows nothing for newly uploaded App ID '{app_id}'.")
+            opened = self.summary.open_uploaded_document(cfg.DOWNLOAD_DIR)
+
+        return {
+            "checked": [{"queue": qkey, "app_id": app_id, "items": items}],
+            "skipped": [],
+            "opened": opened,
+        }
+
     def _find_case_in_draft(self, app_id: str, retry_timeout: float = 4.0) -> bool:
         """Check current user's Draft queue for `app_id`."""
         def _lookup() -> bool:
