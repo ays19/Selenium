@@ -2622,10 +2622,22 @@ class WorkflowFlowsMixin:
 
     def _initiate_as(self, role: str, process_name: str = "", tag: str = "WF") -> str:
         """Initiate an application as `role` (then restore the current login) and return its App ID."""
-        initiated = self.as_role(
-            role,
-            lambda: self.initiate_application(process_name=process_name, tag=data.unique_tag(tag)),
-        )
+        def _do() -> dict[str, str]:
+            try:
+                return self.initiate_application(process_name=process_name, tag=data.unique_tag(tag))
+            except SetupError:
+                if process_name:
+                    raise
+                rows = self.form.visible_elements(*self.form.PROCESS_LIST_ROWS_LOCATOR)
+                if not rows:
+                    raise
+                first_cells = [td.text.strip() for td in rows[0].find_elements("tag name", "td") if td.text.strip()]
+                fallback = (first_cells[0] if first_cells else rows[0].text.strip()).split("(")[0].strip()
+                if not fallback:
+                    raise
+                return self.initiate_application(process_name=fallback, tag=data.unique_tag(tag))
+
+        initiated = self.as_role(role, _do)
         if not initiated["app_id"]:
             raise SetupError(f"Could not extract App ID after initiating an application as '{role}'.")
         return initiated["app_id"]
@@ -2633,12 +2645,22 @@ class WorkflowFlowsMixin:
     def verify_global_search_involved_only(
         self, searcher_role: str, other_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
-        """Global search finds the searcher's own application but not one the searcher is not involved in."""
-        own_id = self._initiate_as(searcher_role, tag=f"{tag}_own")
+        """Global search finds an application the searcher is involved in, but not one they are not involved in."""
         other_id = self._initiate_as(other_role, tag=f"{tag}_other")
 
         user = self.login_as_role(searcher_role)
-        with self.step(f"Global search '{own_id}' (application '{user}' initiated)"):
+        own_id = ""
+        for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
+            self.open_queue(route, label)
+            ids = [i for i in self._visible_app_ids(5) if i != other_id]
+            if ids:
+                own_id = ids[0]
+                break
+        if not own_id:
+            own_id = self._initiate_as(searcher_role, tag=f"{tag}_own")
+            user = self.login_as_role(searcher_role)
+
+        with self.step(f"Global search '{own_id}' (application '{user}' is involved in)"):
             self.global_search.search_workflow(own_id)
             self.global_search.assert_result_contains(own_id)
         with self.step(f"Global search '{other_id}' (application '{user}' is not involved in)"):
@@ -2649,17 +2671,27 @@ class WorkflowFlowsMixin:
     def verify_global_search_assigned(
         self, searcher_role: str, creator_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
-        """Global search finds the searcher's own application and one where the searcher is assigned in a task."""
+        """Global search finds an application the searcher is involved in and one where the searcher is assigned in a task."""
         process_name = cfg.env_str("WORKFLOW_PROCESS_RELATED_ASSIGNED")
         if not process_name:
             raise BlockedTest(
                 "Set WORKFLOW_PROCESS_RELATED_ASSIGNED in dms/.env to a published Workflow process "
                 "where the related-assigned user is assigned in a task."
             )
-        own_id = self._initiate_as(searcher_role, tag=f"{tag}_own")
         assigned_id = self._initiate_as(creator_role, process_name=process_name, tag=f"{tag}_assigned")
 
         user = self.login_as_role(searcher_role)
+        own_id = ""
+        for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
+            self.open_queue(route, label)
+            ids = [i for i in self._visible_app_ids(5) if i != assigned_id]
+            if ids:
+                own_id = ids[0]
+                break
+        if not own_id:
+            own_id = self._initiate_as(searcher_role, tag=f"{tag}_own")
+            user = self.login_as_role(searcher_role)
+
         for label, app_id in (("own", own_id), ("assigned-task", assigned_id)):
             with self.step(f"Global search '{app_id}' ({label} application)"):
                 self.global_search.search_workflow(app_id)

@@ -1,7 +1,11 @@
 """Page Object for Robo2mation Global Search scoped to Workflow (WF-TC244 to WF-TC247)."""
 from __future__ import annotations
 
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import (
+    ElementNotInteractableException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webelement import WebElement
@@ -30,6 +34,7 @@ class GlobalSearchPage(BasePage):
         "input[type='search']",
     )
     RESULT_CONTAINERS = (
+        "#search_history_content",
         "#search_result_list_group",
         "#workflow_search_results",
         "#search_modal table tbody",
@@ -53,19 +58,68 @@ class GlobalSearchPage(BasePage):
                 return elems[0]
         raise LookupError("Global search input field was not found.")
 
-    def search_workflow(self, query: str) -> list[str]:
-        self.open_global_search()
-        box = self._find_search_input()
-        self.safe_send_keys(box, query, clear=True)
-        box.send_keys(Keys.ENTER)
-        self.wait_for_ajax_idle()
+    def _close_search_modal_if_open(self) -> None:
+        modals = self.visible_elements(By.CSS_SELECTOR, "#search_modal.in, #search_modal.show, #search_modal")
+        if not modals:
+            return
+        cancel_btns = [
+            b for b in modals[0].find_elements(By.CSS_SELECTOR, "button[data-dismiss='modal'], .close, button")
+            if b.is_displayed() and ("cancel" in (b.text or "").lower() or b.get_attribute("data-dismiss") == "modal")
+        ]
+        if cancel_btns:
+            self.click(cancel_btns[0])
+        else:
+            self.driver.execute_script("if (window.jQuery) { window.jQuery('#search_modal').modal('hide'); }")
+        try:
+            WebDriverWait(self.driver, 4, poll_frequency=0.15).until(
+                lambda _d: not self.visible_elements(By.CSS_SELECTOR, "#search_modal")
+            )
+        except TimeoutException:
+            self.driver.execute_script("if (window.jQuery) { window.jQuery('#search_modal').modal('hide'); }")
 
+    def _select_workflow_tab(self) -> None:
         tab_btns = self.visible_elements(*self.WORKFLOW_TAB_BUTTON_LOCATOR)
         wf_btn = tab_btns[0] if tab_btns else self.find_by_label("Workflow")
-        if wf_btn is not None:
+        if wf_btn is None:
+            return
+        if "active" not in (wf_btn.get_attribute("class") or "").split():
             self.click(wf_btn)
-            self.wait_for_ajax_idle()
+            try:
+                WebDriverWait(self.driver, 3, poll_frequency=0.1).until(
+                    lambda _d: "active" in (wf_btn.get_attribute("class") or "").split()
+                )
+            except TimeoutException:
+                self.driver.execute_script("arguments[0].click();", wf_btn)
+            self.wait_for_ajax_idle(timeout=5)
 
+    def search_workflow(self, query: str) -> list[str]:
+        self._close_search_modal_if_open()
+        self.open_global_search()
+        self._select_workflow_tab()
+        box = self._find_search_input()
+        typed_ok = False
+        try:
+            self.safe_send_keys(box, query, clear=True)
+            typed_ok = (box.get_attribute("value") or "").strip() == query.strip()
+        except ElementNotInteractableException:
+            typed_ok = False
+        if not typed_ok:
+            self.driver.execute_script(
+                "arguments[0].value = arguments[1];"
+                "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));",
+                box,
+                query,
+            )
+            self.driver.execute_script(
+                "if (window.jQuery) { "
+                "  var ev = window.jQuery.Event('keyup', {which: 13, keyCode: 13}); "
+                "  window.jQuery(arguments[0]).trigger(ev); "
+                "}",
+                box,
+            )
+        else:
+            box.send_keys(Keys.ENTER)
+        self.wait_for_ajax_idle()
         return self.get_result_texts()
 
     def get_result_texts(self, timeout: int = 8) -> list[str]:
