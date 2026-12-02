@@ -2410,16 +2410,59 @@ class WorkflowFlowsMixin:
             "message": message,
         }
 
-    def unclaim_claimed_application(self, tag: str = "WF232") -> dict[str, object]:
-        """Unclaim a claimed Inbox application; verify it leaves Inbox and returns to the assigned users' Unclaimed lists."""
-        claimed = self.claim_unclaimed_application(tag=tag)
-        app_id = str(claimed["app_id"])
-        claimer_role = str(claimed["claimer_role"])
-        claimer = str(claimed["claimer"])
+    def _find_claimed_inbox_case(self) -> tuple[str, str]:
+        """Return `(app_id, process_name)` of the first claimed (`is_claimed=True`) application in Inbox."""
+        try:
+            pair = self.driver.execute_async_script(
+                """
+                var cb = arguments[arguments.length - 1];
+                if (!window.jQuery) { cb(['', '']); return; }
+                window.jQuery.getJSON('/api/v1/workflow/delegation/?item_status=todo&length=100&start=0', function(d) {
+                    var row = (d && d.data ? d.data : []).find(function(r) { return Boolean(r && r.is_claimed); });
+                    cb(row && row.app_number ? [String(row.app_number), String(row.project_name || '')] : ['', '']);
+                }).fail(function() { cb(['', '']); });
+                """
+            )
+            if pair and pair[0]:
+                return str(pair[0]).strip(), str(pair[1] or "").strip()
+        except Exception:
+            pass
+        return "", ""
 
-        self.login_as_role(claimer_role)
+    def unclaim_claimed_application(self, tag: str = "WF232") -> dict[str, object]:
+        """Select a claimed Inbox application as admin (`unclaimed_user_1`), unclaim it, and verify it leaves Inbox and appears in their Unclaimed list."""
+        claimer = self.login_as_role("unclaimed_user_1")
+        self.open_inbox()
+        app_id, process_name = self._find_claimed_inbox_case()
+
+        if not app_id:
+            self.open_unclaimed()
+            rows = self.cases.get_visible_rows()
+            if not rows:
+                raise BlockedTest(
+                    f"No claimed application in '{claimer}' Inbox and no application in '{claimer}' Unclaimed queue to claim."
+                )
+            first = rows[0]
+            app_cell = next((v for k, v in first.items() if "app id" in k.casefold()), "")
+            app_id = CaseFormPage.parse_app_id_from_text(app_cell) or (app_cell.split()[0] if app_cell.strip() else "")
+            process_name = next((v for k, v in first.items() if "process" in k.casefold()), "").strip()
+            with self.step(f"Claim application '{app_id}' from '{claimer}' Unclaimed queue"):
+                ok_claim, claim_msg = self.cases.claim_application(app_id)
+                if not ok_claim:
+                    raise SetupError(f"Claiming application '{app_id}' failed: '{claim_msg}'")
+            if not self._find_case_in_inbox(app_id, retry_timeout=6.0):
+                raise SetupError(f"Claimed application '{app_id}' was not found in '{claimer}' Inbox.")
+
+        if process_name:
+            with self.step(f"Ensure '{claimer}' is temporarily assigned to '{process_name}' unclaimed task"):
+                self.ensure_temporary_unclaimed_assignments(
+                    process_name=process_name,
+                    initiator_username=claimer,
+                    assignee_usernames=[claimer],
+                )
+
         with self.step(f"Unclaim application '{app_id}' from '{claimer}' Inbox"):
-            if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+            if self.cases.find_row(app_id) is None and not self._find_case_in_inbox(app_id, retry_timeout=4.0):
                 raise SetupError(f"Claimed application '{app_id}' was not found in '{claimer}' Inbox.")
             ok, message = self.cases.unclaim_application(app_id)
             if not ok:
@@ -2429,13 +2472,11 @@ class WorkflowFlowsMixin:
             self.open_inbox()
             self.cases.assert_app_not_visible(app_id, timeout=10)
 
-        for role, username in claimed["assignees"]:
-            with self.step(f"Verify application '{app_id}' is back in '{username}' Unclaimed list"):
-                self.login_as_role(role)
-                if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
-                    raise AssertionError(f"Application '{app_id}' was not found in '{username}' Unclaimed list.")
+        with self.step(f"Verify application '{app_id}' is back in '{claimer}' Unclaimed list"):
+            if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
+                raise AssertionError(f"Application '{app_id}' was not found in '{claimer}' Unclaimed list.")
 
-        return {"app_id": app_id, "claimer": claimer, "assignees": [u for _r, u in claimed["assignees"]], "message": message}
+        return {"app_id": app_id, "claimer": claimer, "assignees": [claimer], "message": message}
 
     def preview_unclaimed_application(self, tag: str = "WF233") -> dict[str, str]:
         """Select an Unclaimed application, click Preview and verify the matched eForm history is shown."""

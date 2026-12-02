@@ -196,17 +196,26 @@ class CaseListPage(BasePage):
             raise AssertionError(f"Application '{app_id}' is still visible in list, expected it removed.") from exc
 
     def discover_row_values(self, columns: Sequence[str]) -> dict[str, str]:
-        """Read sample field values from the first visible row for data-driven search tests."""
+        """Read sample field values from visible rows for data-driven search tests.
+
+        Prefers the first visible row for each column; if a column cell is blank on
+        row 1 (e.g. 'Sent By' for self-initiated Task 1 rows on My Participated),
+        scans subsequent visible rows for the first non-empty value.
+        """
         rows = self.get_visible_rows()
         if not rows:
             return {}
-        first = rows[0]
         discovered: dict[str, str] = {}
         for col in columns:
             wanted = self.normalize(col)
-            for hdr, val in first.items():
-                if wanted and (wanted == self.normalize(hdr) or wanted in self.normalize(hdr)) and val:
-                    discovered[col] = val
+            if not wanted:
+                continue
+            for row in rows:
+                for hdr, val in row.items():
+                    if (wanted == self.normalize(hdr) or wanted in self.normalize(hdr)) and val:
+                        discovered[col] = val
+                        break
+                if col in discovered:
                     break
         return discovered
 

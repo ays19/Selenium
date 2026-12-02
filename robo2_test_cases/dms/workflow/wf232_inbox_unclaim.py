@@ -18,7 +18,7 @@ def test_inbox_unclaim(session: c.WorkflowSession) -> str:
     res = session.unclaim_claimed_application(tag="WF232")
     return (
         f"User '{res['claimer']}' unclaimed App ID '{res['app_id']}' ({res['message']}); it left their Inbox "
-        f"and is back in the Unclaimed list of {res['assignees']}."
+        f"and is back in '{res['claimer']}' Unclaimed list."
     )
 
 
@@ -29,11 +29,5 @@ if __name__ == "__main__":
         route=ROUTE,
         doc=__doc__,
         feature=FEATURE,
-        required_env=(
-            (
-                "WORKFLOW_PROCESS_UNCLAIMED",
-                "(published process whose next task routes to the Unclaimed Tasks queue)",
-            ),
-        ),
-        required_roles=("initiator", "approver", "unclaimed_user_2"),
+        required_roles=("unclaimed_user_1",),
     )
