@@ -2320,6 +2320,8 @@ class WorkflowFlowsMixin:
                 results[name] = self.verify_queue_reminder_filter(
                     queue_key, ensure_reminder_fn=lambda: self._mark_first_row("reminder")
                 )
+            elif name in ("Status", "Initiator"):
+                results[name] = self.verify_queue_column_filter(queue_key, name)
             else:
                 raise ValueError(f"Unsupported filter '{name}' for queue '{queue_key}'.")
         return results
@@ -2447,3 +2449,159 @@ class WorkflowFlowsMixin:
             if not preview_text:
                 raise AssertionError(f"Preview of application '{app_id}' shows no eForm history.")
         return {"user": username, "app_id": app_id, "preview": preview_text}
+
+    # ------------------------------------------------------------------
+    # WF-TC236 to WF-TC247: Participated, Auto Escalation, Bulk, Global Search
+    # ------------------------------------------------------------------
+
+    def verify_queue_column_filter(self, queue_key: str, filter_name: str) -> dict[str, object]:
+        """Filter `queue_key` by a Status/Initiator value taken from the first row and verify all rows match it."""
+        route = data.QUEUE_ROUTES.get(queue_key)
+        if not route:
+            raise ValueError(f"Unknown workflow queue '{queue_key}'.")
+        columns = {
+            "Status": ("Status",),
+            "Initiator": ("Initiator", "Sent By", "Send By", "Started By"),
+        }.get(filter_name)
+        if columns is None:
+            raise ValueError(f"Unsupported column filter '{filter_name}'.")
+        apply_filter = self.cases.filter_by_status if filter_name == "Status" else self.cases.filter_by_initiator
+
+        label = queue_key.replace("_", " ").title()
+        self.open_queue(route, label)
+        total_rows = self.cases.assert_has_rows(queue_key)
+        column, value = "", ""
+        for candidate in columns:
+            value = self.cases.discover_row_values((candidate,)).get(candidate, "")
+            if value:
+                column = candidate
+                break
+        if not value:
+            raise SetupError(
+                f"Could not find a {filter_name} value on {label} queue. Table headers: {self.cases.get_headers()}"
+            )
+
+        with self.step(f"Filter {queue_key} by {filter_name} = '{value}'"):
+            chosen = apply_filter(value)
+            shown_rows = self.cases.assert_all_rows_match_column(column, value)
+
+        return {"queue": queue_key, "filter": filter_name, "value": chosen or value, "total_rows": total_rows, "shown_rows": shown_rows}
+
+    def _open_summary_any_queue(
+        self,
+        app_id: str,
+        queue_keys: Sequence[str] = ("inbox", "participated", "overdue", "at_risk"),
+    ) -> str:
+        """Open Application Summary of `app_id` from the first queue that lists it; return that queue key."""
+        for qkey in queue_keys:
+            route = data.QUEUE_ROUTES[qkey]
+            label = qkey.replace("_", " ").title()
+            self.open_queue(route, label)
+            if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    pass
+            if self.cases.find_row(app_id) is not None:
+                self._open_summary_from_queue(route, label, app_id)
+                return qkey
+        raise SetupError(f"Application '{app_id}' was not found in {list(queue_keys)}.")
+
+    def verify_auto_escalation(self, app_id: str, expect_escalated: bool) -> dict[str, object]:
+        """Open the application's Process Map and verify whether an auto escalation entry is present."""
+        qkey = self._open_summary_any_queue(app_id)
+        with self.step(f"Check Process Map of '{app_id}' for auto escalation"):
+            rows = self.summary.get_process_map_rows()
+            hits = [row for row in rows if "escalat" in row.casefold()]
+            if expect_escalated and not hits:
+                raise AssertionError(f"Application '{app_id}' was not auto escalated: no escalation entry in Process Map.")
+            if not expect_escalated and hits:
+                raise AssertionError(f"Application '{app_id}' was auto escalated too early: {hits}")
+        return {"app_id": app_id, "queue": qkey, "escalation_rows": hits}
+
+    def bulk_submit_inbox_applications(self, count: int = 2, tag: str = "WF243") -> dict[str, object]:
+        """Initiate `count` applications, bulk submit them from Inbox and verify they are completed."""
+        app_ids: list[str] = []
+        for i in range(count):
+            initiated = self.as_role(
+                "initiator",
+                lambda i=i: self.initiate_application(process_key="bulk", tag=data.unique_tag(f"{tag}_{i}")),
+            )
+            if not initiated["app_id"]:
+                raise SetupError("Could not extract App ID after initiating a bulk submission application.")
+            app_ids.append(initiated["app_id"])
+
+        for app_id in app_ids:
+            if not self._find_case_in_inbox(app_id, retry_timeout=6.0):
+                raise SetupError(f"Application '{app_id}' was not found in '{self.current_username}' Inbox.")
+
+        self.open_inbox()
+        with self.step(f"Bulk submit applications {app_ids}"):
+            self.cases.select_rows(app_ids)
+            ok, message = self.cases.bulk_submit_selected()
+            if not ok:
+                raise AssertionError(f"Bulk submission failed: '{message}'")
+
+        with self.step("Verify bulk submitted applications are completed (removed from Inbox)"):
+            self.open_inbox()
+            for app_id in app_ids:
+                self.cases.assert_app_not_visible(app_id, timeout=20)
+
+        return {"app_ids": app_ids, "message": message}
+
+    def _initiate_as(self, role: str, process_name: str = "", tag: str = "WF") -> str:
+        """Initiate an application as `role` (then restore the current login) and return its App ID."""
+        initiated = self.as_role(
+            role,
+            lambda: self.initiate_application(process_name=process_name, tag=data.unique_tag(tag)),
+        )
+        if not initiated["app_id"]:
+            raise SetupError(f"Could not extract App ID after initiating an application as '{role}'.")
+        return initiated["app_id"]
+
+    def verify_global_search_involved_only(
+        self, searcher_role: str, other_role: str = "initiator", tag: str = "WF"
+    ) -> dict[str, str]:
+        """Global search finds the searcher's own application but not one the searcher is not involved in."""
+        own_id = self._initiate_as(searcher_role, tag=f"{tag}_own")
+        other_id = self._initiate_as(other_role, tag=f"{tag}_other")
+
+        user = self.login_as_role(searcher_role)
+        with self.step(f"Global search '{own_id}' (application '{user}' initiated)"):
+            self.global_search.search_workflow(own_id)
+            self.global_search.assert_result_contains(own_id)
+        with self.step(f"Global search '{other_id}' (application '{user}' is not involved in)"):
+            self.global_search.search_workflow(other_id)
+            self.global_search.assert_result_not_contains(other_id)
+        return {"user": user, "own_app_id": own_id, "other_app_id": other_id}
+
+    def verify_global_search_assigned(
+        self, searcher_role: str, creator_role: str = "initiator", tag: str = "WF"
+    ) -> dict[str, str]:
+        """Global search finds the searcher's own application and one where the searcher is assigned in a task."""
+        process_name = cfg.env_str("WORKFLOW_PROCESS_RELATED_ASSIGNED")
+        if not process_name:
+            raise BlockedTest(
+                "Set WORKFLOW_PROCESS_RELATED_ASSIGNED in dms/.env to a published Workflow process "
+                "where the related-assigned user is assigned in a task."
+            )
+        own_id = self._initiate_as(searcher_role, tag=f"{tag}_own")
+        assigned_id = self._initiate_as(creator_role, process_name=process_name, tag=f"{tag}_assigned")
+
+        user = self.login_as_role(searcher_role)
+        for label, app_id in (("own", own_id), ("assigned-task", assigned_id)):
+            with self.step(f"Global search '{app_id}' ({label} application)"):
+                self.global_search.search_workflow(app_id)
+                self.global_search.assert_result_contains(app_id)
+        return {"user": user, "own_app_id": own_id, "assigned_app_id": assigned_id}
+
+    def verify_global_search_all(
+        self, searcher_role: str = "all_search_user", creator_role: str = "initiator", tag: str = "WF"
+    ) -> dict[str, str]:
+        """Global search finds an application initiated by another user (All Process Information permission)."""
+        app_id = self._initiate_as(creator_role, tag=tag)
+        user = self.login_as_role(searcher_role)
+        with self.step(f"Global search '{app_id}' (initiated by '{creator_role}')"):
+            self.global_search.search_workflow(app_id)
+            self.global_search.assert_result_contains(app_id)
+        return {"user": user, "app_id": app_id, "creator_role": creator_role}
