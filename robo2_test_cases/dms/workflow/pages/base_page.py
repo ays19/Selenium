@@ -573,21 +573,30 @@ class BasePage:
                         return True
                     if (btn.text or "").strip().lower() != btn_text_before:
                         return True
-                    if had_swal_cancel and not any(
-                        el.is_displayed()
-                        for el in d.find_elements(By.CSS_SELECTOR, ".swal2-cancel")
-                    ):
-                        return True
+                    if had_swal_cancel:
+                        # SweetAlert2 removes 'show-swal2' and adds 'hide-swal2' immediately on click
+                        modals = d.find_elements(By.CSS_SELECTOR, ".swal2-modal")
+                        if modals and all(
+                            "hide-swal2" in (m.get_attribute("class") or "")
+                            or "show-swal2" not in (m.get_attribute("class") or "")
+                            for m in modals
+                        ):
+                            return True
+                        if not any(
+                            el.is_displayed()
+                            for el in d.find_elements(By.CSS_SELECTOR, ".swal2-cancel")
+                        ):
+                            return True
                     return False
                 except (StaleElementReferenceException, NoSuchElementException):
                     return True
 
             try:
-                WebDriverWait(self.driver, 0.6, poll_frequency=0.1).until(_prompt_dismissed)
+                WebDriverWait(self.driver, 1.0, poll_frequency=0.1).until(_prompt_dismissed)
             except TimeoutException:
                 # Fallback when Chrome silently swallows the native click on an animating/unfocused modal
                 try:
-                    if btn.is_displayed():
+                    if btn.is_displayed() and not _prompt_dismissed(self.driver):
                         self.driver.execute_script("arguments[0].click();", btn)
                 except (StaleElementReferenceException, NoSuchElementException):
                     pass

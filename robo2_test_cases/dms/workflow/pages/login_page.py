@@ -54,17 +54,23 @@ class LoginPage(BasePage):
 
     def clear_session(self) -> None:
         try:
+            self.driver.execute_script(
+                "window.localStorage.clear(); window.sessionStorage.clear();"
+            )
+        except Exception:
+            pass
+        # Abort any in-flight AJAX requests from the previous user's page so a late
+        # `Set-Cookie: sessionid=...` response cannot overwrite the next user's session.
+        try:
+            self.driver.get("about:blank")
+        except Exception:
+            pass
+        try:
             self.driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
         except Exception:
             pass
         try:
             self.driver.delete_all_cookies()
-        except Exception:
-            pass
-        try:
-            self.driver.execute_script(
-                "window.localStorage.clear(); window.sessionStorage.clear();"
-            )
         except Exception:
             pass
 
@@ -96,36 +102,61 @@ class LoginPage(BasePage):
         if not cached or not self.base_url:
             return False
 
-        # Ensure browser is on the target origin before adding cookies
-        if self.base_url.casefold() not in (self.driver.current_url or "").casefold():
-            self.driver.get(f"{self.base_url}{self.LOGIN_ROUTE}")
-            self.wait_for_page_load()
-
+        # Abort in-flight requests from the previous user's page and wipe all cookies cleanly
         self.clear_session()
         added = 0
+        used_cdp = True
         for cookie in cached:
-            payload = {
-                k: v for k, v in cookie.items()
-                if k in ("name", "value", "path", "domain", "secure", "httpOnly", "expiry", "sameSite")
-                and v is not None
+            cdp_payload = {
+                "name": str(cookie.get("name", "")),
+                "value": str(cookie.get("value", "")),
+                "url": f"{self.base_url}/",
+                "path": str(cookie.get("path") or "/"),
             }
-            # Passing a host-only domain (no leading dot) to Chrome's add_cookie turns it into a
-            # '.domain' cookie, which collides with Django's host-only sessionid/csrftoken cookies.
-            if not str(payload.get("domain") or "").startswith("."):
-                payload.pop("domain", None)
-            if payload.get("sameSite") not in ("Strict", "Lax", "None"):
-                payload.pop("sameSite", None)
+            if cookie.get("secure") is not None:
+                cdp_payload["secure"] = bool(cookie["secure"])
+            if cookie.get("httpOnly") is not None:
+                cdp_payload["httpOnly"] = bool(cookie["httpOnly"])
+            if cookie.get("expiry") is not None:
+                cdp_payload["expires"] = float(cookie["expiry"])
+            if cookie.get("sameSite") in ("Strict", "Lax", "None"):
+                cdp_payload["sameSite"] = cookie["sameSite"]
+            # Only pass `domain` for leading-dot domain cookies; omit for host-only cookies
+            if str(cookie.get("domain") or "").startswith("."):
+                cdp_payload["domain"] = str(cookie["domain"])
             try:
-                self.driver.add_cookie(payload)
-                added += 1
-            except WebDriverException:
-                # Retry without explicit domain if Selenium rejects leading-dot host cookies
-                payload.pop("domain", None)
+                res = self.driver.execute_cdp_cmd("Network.setCookie", cdp_payload)
+                if res and res.get("success"):
+                    added += 1
+                    continue
+            except Exception:
+                used_cdp = False
+                break
+
+        if not used_cdp:
+            added = 0
+            self.driver.get(f"{self.base_url}{self.LOGIN_ROUTE}")
+            self.wait_for_page_load()
+            for cookie in cached:
+                payload = {
+                    k: v for k, v in cookie.items()
+                    if k in ("name", "value", "path", "domain", "secure", "httpOnly", "expiry", "sameSite")
+                    and v is not None
+                }
+                if not str(payload.get("domain") or "").startswith("."):
+                    payload.pop("domain", None)
+                if payload.get("sameSite") not in ("Strict", "Lax", "None"):
+                    payload.pop("sameSite", None)
                 try:
                     self.driver.add_cookie(payload)
                     added += 1
                 except WebDriverException:
-                    continue
+                    payload.pop("domain", None)
+                    try:
+                        self.driver.add_cookie(payload)
+                        added += 1
+                    except WebDriverException:
+                        continue
 
         if added == 0:
             self._cookie_cache.pop(key, None)
