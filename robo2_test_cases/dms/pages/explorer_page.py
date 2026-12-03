@@ -8,7 +8,6 @@ import time
 import zipfile
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
-from selenium.webdriver import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -59,6 +58,10 @@ class ExplorerPage(BasePage):
         "%d %b, %Y",
     )
 
+    def __init__(self, driver, wait):
+        super().__init__(driver, wait)
+        self._created_saved_searches: list[str] = []
+
     def open(self) -> None:
         self.driver.get(cfg.EXPLORER_URL)
         self.wait_for_page_load()
@@ -67,38 +70,82 @@ class ExplorerPage(BasePage):
     # Quick Search & Opening Documents
     
 
+    def _quick_search_settled(self, query: str, expected: str, timeout: int = 6) -> tuple[bool, int]:
+        """Type into quick search and wait for AJAX/results to settle."""
+        box = self.wait.until(EC.element_to_be_clickable(self.SEARCH_BOX))
+        box.clear()
+        box.send_keys(query)
+
+        def _ready(d):
+            if d.execute_script("return !!(window.jQuery && window.jQuery.active > 0);"):
+                return None
+            els = d.find_elements(*self.SEARCH_RESULTS)
+            if not els:
+                return None
+            txt = els[0].text or ""
+            if expected and expected.lower() in txt.lower():
+                return True
+            if txt.strip():
+                return "settled"
+            return None
+
+        try:
+            WebDriverWait(
+                self.driver,
+                timeout,
+                poll_frequency=0.15,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(_ready)
+        except TimeoutException:
+            self.wait_for_ajax_idle(timeout=3)
+
+        results = self.driver.find_element(*self.SEARCH_RESULTS)
+        txt = results.text or ""
+        found = bool(expected) and expected.lower() in txt.lower()
+        items = results.find_elements(By.CSS_SELECTOR, "a.list-group-item, li")
+        count = len(items) if items else len(results.find_elements(By.TAG_NAME, "a"))
+        return found, count
+
     def quick_search_for(self, query: str, expected: str, tries: int = 5) -> tuple[bool, int]:
         """Search in the global quick-search box and return (found, result_count)."""
         count = 0
-        for _ in range(tries):
-            self.driver.get(cfg.EXPLORER_URL)
-            box = self.wait.until(EC.element_to_be_clickable(self.SEARCH_BOX))
-            box.clear()
-            box.send_keys(query)
-            try:
-                WebDriverWait(self.driver, 6, ignored_exceptions=(StaleElementReferenceException,)).until(
-                    lambda d: expected in d.find_element(*self.SEARCH_RESULTS).text
-                )
-                results = self.driver.find_element(*self.SEARCH_RESULTS)
-                return True, len(results.find_elements(By.TAG_NAME, "a"))
-            except TimeoutException:
-                results = self.driver.find_element(*self.SEARCH_RESULTS)
-                count = len(results.find_elements(By.TAG_NAME, "a"))
-                if expected in results.text:
-                    return True, count
-            time.sleep(1.5)
+        for attempt in range(tries):
+            if attempt > 0 or cfg.EXPLORER_URL.rstrip("/") not in (self.driver.current_url or ""):
+                self.driver.get(cfg.EXPLORER_URL)
+            found, count = self._quick_search_settled(query, expected, timeout=6)
+            if found:
+                return True, count
+            if attempt < tries - 1:
+                time.sleep(0.8)
         return False, count
 
-    def search_finds(self, name: str, tries: int = 1) -> bool:
-        for _ in range(tries):
-            self.driver.get(cfg.EXPLORER_URL)
+    def search_finds(self, name: str, tries: int = 1, expect_present: bool = True) -> bool:
+        """Return True if Quick Search lists `name`. Set `expect_present=False` for fast negative checks."""
+        for attempt in range(tries):
+            if attempt > 0 or cfg.EXPLORER_URL.rstrip("/") not in (self.driver.current_url or ""):
+                self.driver.get(cfg.EXPLORER_URL)
             box = self.wait.until(EC.element_to_be_clickable(self.SEARCH_BOX))
             box.clear()
             box.send_keys(name)
+
+            if not expect_present:
+                # Wait briefly for quick search AJAX to kick off and settle instead of burning 10s
+                time.sleep(0.35)
+                self.wait_for_ajax_idle(timeout=5)
+                try:
+                    if name.lower() in (self.driver.find_element(*self.SEARCH_RESULTS).text or "").lower():
+                        return True
+                except StaleElementReferenceException:
+                    pass
+                return False
+
             try:
-                WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(
-                    lambda d: name in d.find_element(*self.SEARCH_RESULTS).text
-                )
+                WebDriverWait(
+                    self.driver,
+                    10,
+                    poll_frequency=0.15,
+                    ignored_exceptions=(StaleElementReferenceException,),
+                ).until(lambda d: name.lower() in (d.find_element(*self.SEARCH_RESULTS).text or "").lower())
                 return True
             except TimeoutException:
                 pass
@@ -234,13 +281,19 @@ class ExplorerPage(BasePage):
             def _results_loaded(d) -> bool:
                 if not self.visible(self.SEARCH_MODAL) or self.visible("#search_modal .loader"):
                     return False
+                if d.execute_script("return !!(window.jQuery && window.jQuery.active > 0);"):
+                    return False
                 if self._search_result_rows_text():
                     return True
                 content = d.find_elements(By.ID, "search_history_content")
-                return bool(content and "no search result found" in (content[0].text or "").lower())
+                if content:
+                    low = (content[0].text or "").lower()
+                    if any(w in low for w in ("no search result", "no data", "no matching", "0 result")):
+                        return True
+                return bool(d.find_elements(By.CSS_SELECTOR, "#search_modal table, #search_history_content"))
 
             try:
-                WebDriverWait(self.driver, 15).until(_results_loaded)
+                WebDriverWait(self.driver, 15, poll_frequency=0.15).until(_results_loaded)
             except TimeoutException:
                 pass
             self.wait_for_ajax_idle(timeout=5)
@@ -290,7 +343,7 @@ class ExplorerPage(BasePage):
 
     def open_from_advanced_search(self, name: str) -> None:
         old_tabs = list(self.driver.window_handles)
-        row = self.driver.find_element(By.XPATH, f"//tr[contains(., {self.xpath_text(name)})]")
+        row = self.driver.find_element(By.XPATH, f"//div[@id='search_modal']//tr[contains(., {self.xpath_text(name)})]")
         action_els = [
             el for el in row.find_elements(
                 By.XPATH,
@@ -419,14 +472,14 @@ class ExplorerPage(BasePage):
         except TimeoutException:
             return False, "no new download link appeared on Requested Downloads page"
 
-        before = set(os.listdir(cfg.DOWNLOAD_DIR))
+        before = set(os.listdir(cfg.active_download_dir()))
         started = time.time()
         self.click(dl_link)
         file_name = self.wait_for_download(before, started=started)
         if not file_name or not file_name.lower().endswith(".zip"):
             return False, f"zip file was not downloaded (got: {file_name})"
 
-        zip_path = os.path.join(str(cfg.DOWNLOAD_DIR), file_name)
+        zip_path = os.path.join(str(cfg.active_download_dir()), file_name)
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 bad = zf.testzip()
@@ -508,7 +561,38 @@ class ExplorerPage(BasePage):
             name_box.send_keys(search_name)
             self.click_label("save")
 
-        return self.message_after(_action)
+        ok, msg = self.message_after(_action)
+        if ok:
+            self._created_saved_searches.append(search_name)
+        return ok, msg
+
+    def cleanup_created_saved_searches(self) -> None:
+        """Delete temporary AUTO_SEARCH_* saved searches created during this test."""
+        if not self._created_saved_searches:
+            return
+        targets = set(self._created_saved_searches)
+        self._created_saved_searches.clear()
+        try:
+            rows = self.open_saved_search_list()
+            for r in list(rows):
+                txt = (r.text or "").strip()
+                if any(t in txt for t in targets):
+                    row_id = r.get_attribute("data-id")
+                    del_btns = r.find_elements(By.CSS_SELECTOR, ".delete_save_search")
+                    if del_btns:
+                        self.click(del_btns[0])
+                        self.confirm("yes", seconds=5)
+                        if row_id:
+                            try:
+                                WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
+                                    lambda d, rid=row_id: not d.find_elements(
+                                        By.CSS_SELECTOR, f"{self.SAVED_SEARCH_MODAL} .saved_tr[data-id='{rid}'] td"
+                                    )
+                                )
+                            except TimeoutException:
+                                pass
+        except Exception as exc:
+            print(f"   [Warning] saved_search cleanup failed: {exc}")
 
     def is_saved_search_listed(self, search_name: str) -> bool:
         rows = self.open_saved_search_list()
@@ -574,9 +658,10 @@ class ExplorerPage(BasePage):
     def _navigate_tree_node(self, path: str) -> bool:
         """Select `path` in Explorer jsTree; return True if documents loaded, False if empty."""
         parts = [p.strip() for p in path.strip().strip("/").split("/") if p.strip()]
-        self.driver.get(cfg.EXPLORER_URL)
+        self.safe_get(cfg.EXPLORER_URL)
         tree = self.wait.until(EC.presence_of_element_located((By.ID, self.TREE_ID)))
-        WebDriverWait(self.driver, 30).until(lambda _d: self._child_anchors(tree))
+        WebDriverWait(self.driver, 30, poll_frequency=0.2).until(lambda _d: self._child_anchors(tree))
+        self.wait_for_ajax_idle(timeout=6)
 
         scope = tree
         target = None
@@ -600,23 +685,81 @@ class ExplorerPage(BasePage):
                         return False
 
                 try:
-                    scope = WebDriverWait(self.driver, 20).until(_opened)
+                    scope = WebDriverWait(self.driver, 20, poll_frequency=0.15).until(_opened)
                 except TimeoutException as exc:
                     raise SetupError(f"category '{part}' did not open, or it has nothing inside") from exc
 
         leaf_id = target.find_element(By.XPATH, "..").get_attribute("id")
-        self.driver.execute_script(
-            f"var t = $('#{self.TREE_ID}').jstree(true); t.deselect_all(); t.select_node(arguments[0]);",
-            leaf_id,
-        )
-        WebDriverWait(self.driver, 20).until(
-            lambda _d: bool(self.visible(self.DOCUMENTS_CSS))
+        loaded_check = lambda _d: (
+            bool(self.visible(self.DOCUMENTS_CSS))
             or bool(self.visible("#main-window .no_cat_doc_selected_div"))
+            or bool(self.visible("#nothing"))
         )
+        for attempt in range(2):
+            if attempt == 0:
+                self.driver.execute_script(
+                    f"var t = $('#{self.TREE_ID}').jstree(true); t.deselect_all(); t.select_node(arguments[0]);",
+                    leaf_id,
+                )
+            else:
+                self.driver.execute_script(
+                    f"var t = $('#{self.TREE_ID}').jstree(true); if (t) t.deselect_all();",
+                )
+                try:
+                    anchor_el = self.driver.find_element(By.CSS_SELECTOR, f"#{leaf_id} > a.jstree-anchor")
+                    self.click(anchor_el)
+                except Exception:
+                    self.driver.execute_script(
+                        f"var t = $('#{self.TREE_ID}').jstree(true); if (t) t.select_node(arguments[0]);",
+                        leaf_id,
+                    )
+            try:
+                WebDriverWait(self.driver, 8 if attempt == 0 else 15, poll_frequency=0.15).until(loaded_check)
+                break
+            except TimeoutException:
+                if attempt == 1:
+                    raise
         self.wait_for_ajax_idle(timeout=6)
-        return not bool(self.visible("#main-window .no_cat_doc_selected_div"))
+        return not (
+            bool(self.visible("#main-window .no_cat_doc_selected_div"))
+            or bool(self.visible("#nothing"))
+        )
 
-    def _filter_explorer_by_name(self, doc_name: str) -> None:
+    def explorer_has_tree_path(self, path: str) -> bool:
+        """Check whether a root OR nested category/doc-type path is visible in Explorer jsTree."""
+        parts = [p.strip() for p in path.strip().strip("/").split("/") if p.strip()]
+        if not parts:
+            return False
+        if cfg.EXPLORER_URL.rstrip("/") not in (self.driver.current_url or ""):
+            self.driver.get(cfg.EXPLORER_URL)
+        tree = self.wait.until(EC.presence_of_element_located((By.ID, self.TREE_ID)))
+        WebDriverWait(self.driver, 30, poll_frequency=0.2).until(lambda _d: self._child_anchors(tree))
+        self.wait_for_ajax_idle(timeout=5)
+
+        scope = tree
+        for i, part in enumerate(parts):
+            anchors = self._child_anchors(scope)
+            match = [a for a in anchors if self._anchor_name(a).lower() == part.lower()]
+            if not match:
+                return False
+            if i < len(parts) - 1:
+                node_id = match[0].find_element(By.XPATH, "..").get_attribute("id")
+                self.driver.execute_script(f"$('#{self.TREE_ID}').jstree('open_node', arguments[0]);", node_id)
+
+                def _opened(drv):
+                    try:
+                        node = drv.find_element(By.ID, node_id)
+                        return node if self._child_anchors(node) else False
+                    except StaleElementReferenceException:
+                        return False
+
+                try:
+                    scope = WebDriverWait(self.driver, 10, poll_frequency=0.15).until(_opened)
+                except TimeoutException:
+                    return False
+        return True
+
+    def _filter_explorer_by_name(self, doc_name: str, expect_present: bool = True) -> None:
         search_btns = self.visible("#search_doc_explorer")
         if search_btns and not self.visible("#docname_explorer"):
             self.click(search_btns[0])
@@ -625,8 +768,17 @@ class ExplorerPage(BasePage):
         box.clear()
         box.send_keys(doc_name)
         self.driver.execute_script("$('#docname_explorer').trigger('change');")
+        if not expect_present:
+            time.sleep(0.3)
+            self.wait_for_ajax_idle(timeout=5)
+            return
         try:
-            WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(
+            WebDriverWait(
+                self.driver,
+                10,
+                poll_frequency=0.15,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(
                 lambda d: any(doc_name.lower() in r.text.lower() for r in self.visible("#explorer_file_list_view tbody tr"))
                 or bool(self.visible("#main-window .no_cat_doc_selected_div"))
             )
@@ -634,7 +786,7 @@ class ExplorerPage(BasePage):
             pass
         self.wait_for_ajax_idle(timeout=5)
 
-    def _find_explorer_row(self, doc_type: str, name: str):
+    def _find_explorer_row(self, doc_type: str, name: str, expect_present: bool = True):
         has_docs = self._navigate_tree_node(doc_type)
         if not has_docs:
             return None
@@ -650,8 +802,8 @@ class ExplorerPage(BasePage):
                         return tr
                 break
             except StaleElementReferenceException:
-                time.sleep(0.3)
-        self._filter_explorer_by_name(name)
+                time.sleep(0.2)
+        self._filter_explorer_by_name(name, expect_present=expect_present)
         for _ in range(3):
             try:
                 for tr in self.driver.find_elements(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody tr"):
@@ -659,46 +811,46 @@ class ExplorerPage(BasePage):
                         return tr
                 return None
             except StaleElementReferenceException:
-                time.sleep(0.3)
+                time.sleep(0.2)
         return None
 
-    def explorer_has(self, doc_type: str, name: str) -> bool:
+    def explorer_has(self, doc_type: str, name: str, expect_present: bool = True) -> bool:
         """Select `doc_type` in Explorer jsTree and verify `name` is listed in #explorer_file_list_view."""
-        return self._find_explorer_row(doc_type, name) is not None
+        return self._find_explorer_row(doc_type, name, expect_present=expect_present) is not None
 
     def explorer_doc_icons(self, doc_type: str, name: str) -> dict[str, bool]:
         """Inspect Locked/Shared status icons on `name` inside Explorer list view."""
         row = self._find_explorer_row(doc_type, name)
         if row is None:
             return {"found": False, "locked": False, "shared": False}
-        locked = bool(row.find_elements(By.CSS_SELECTOR, "i.fa-lock-keyhole[title='Locked']"))
-        shared = bool(row.find_elements(By.CSS_SELECTOR, "i[title='Shared']"))
+        locked = bool(
+            row.find_elements(
+                By.CSS_SELECTOR,
+                "i.fa-lock-keyhole[title='Locked'], i.fa-lock-keyhole[data-original-title='Locked'], i.fa-lock-keyhole",
+            )
+        )
+        shared = bool(
+            row.find_elements(
+                By.CSS_SELECTOR,
+                "i[title='Shared'], i[data-original-title='Shared']",
+            )
+        )
         return {"found": True, "locked": locked, "shared": shared}
 
-    def explorer_content_search(self, doc_type: str, query: str, expected_name: str) -> tuple[bool, list[str]]:
+    def explorer_content_search(
+        self,
+        doc_type: str,
+        query: str,
+        expected_name: str,
+        reuse_current_node: bool = False,
+    ) -> tuple[bool, list[str]]:
         """Open `doc_type` in Explorer, type `query` in `#content-search`, and verify matching documents."""
-        self._navigate_tree_node(doc_type)
-        search_btn = self.wait.until(EC.element_to_be_clickable((By.ID, "search_doc_explorer")))
-        self.click(search_btn)
-        box = self.wait.until(EC.visibility_of_element_located((By.ID, "content-search")))
-        box.clear()
-        box.send_keys(query)
-        self.driver.execute_script("$('#content-search').trigger('change');")
-        time.sleep(0.5)
-        self.wait_for_ajax_idle(timeout=10)
+        if not reuse_current_node:
+            self._navigate_tree_node(doc_type)
 
-        try:
-            WebDriverWait(
-                self.driver,
-                15,
-                ignored_exceptions=(StaleElementReferenceException,),
-            ).until(
-                lambda _d: bool(self.visible("#main-window .no_cat_doc_selected_div"))
-                or bool(self.visible("#explorer_file_list_view tbody tr, #main-window .file-thumb"))
-            )
-        except TimeoutException:
-            pass
-        self.wait_for_ajax_idle(timeout=6)
+        if not self.visible("#content-search"):
+            search_btn = self.wait.until(EC.element_to_be_clickable((By.ID, "search_doc_explorer")))
+            self.click(search_btn)
 
         def _visible_rows():
             return self.driver.execute_script("""
@@ -712,6 +864,26 @@ class ExplorerPage(BasePage):
                 });
                 return out;
             """)
+
+        before_sig = "|".join(_visible_rows() or [])
+        box = self.wait.until(EC.visibility_of_element_located((By.ID, "content-search")))
+        box.clear()
+        box.send_keys(query)
+        self.driver.execute_script("$('#content-search').trigger('change');")
+
+        # Wait for AJAX + DOM signature change (prevents reading stale pre-filter rows)
+        time.sleep(0.35)
+        self.wait_for_ajax_idle(timeout=10)
+        try:
+            WebDriverWait(self.driver, 6, poll_frequency=0.15).until(
+                lambda _d: (
+                    (rows := _visible_rows()) is None
+                    or "|".join(rows) != before_sig
+                )
+            )
+        except TimeoutException:
+            # Signature can match if filtered result happens to equal pre-filter rows
+            self.wait_for_ajax_idle(timeout=4)
 
         all_rows: list[str] = []
         for page in range(1, 21):
@@ -729,7 +901,7 @@ class ExplorerPage(BasePage):
             prev_sig = "|".join(rows)
             self.click(next_btns[0])
             try:
-                WebDriverWait(self.driver, 10).until(
+                WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
                     lambda _d: "|".join(_visible_rows() or []) != prev_sig
                 )
             except TimeoutException:
@@ -742,19 +914,43 @@ class ExplorerPage(BasePage):
             raise SetupError(f"'{path}' shows no documents, use a doc-type that has documents")
 
     def choose_order(self, label: str) -> None:
+        before_text = ""
+        tbodies = self.driver.find_elements(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody")
+        if tbodies:
+            try:
+                before_text = tbodies[0].text
+            except StaleElementReferenceException:
+                before_text = ""
         self.pick_bootstrap_select("order_by", label)
         self.wait_for_ajax_idle(timeout=6)
+        if before_text:
+            try:
+                WebDriverWait(
+                    self.driver,
+                    4,
+                    poll_frequency=0.15,
+                    ignored_exceptions=(StaleElementReferenceException,),
+                ).until(
+                    lambda d: d.find_element(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody").text != before_text
+                )
+            except TimeoutException:
+                pass
         shown = self.driver.find_element(By.CSS_SELECTOR, "button[data-id='order_by'] .filter-option").text.strip()
         if shown.lower() != label.lower():
             raise SetupError(f"could not choose '{label}' in Order By (it shows '{shown}')")
 
     def page_rows(self) -> list[list[str]]:
-        rows = []
-        for tr in self.driver.find_elements(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody tr"):
-            cells = [td.text.strip() for td in tr.find_elements(By.TAG_NAME, "td")]
-            if len(cells) >= 4:
-                rows.append(cells)
-        return rows
+        for _ in range(3):
+            try:
+                rows = []
+                for tr in self.driver.find_elements(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody tr"):
+                    cells = [td.text.strip() for td in tr.find_elements(By.TAG_NAME, "td")]
+                    if len(cells) >= 4:
+                        rows.append(cells)
+                return rows
+            except StaleElementReferenceException:
+                time.sleep(0.15)
+        return []
 
     def read_pages(self, path: str, pages: int = 3) -> tuple[list[list[str]], int]:
         rows: list[list[str]] = []
@@ -768,7 +964,12 @@ class ExplorerPage(BasePage):
             before = self.driver.find_element(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody").text
             self.click(buttons[0])
             try:
-                WebDriverWait(self.driver, 15).until(
+                WebDriverWait(
+                    self.driver,
+                    15,
+                    poll_frequency=0.15,
+                    ignored_exceptions=(StaleElementReferenceException,),
+                ).until(
                     lambda d: d.find_element(By.CSS_SELECTOR, f"{self.LIST_CSS} tbody").text != before
                 )
             except TimeoutException:
@@ -785,9 +986,16 @@ class ExplorerPage(BasePage):
         by: str = "name",
         descending: bool = False,
         label_desc: str = "",
+        pre_switch_label: str | None = None,
     ) -> tuple[bool, str]:
         """Open `path` in Explorer, optionally choose Order By, and assert sorting across pages."""
         self.open_doc_type_tree(path)
+        list_btns = self.visible("#list_view")
+        if list_btns and not self.visible(self.LIST_CSS):
+            self.click(list_btns[0])
+            self.wait.until(lambda _d: bool(self.visible(self.LIST_CSS)))
+        if pre_switch_label:
+            self.choose_order(pre_switch_label)
         if order_label:
             self.choose_order(order_label)
         self.wait.until(lambda _d: self.visible(self.LIST_CSS))
@@ -864,14 +1072,16 @@ class ExplorerPage(BasePage):
             f"{len(names)} root categories/doc-types and {child_checked} child items checked: sorted by name ascending"
         )
 
-    def _verify_view_tab_and_quick_view(self, avatar_el, preview_el) -> tuple[bool, bool, str]:
+    def _verify_view_tab_and_quick_view(self, avatar_el, preview_css: str) -> tuple[bool, bool, str]:
         main_tab = self.driver.current_window_handle
         old_tabs = list(self.driver.window_handles)
         self.click(avatar_el)
         opened_ok = False
         tab_url = ""
         try:
-            WebDriverWait(self.driver, 8).until(lambda d: len(d.window_handles) > len(old_tabs))
+            WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
+                lambda d: len(d.window_handles) > len(old_tabs)
+            )
             self.driver.switch_to.window(self.driver.window_handles[-1])
             self.wait_for_page_load()
             tab_url = (self.driver.current_url or "").lower()
@@ -880,21 +1090,46 @@ class ExplorerPage(BasePage):
             opened_ok = False
         self.close_extra_tabs(main_tab)
 
-        self.click(preview_el)
+        # Re-locate preview button fresh after tab close (prevents StaleElementReferenceException)
+        previews = self.visible(preview_css)
+        if not previews:
+            return opened_ok, False, tab_url
+        self.click(previews[0])
         self.wait_for_ajax_idle(timeout=6)
         try:
-            quick_ok = WebDriverWait(self.driver, 10).until(
-                lambda d: any(
-                    m.is_displayed()
-                    and bool(
-                        m.find_elements(
-                            By.CSS_SELECTOR,
-                            "#file_container iframe[src], #file_container img[src], "
-                            "#file_container audio[src], #file_container video[src], "
-                            "#file_container object[data], .explorer-doc-preview table, #file_container p",
-                        )
+            quick_ok = WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+                lambda d: bool(
+                    d.execute_script(
+                        """
+                        function vis(el) {
+                            return !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+                        }
+                        var modals = document.querySelectorAll('#viewFiles, #explorer_excel_ViewModal');
+                        for (var mIdx = 0; mIdx < modals.length; mIdx++) {
+                            var m = modals[mIdx];
+                            if (!vis(m)) continue;
+                            var media = m.querySelectorAll(
+                                '#file_container iframe[src], #file_container img[src], ' +
+                                '#file_container audio[src], #file_container video[src], ' +
+                                '#file_container object[data], .explorer-doc-preview table'
+                            );
+                            for (var i = 0; i < media.length; i++) {
+                                if (!vis(media[i])) continue;
+                                if (media[i].tagName === 'IMG' && (!media[i].complete || media[i].naturalWidth === 0)) continue;
+                                return true;
+                            }
+                            var ps = m.querySelectorAll('#file_container p');
+                            for (var j = 0; j < ps.length; j++) {
+                                if (!vis(ps[j])) continue;
+                                var t = (ps[j].innerText || '').trim().toLowerCase();
+                                if (t && t.indexOf('preview not available') === -1 && t.indexOf('not supported') === -1 && t.indexOf('error') === -1) {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                        """
                     )
-                    for m in d.find_elements(By.CSS_SELECTOR, "#viewFiles, #explorer_excel_ViewModal")
                 )
             )
         except TimeoutException:
@@ -905,14 +1140,16 @@ class ExplorerPage(BasePage):
         self.open_doc_type_tree(doc_type)
         self.click(self.wait.until(EC.element_to_be_clickable((By.ID, "grid_view"))))
         self.wait_for_ajax_idle(timeout=5)
-        cards = self.visible("div.file-thumb a.ci-avatar")
-        if not cards or self.visible(self.LIST_CSS):
+        try:
+            WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
+                lambda _d: bool(self.visible("div.file-thumb a.ci-avatar")) and not self.visible(self.LIST_CSS)
+            )
+        except TimeoutException:
             return False, "documents are not shown in grid view after clicking the grid icon"
-
-        preview = self.visible("div.file-thumb a.quick_view")
-        if not preview:
+        cards = self.visible("div.file-thumb a.ci-avatar")
+        if not self.visible("div.file-thumb a.quick_view"):
             return False, "Grid view shown, but the view (preview) icon was not found"
-        opened_tab, quick_view, tab_url = self._verify_view_tab_and_quick_view(cards[0], preview[0])
+        opened_tab, quick_view, tab_url = self._verify_view_tab_and_quick_view(cards[0], "div.file-thumb a.quick_view")
         ok = opened_tab and quick_view
         return ok, (
             f"Grid view shown. Document opened in new tab ({tab_url}): {'yes' if opened_tab else 'NO'}. "
@@ -932,36 +1169,35 @@ class ExplorerPage(BasePage):
         missing = [col for col in ("document name", "uploaded by") if col not in headers]
         if missing:
             return False, f"list view does not show the columns {missing} (found: {headers})"
+        name_idx = headers.index("document name")
+        uploader_idx = headers.index("uploaded by")
         rows = self.page_rows()
-        if not rows or not rows[0][1].strip() or not rows[0][2].strip():
+        if not rows or len(rows[0]) <= max(name_idx, uploader_idx) or not rows[0][name_idx].strip() or not rows[0][uploader_idx].strip():
             return False, f"list view first row is missing title/publisher cells ({rows[:1]})"
 
-        avatars = self.driver.find_elements(By.CSS_SELECTOR, f"{self.LIST_CSS} a.ci-avatar")
-        preview = self.driver.find_elements(By.CSS_SELECTOR, f"{self.LIST_CSS} a.quick_view")
-        if not avatars or not preview:
+        avatars = self.visible(f"{self.LIST_CSS} a.ci-avatar")
+        if not avatars or not self.visible(f"{self.LIST_CSS} a.quick_view"):
             return False, "List view shown, but document open or preview icon was not found"
-        opened_tab, quick_view, tab_url = self._verify_view_tab_and_quick_view(avatars[0], preview[0])
+        opened_tab, quick_view, tab_url = self._verify_view_tab_and_quick_view(avatars[0], f"{self.LIST_CSS} a.quick_view")
 
         ok = opened_tab and quick_view
         return ok, (
-            f"List view shows Document Name ('{rows[0][1]}') and Uploaded By ('{rows[0][2]}'). "
+            f"List view shows Document Name ('{rows[0][name_idx]}') and Uploaded By ('{rows[0][uploader_idx]}'). "
             f"Document opened in new tab ({tab_url}): {'yes' if opened_tab else 'NO'}. "
             f"Quick view modal opened with preview content: {'yes' if quick_view else 'NO'}"
         )
 
-    def load_explorer_tree_names(self) -> list[str]:
-        self.driver.get(cfg.EXPLORER_URL)
-        tree = self.wait.until(EC.presence_of_element_located((By.ID, self.TREE_ID)))
-        WebDriverWait(self.driver, 30).until(lambda _d: self._child_anchors(tree))
-        self.wait_for_ajax_idle(timeout=6)
-        return [self._anchor_name(a) for a in tree.find_elements(By.CSS_SELECTOR, "a.jstree-anchor")]
-
-    def load_explorer_text(self) -> str:
-        return "\n".join(self.load_explorer_tree_names()).lower()
-
     # ------------------------------------------------------------------
     # Restore Deleted Document (DMS-TC028)
     # ------------------------------------------------------------------
+
+    def _search_restore_table(self, name: str) -> None:
+        """Filter #restore_data via its DataTables search box if present (handles pagination)."""
+        inputs = self.visible("#restore_data_filter input[type='search'], .dataTables_filter input[type='search']")
+        if inputs:
+            inputs[0].clear()
+            inputs[0].send_keys(name)
+            self.wait_for_ajax_idle(timeout=4)
 
     def open_restore_page(self, name: str) -> bool:
         self.wait_for_ajax_idle(timeout=6)
@@ -974,7 +1210,8 @@ class ExplorerPage(BasePage):
                     self.wait_for_ajax_idle(timeout=5)
                 except Exception:
                     pass
-            if self.wait_text(name, 6):
+            self._search_restore_table(name)
+            if self.wait_text(name, 5):
                 return True
         return False
 

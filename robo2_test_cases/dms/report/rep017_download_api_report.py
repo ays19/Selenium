@@ -1,7 +1,7 @@
 """
 REP-TC017: Download API Report
 1. Go to https://ecmv6.robo2mation.com/report/published-api-report/
-2. Select 10/20/50/all row
+2. Select 100/500/1000/all row
 3. Click on "Copy", "CSV" or "Print" button
 Expected: Selected rows core activity report should be copied, printed or (csv) downloaded respectively
 """

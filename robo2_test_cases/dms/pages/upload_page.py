@@ -48,6 +48,7 @@ class UploadPage(BasePage):
     def __init__(self, driver, wait):
         super().__init__(driver, wait)
         self._created_watermarks: list[str] = []
+        self._local_temp_files: list[str] = []
 
     # Metadata form locators
     DOC_TYPE_BOX = (By.CSS_SELECTOR, "span.select2-selection[aria-labelledby='select2-DocumentType-container']")
@@ -99,17 +100,33 @@ class UploadPage(BasePage):
         mixed = [n for n in names if n.lower().endswith(tuple("." + e for e in extensions))]
         return [os.path.abspath(os.path.join(sample_dir, n)) for n in mixed[:count]] if len(mixed) >= count else []
 
-    @staticmethod
-    def unique_copy(path: str) -> tuple[str, str]:
-        """Copy `path` with a unique filename and trailing bytes so checksum checks pass."""
-        folder = os.path.join(str(cfg.DOWNLOAD_DIR), "upload_copies")
+    def unique_copy(self, path: str) -> tuple[str, str]:
+        """Copy `path` with a unique filename (and safe comment trailer for PDF/text only)."""
+        folder = os.path.join(str(cfg.active_download_dir()), "upload_copies")
         os.makedirs(folder, exist_ok=True)
-        name = datetime.now().strftime("AUTO%H%M%S%f")[:12] + "_" + os.path.basename(path)
+        name = datetime.now().strftime("AUTO%H%M%S%f")[:14] + "_" + os.path.basename(path)
         new_path = os.path.join(folder, name)
         shutil.copy2(path, new_path)
-        with open(new_path, "ab") as f:
-            f.write(("\n%unique " + uuid.uuid4().hex + "\n").encode())
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".pdf":
+            with open(new_path, "ab") as f:
+                f.write(("\n%unique " + uuid.uuid4().hex + "\n").encode())
+        elif ext in (".txt", ".csv"):
+            with open(new_path, "ab") as f:
+                f.write(("\n# unique " + uuid.uuid4().hex + "\n").encode())
+        self._local_temp_files.append(new_path)
         return name, new_path
+
+    def cleanup_local_temp_files(self) -> None:
+        """Delete temporary upload copies created during this test to prevent disk bloat."""
+        paths = list(dict.fromkeys(self._local_temp_files))
+        self._local_temp_files.clear()
+        for p in paths:
+            try:
+                if p and os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Attach Documents & Pending List / Grid View
@@ -122,19 +139,41 @@ class UploadPage(BasePage):
         except Exception:
             return False
 
-    def attach_file_check(self, ext: str) -> tuple[bool, str]:
+    def _reset_dropzone_in_place(self) -> bool:
+        """Clear Dropzone previews via JS so multi-extension attach checks skip full page reloads."""
+        try:
+            return bool(
+                self.driver.execute_script(
+                    """
+                    var dz = null;
+                    if (window.Dropzone && Array.isArray(window.Dropzone.instances) && window.Dropzone.instances.length) {
+                        dz = window.Dropzone.instances[0];
+                    }
+                    if (!dz) return false;
+                    dz.removeAllFiles(true);
+                    return document.querySelectorAll('.dz-preview').length === 0;
+                    """
+                )
+            )
+        except Exception:
+            return False
+
+    def attach_file_check(self, ext: str, reload_page: bool = True) -> tuple[bool, str]:
         """Attach a sample file on Standard Upload page and verify Dropzone accepts it."""
         sample = self.find_sample_file(ext)
         if not sample:
-            return False, "sample file missing"
+            raise SetupError(f"sample .{ext} file missing from {cfg.SAMPLE_DIR}")
         file_name, path = sample
         max_bytes = 20 * 1024 * 1024
-        if os.path.getsize(path) > max_bytes:
-            return False, f"sample '{file_name}' exceeds 20 MB"
+        if os.path.getsize(path) >= max_bytes:
+            return False, f"sample '{file_name}' is not less than 20 MB"
 
-        self.driver.get(cfg.ATTACH_URL)
+        on_attach = (self.driver.current_url or "").split("?")[0].rstrip("/") == cfg.ATTACH_URL.rstrip("/")
+        if reload_page or not on_attach or not self._reset_dropzone_in_place():
+            self.driver.get(cfg.ATTACH_URL)
+
         try:
-            file_input = WebDriverWait(self.driver, 15).until(
+            file_input = WebDriverWait(self.driver, 15, poll_frequency=0.15).until(
                 EC.presence_of_element_located(self.DROPZONE_INPUT)
             )
         except TimeoutException:
@@ -150,17 +189,23 @@ class UploadPage(BasePage):
         file_input.send_keys(path)
 
         try:
-            WebDriverWait(self.driver, 30).until(lambda d: d.find_elements(*self.DROPZONE_STATUS))
+            WebDriverWait(self.driver, 30, poll_frequency=0.15).until(
+                lambda d: d.find_elements(*self.DROPZONE_STATUS)
+            )
         except TimeoutException:
             return False, f"'{file_name}' did not finish Dropzone processing"
 
-        errors = [
-            e.text.strip()
-            for e in self.driver.find_elements(*self.DROPZONE_ERRORS)
-            if e.text.strip()
-        ]
-        if errors:
-            return False, errors[0]
+        err_cards = self.driver.find_elements(By.CSS_SELECTOR, ".dz-preview.dz-error")
+        if err_cards:
+            errors = [
+                e.text.strip()
+                for e in self.driver.find_elements(*self.DROPZONE_ERRORS)
+                if e.text.strip()
+            ]
+            return False, errors[0] if errors else f"Dropzone marked '{file_name}' with .dz-error"
+
+        if not self.driver.find_elements(By.CSS_SELECTOR, ".dz-preview.dz-success"):
+            return False, f"'{file_name}' did not reach .dz-preview.dz-success state"
 
         shown_names = [
             (e.text or e.get_attribute("textContent") or "").strip().lower()
@@ -198,6 +243,13 @@ class UploadPage(BasePage):
         return shown, int(total) if total.isdigit() else None
 
     def pending_next_page(self) -> bool:
+        in_grid = bool(self.visible("#grid_view_container"))
+        item_locator = (
+            (By.CSS_SELECTOR, "#grid_view_container .pending-meta")
+            if in_grid
+            else self.PENDING_ROW
+        )
+
         for _ in range(10):
             shown, total = self.pending_page_info()
             last = shown.split("-")[-1].strip()
@@ -205,19 +257,24 @@ class UploadPage(BasePage):
                 return False
             before_rows = tuple(
                 r.get_attribute("data-pending-doc-name")
-                for r in self.driver.find_elements(*self.PENDING_ROW)
+                for r in self.driver.find_elements(*item_locator)
             )
             more = [b for b in self.visible("#pagination button.next") if b.is_enabled()]
             if more:
                 self.click(more[0])
                 try:
-                    WebDriverWait(self.driver, 15, ignored_exceptions=(StaleElementReferenceException,)).until(
+                    WebDriverWait(
+                        self.driver,
+                        15,
+                        poll_frequency=0.15,
+                        ignored_exceptions=(StaleElementReferenceException,),
+                    ).until(
                         lambda d: (
                             self.pending_page_info()[0] != shown
-                            and bool(d.find_elements(*self.PENDING_ROW))
+                            and bool(d.find_elements(*item_locator))
                             and tuple(
                                 r.get_attribute("data-pending-doc-name")
-                                for r in d.find_elements(*self.PENDING_ROW)
+                                for r in d.find_elements(*item_locator)
                             ) != before_rows
                         )
                     )
@@ -227,7 +284,7 @@ class UploadPage(BasePage):
                 return True
             if not shown:
                 return False
-            time.sleep(0.5)
+            time.sleep(0.25)
         return False
 
     def pending_names(self) -> list[str]:
@@ -284,13 +341,41 @@ class UploadPage(BasePage):
                 self.open_pending_list()
         return False
 
+    def _match_pending_on_current_page(self, expected_base: str) -> str | None:
+        """Look for a pending row matching `expected_base` (exact or normalized stem) on current page."""
+        low_base = expected_base.lower()
+        stem = os.path.splitext(low_base)[0]
+        # Match unique prefix token (e.g. AUTO1515301234) even if server renames spaces/suffixes
+        prefix_match = re.match(r"^(auto\d{6,})", stem)
+        prefix = prefix_match.group(1) if prefix_match else ""
+        for r in self.driver.find_elements(*self.PENDING_ROW):
+            try:
+                name = (r.get_attribute("data-pending-doc-name") or "").strip()
+            except StaleElementReferenceException:
+                continue
+            if not name:
+                continue
+            nlow = name.lower()
+            if nlow == low_base or (prefix and prefix in nlow) or (stem and stem in nlow):
+                return name
+        return None
+
     def attach_new_file(self, path: str) -> str | None:
-        """Attach `path` via Dropzone on Attach Documents and return its Pending Files name."""
-        self.open_pending_list()
-        before = Counter(self.pending_names())
-        self.driver.get(cfg.ATTACH_URL)
+        """Attach `path` via Dropzone on Attach Documents and return its Pending Files name.
+
+        Fast path: skips pre-upload full-list pagination when `path` carries a unique AUTO*
+        prefix, checks page 1 first, and falls back to diffing only if needed.
+        """
+        base_name = os.path.basename(path)
+        has_unique_prefix = base_name.upper().startswith("AUTO")
+        before: Counter[str] | None = None
+        if not has_unique_prefix:
+            self.open_pending_list()
+            before = Counter(self.pending_names())
+
+        self.safe_get(cfg.ATTACH_URL)
         try:
-            file_input = WebDriverWait(self.driver, 20).until(
+            file_input = WebDriverWait(self.driver, 20, poll_frequency=0.15).until(
                 EC.presence_of_element_located(self.DROPZONE_INPUT)
             )
         except TimeoutException as exc:
@@ -300,7 +385,9 @@ class UploadPage(BasePage):
 
         file_input.send_keys(path)
         try:
-            WebDriverWait(self.driver, 60).until(lambda d: d.find_elements(*self.DROPZONE_STATUS))
+            WebDriverWait(self.driver, 60, poll_frequency=0.2).until(
+                lambda d: d.find_elements(*self.DROPZONE_STATUS)
+            )
         except TimeoutException:
             pass
 
@@ -313,12 +400,32 @@ class UploadPage(BasePage):
             print(f"   Attach Documents page refused the file: {errors[0]}")
             return None
 
-        for _ in range(6):
-            time.sleep(2)
+        # Fast path: locate unique AUTO* file on page 1 first (no blind sleep or 30-page scan)
+        if has_unique_prefix:
+            for attempt in range(4):
+                self.open_pending_list()
+                hit = self._match_pending_on_current_page(base_name)
+                if hit:
+                    return hit
+                # On second attempt onward, also scan subsequent pages if server appends to end
+                if attempt >= 1:
+                    for _ in range(30):
+                        if not self.pending_next_page():
+                            break
+                        hit = self._match_pending_on_current_page(base_name)
+                        if hit:
+                            return hit
+                time.sleep(0.6)
+            return None
+
+        # Fallback diff path for non-AUTO filenames
+        assert before is not None
+        for _ in range(5):
             self.open_pending_list()
             new = Counter(self.pending_names()) - before
             if new:
                 return next(iter(new))
+            time.sleep(0.8)
         return None
 
     def attach_and_get_pending_names(self, paths: list[str]) -> list[str]:
@@ -352,22 +459,6 @@ class UploadPage(BasePage):
         if row is None:
             raise SetupError(f"pending file '{file_name}' was not found in Pending Documents list")
         return any(el.is_displayed() for el in row.find_elements(By.CSS_SELECTOR, ".ocr-item"))
-
-    def run_pending_ocr(self, file_name: str, timeout: int = 60) -> tuple[bool, str]:
-        self.open_pending_list()
-        row = self.find_pending_row(file_name)
-        if row is None:
-            return False, f"pending file '{file_name}' not found"
-        icons = [el for el in row.find_elements(By.CSS_SELECTOR, ".ocr-item") if el.is_displayed()]
-        if not icons:
-            return False, f"OCR icon (.ocr-item) not shown for '{file_name}'"
-        ok, msg = self.message_after(lambda: self.click(icons[0]), seconds=timeout)
-        try:
-            WebDriverWait(self.driver, timeout).until(lambda _d: not self.visible(".blockUI"))
-        except TimeoutException:
-            pass
-        self.wait_for_ajax_idle(timeout=5)
-        return ok, msg
 
     def select_pending_files(self, pending_names: list[str]) -> None:
         self.open_pending_list()
@@ -422,7 +513,7 @@ class UploadPage(BasePage):
                         )
         return None
 
-    def _preview_result(self, old_tabs: list[str], ext: str) -> str | None:
+    def _preview_result(self, old_tabs: list[str]) -> str | None:
         if len(self.driver.window_handles) > len(old_tabs):
             self.driver.switch_to.window(self.driver.window_handles[-1])
             url = (self.driver.current_url or "").lower()
@@ -449,7 +540,9 @@ class UploadPage(BasePage):
                 '#file_container object[data], .temp-modal-preview table.preview-table'
             );
             for (var i = 0; i < media.length; i++) {
-                if (vis(media[i])) return 'preview opened';
+                if (!vis(media[i])) continue;
+                if (media[i].tagName === 'IMG' && (!media[i].complete || media[i].naturalWidth === 0)) continue;
+                return 'preview opened';
             }
             var fc = document.getElementById('file_container');
             var txt = (fc ? (fc.innerText || fc.textContent || '') : '').toLowerCase();
@@ -526,7 +619,7 @@ class UploadPage(BasePage):
         try:
             self.click(icon)
             result = WebDriverWait(self.driver, 12, poll_frequency=0.1).until(
-                lambda _d: self._preview_result(old_tabs, ext)
+                lambda _d: self._preview_result(old_tabs)
             )
         except Exception:
             return False, f"no preview content loaded after clicking view icon for .{ext}"
@@ -579,41 +672,47 @@ class UploadPage(BasePage):
     # ------------------------------------------------------------------
 
     def select_document_type(self, terms: list[str] | None = None) -> None:
-        self.wait.until(EC.element_to_be_clickable(self.DOC_TYPE_BOX)).click()
-        search_box = self.wait.until(EC.visibility_of_element_located(self.DOC_TYPE_SEARCH_BOX))
-        search_box.click()
-        for term in terms or cfg.DOC_TYPE_SEARCH_TERMS:
-            typed = term.strip().strip("/").split("/")[-1]
-            ActionChains(self.driver).key_down(Keys.CONTROL).send_keys("a").key_up(Keys.CONTROL).send_keys(
-                Keys.BACKSPACE
-            ).perform()
-            for letter in typed:
-                ActionChains(self.driver).send_keys(letter).perform()
-                time.sleep(0.15)
-            try:
-                time.sleep(0.3)
+        for retry in range(2):
+            self.wait.until(EC.element_to_be_clickable(self.DOC_TYPE_BOX)).click()
+            search_box = self.wait.until(EC.visibility_of_element_located(self.DOC_TYPE_SEARCH_BOX))
+            search_box.click()
+            for term in terms or cfg.DOC_TYPE_SEARCH_TERMS:
+                typed = term.strip().strip("/").split("/")[-1]
+                self._type_select2_fast(search_box, typed)
+                try:
+                    WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
+                        lambda _d: bool(self.select2_options(self.DOC_TYPE_OPTION))
+                    )
+                except TimeoutException:
+                    continue
                 self.wait_for_ajax_idle(timeout=5)
-                WebDriverWait(self.driver, 8).until(lambda _d: bool(self.select2_options(self.DOC_TYPE_OPTION)))
-            except TimeoutException:
-                continue
-            self.wait_for_ajax_idle(timeout=5)
-            options = self.select2_options(self.DOC_TYPE_OPTION)
-            if options:
-                index = self.best_option_index(options, term)
-                option = options[index]
-                print(f"   doc-type: picked '{option.get_attribute('title')}' (result {index + 1} of {len(options)})")
-                self.driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", option)
-                ActionChains(self.driver).move_to_element(option).click().perform()
-                self.wait_for_ajax_idle(timeout=5)
-                selected = self.current_doc_type()
-                if selected and "search for a document type" not in selected.lower():
-                    return
                 options = self.select2_options(self.DOC_TYPE_OPTION)
                 if options:
-                    opt = options[self.best_option_index(options, term)]
-                    ActionChains(self.driver).move_to_element(opt).click().perform()
+                    try:
+                        index = self.best_option_index(options, term)
+                    except LookupError:
+                        continue
+                    option = options[index]
+                    print(f"   doc-type: picked '{option.get_attribute('title')}' (result {index + 1} of {len(options)})")
+                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", option)
+                    ActionChains(self.driver).move_to_element(option).click().perform()
                     self.wait_for_ajax_idle(timeout=5)
-                    return
+                    selected = self.current_doc_type()
+                    if selected and "search for a document type" not in selected.lower():
+                        return
+                    options = self.select2_options(self.DOC_TYPE_OPTION)
+                    if options:
+                        opt = options[self.best_option_index(options, term)]
+                        ActionChains(self.driver).move_to_element(opt).click().perform()
+                        self.wait_for_ajax_idle(timeout=5)
+                        return
+            # Close dropdown and retry once if Select2 hit transient "The results could not be loaded."
+            if retry == 0:
+                try:
+                    search_box.send_keys(Keys.ESCAPE)
+                except Exception:
+                    pass
+                time.sleep(0.8)
         raise SetupError("document type could not be selected")
 
     def current_doc_type(self) -> str:
@@ -745,11 +844,9 @@ class UploadPage(BasePage):
 
     def set_document_name(self, name: str) -> str:
         field = self.driver.find_element(*self.FILE_NAME_INPUT)
-        try:
+        if not field.get_attribute("readonly"):
             field.clear()
             field.send_keys(name)
-        except Exception:
-            pass
         return field.get_attribute("value") or ""
 
     def field_value(self, field_id: str) -> str:
@@ -928,7 +1025,7 @@ class UploadPage(BasePage):
             info = {"doc_type": self.current_doc_type(), "values": self.filled_values()}
             if share:
                 info["shared_with"] = self.select_share(share)
-            info["name"] = self.set_document_name(datetime.now().strftime("AUTO_%H%M%S"))
+            info["name"] = self.set_document_name(datetime.now().strftime("AUTO_%H%M%S%f")[:15])
             ok, message = self.click_save_upload()
         except SetupError:
             raise
@@ -983,26 +1080,38 @@ class UploadPage(BasePage):
                     continue
                 box.send_keys(str(int(run_id) + i) if kind == "number" else f"AUTO{run_id}{i}")
 
-    def meta_values_excluding_dates(self) -> list[str]:
-        for _ in range(3):
-            try:
-                values = []
-                panel = self.driver.find_element(*self.METADATA_PANEL)
-                for field in panel.find_elements(By.CSS_SELECTOR, "input[type='text'], input[type='number'], textarea"):
-                    field_id = (field.get_attribute("id") or "").lower()
-                    value = field.get_attribute("value") or ""
-                    if (
-                        field.is_displayed()
-                        and value
-                        and field_id != "file_name"
-                        and "date" not in field_id
-                        and "expires" not in field_id
-                    ):
-                        values.append(value)
-                return values
-            except StaleElementReferenceException:
-                time.sleep(0.4)
-        return []
+    def open_watermark_context(self, doc_type: str | None = None) -> None:
+        """Fast setup for Watermark Library tests (TC042/045/046/050) without uploading a new PDF."""
+        self.open_pending_list()
+        self.clear_selected_files()
+        # Atomic JS read avoids StaleElementReferenceException while table re-renders
+        first_pending = self.driver.execute_script(
+            """
+            function vis(el) {
+                return !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+            }
+            var rows = document.querySelectorAll('#list_view_container tr.pending-meta');
+            for (var i = 0; i < rows.length; i++) {
+                if (!vis(rows[i])) continue;
+                var name = (rows[i].getAttribute('data-pending-doc-name') || '').trim();
+                if (name) return name;
+            }
+            return '';
+            """
+        ) or ""
+        if first_pending:
+            if self.click_pending_icon(first_pending):
+                try:
+                    WebDriverWait(self.driver, 5, poll_frequency=0.15).until(lambda _d: self.selected_count() == 1)
+                except TimeoutException:
+                    pass
+        else:
+            self.prepare_upload("pdf", doc_type, fill=False)
+            return
+
+        terms = [doc_type] if doc_type else cfg.DOC_TYPE_SEARCH_TERMS
+        self.select_document_type(terms)
+        self.wait_for_ajax_idle(timeout=5)
 
     def focus_file_name_for_convention(self) -> None:
         try:
@@ -1032,11 +1141,7 @@ class UploadPage(BasePage):
         field_values: dict[str, str],
         created_date: str = "",
     ) -> str:
-        name_parts = pending_name.split(".")
-        if len(name_parts) > 1:
-            name_parts.pop()
-        raw_no_ext = ",".join(name_parts).replace(",", ".", 1) if len(name_parts) > 1 else name_parts[0]
-        raw_no_ext = os.path.splitext(pending_name)[0] if len(pending_name.split(".")) <= 2 else raw_no_ext
+        raw_no_ext = os.path.splitext(pending_name)[0]
 
         out = []
         for raw_tok in convention.strip("[]'\" ").split(","):
@@ -1057,7 +1162,9 @@ class UploadPage(BasePage):
 
     def wait_exact_file_name(self, expected_name: str, timeout: int = 10) -> tuple[bool, str]:
         try:
-            WebDriverWait(self.driver, timeout).until(lambda _d: self.field_value("file_name") == expected_name)
+            WebDriverWait(self.driver, timeout, poll_frequency=0.15).until(
+                lambda _d: self.field_value("file_name") == expected_name
+            )
             return True, self.field_value("file_name")
         except TimeoutException:
             return False, self.field_value("file_name")
@@ -1082,13 +1189,15 @@ class UploadPage(BasePage):
         rows = self.driver.execute_script("""
             var c = document.getElementById('watermark_commonly_used_files_container');
             if (!c) return [];
-            return Array.from(c.querySelectorAll('.list-group-item')).map(function(item) {
-                var txt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim();
-                var vals = Array.from(item.querySelectorAll("input[name='watermark_file_check']")).map(function(cb) {
-                    return cb.value || '';
+            return Array.from(c.querySelectorAll('.list-group-item'))
+                .filter(function(item) { return item.offsetParent !== null; })
+                .map(function(item) {
+                    var txt = (item.innerText || item.textContent || '').replace(/\\s+/g, ' ').trim();
+                    var vals = Array.from(item.querySelectorAll("input[name='watermark_file_check']")).map(function(cb) {
+                        return cb.value || '';
+                    });
+                    return [txt].concat(vals).join(' ').trim();
                 });
-                return [txt].concat(vals).join(' ').trim();
-            });
         """)
         return rows if isinstance(rows, list) else []
 
@@ -1096,7 +1205,7 @@ class UploadPage(BasePage):
         self.open_watermark_tab(self.WATERMARK_LIBRARY_TAB)
         low = text.lower()
         try:
-            WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(
+            WebDriverWait(self.driver, 10, poll_frequency=0.15, ignored_exceptions=(StaleElementReferenceException,)).until(
                 lambda _d: any(low in r.lower() for r in self._library_rows())
             )
             return True
@@ -1117,7 +1226,9 @@ class UploadPage(BasePage):
     def upload_watermark_file(self, path: str) -> tuple[bool, str]:
         self.open_watermark_tab(self.WATERMARK_UPLOAD_TAB)
         self.attach_to_file_input(path)
-        button = self.wait.until(EC.element_to_be_clickable((By.ID, "submit-all")))
+        button = self.wait.until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "#add_watermark_modal #submit-all"))
+        )
         ok, message = self.message_after(lambda: self.click(button))
         if ok:
             stem = os.path.splitext(os.path.basename(path))[0]
@@ -1126,19 +1237,19 @@ class UploadPage(BasePage):
 
     def search_watermark_library(self, wanted: str, other: str) -> tuple[bool, str]:
         self.open_watermark_tab(self.WATERMARK_LIBRARY_TAB)
-        WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(
+        WebDriverWait(self.driver, 10, poll_frequency=0.15, ignored_exceptions=(StaleElementReferenceException,)).until(
             lambda _d: any(wanted.lower() in r.lower() for r in self._library_rows())
         )
         box = self.wait.until(EC.element_to_be_clickable((By.ID, "watermark_files_search_box")))
         self.click(box)
         box.clear()
-        if len(wanted) > 1:
-            box.send_keys(wanted[:-1])
-            self.wait_for_ajax_idle(timeout=8)
-            box.send_keys(wanted[-1])
-        else:
-            box.send_keys(wanted)
-        self.wait_for_ajax_idle(timeout=8)
+        box.send_keys(wanted)
+        self.driver.execute_script(
+            "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
+            "arguments[0].dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));",
+            box,
+        )
+        self.wait_for_ajax_idle(timeout=6)
 
         def _filtered(_d) -> bool:
             rows = self._library_rows()
@@ -1149,7 +1260,9 @@ class UploadPage(BasePage):
             )
 
         try:
-            WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(_filtered)
+            WebDriverWait(self.driver, 10, poll_frequency=0.15, ignored_exceptions=(StaleElementReferenceException,)).until(
+                _filtered
+            )
             rows = self._library_rows()
             return True, f"Search for '{wanted}' shows {len(rows)} matching row(s) and excludes '{other}'"
         except TimeoutException:
@@ -1158,29 +1271,33 @@ class UploadPage(BasePage):
 
     def attach_watermark_from_library(self, text: str) -> str:
         self.open_watermark_tab(self.WATERMARK_LIBRARY_TAB)
-        checkbox_label = self.wait.until(
-            EC.element_to_be_clickable(
-                (By.XPATH, f"//input[@name='watermark_file_check' and contains(@value, {self.xpath_text(text)})]/..")
-            )
+        q = self.xpath_text(text)
+        xp = (
+            f"//input[@name='watermark_file_check' and contains(@value, {q})]/.. | "
+            f"//*[@id='watermark_commonly_used_files_container']//div[contains(@class,'list-group-item')]"
+            f"[contains(., {q})]//input[@name='watermark_file_check']/.."
         )
+        checkbox_label = self.wait.until(EC.element_to_be_clickable((By.XPATH, xp)))
         self.click(checkbox_label)
         attach = self.wait.until(EC.element_to_be_clickable((By.ID, "attachWatermarkFile")))
         self.click(attach)
-        WebDriverWait(self.driver, 8).until(
+        WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
             lambda d: bool(d.find_element(By.ID, "selected_watermark_name").text.strip())
         )
         return self.driver.find_element(By.ID, "selected_watermark_name").text.strip()
 
     def delete_watermark_from_library(self, text: str) -> tuple[bool, str]:
         self.open_watermark_tab(self.WATERMARK_LIBRARY_TAB)
-        container = self.driver.find_element(*self.WATERMARK_LIBRARY_CONTAINER)
         icon_xpath = (
-            f".//div[contains(@class,'list-group-item')][contains(., {self.xpath_text(text)})]"
+            f"//*[@id='watermark_commonly_used_files_container']"
+            f"//div[contains(@class,'list-group-item')][contains(., {self.xpath_text(text)})]"
             "//strong[contains(@class,'watermark-delete')]"
         )
 
         def _delete_it():
-            icons = WebDriverWait(self.driver, 10).until(lambda _d: container.find_elements(By.XPATH, icon_xpath))
+            icons = WebDriverWait(
+                self.driver, 10, poll_frequency=0.15, ignored_exceptions=(StaleElementReferenceException,)
+            ).until(lambda d: [el for el in d.find_elements(By.XPATH, icon_xpath) if el.is_displayed()])
             self.click(icons[0])
             if not (self.confirm("delete") or self.confirm("yes")):
                 raise AssertionError("Watermark delete confirmation modal did not appear")
@@ -1190,7 +1307,7 @@ class UploadPage(BasePage):
             return False, message
 
         try:
-            WebDriverWait(self.driver, 8).until(
+            WebDriverWait(self.driver, 8, poll_frequency=0.15, ignored_exceptions=(StaleElementReferenceException,)).until(
                 lambda _d: not any(text.lower() in r.lower() for r in self._library_rows())
             )
             gone = True

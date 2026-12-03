@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime
 import re
-import time
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver import ActionChains
@@ -117,16 +116,22 @@ class CategorizationPage(BasePage):
             pass
         self.wait_for_ajax_idle(timeout=5)
 
-    def open_folder(self, parent: str | None = None) -> None:
-        self.open_root()
-        try:
-            WebDriverWait(self.driver, 10).until(
-                lambda d: d.find_elements(By.CSS_SELECTOR, "#all_doc_list tbody tr.clickie")
-            )
-        except TimeoutException:
-            pass
-        if parent:
-            self._enter_folder(parent)
+    def open_folder(self, parent: str | None = None, force_reload: bool = False) -> None:
+        on_root = (self.driver.current_url or "").split("?")[0].rstrip("/") == cfg.ROOT_URL.rstrip("/")
+        in_subfolder = bool(self.visible("#back_button"))
+        modal_open = bool(self.visible(".modal.in, .modal.show"))
+        if force_reload or modal_open or not on_root or (parent is None and in_subfolder) or (parent is not None):
+            self.open_root()
+            try:
+                WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+                    lambda d: d.find_elements(By.CSS_SELECTOR, "#all_doc_list tbody tr.clickie")
+                )
+            except TimeoutException:
+                pass
+            if parent:
+                self._enter_folder(parent)
+        else:
+            self.wait_for_ajax_idle(timeout=4)
 
     def resolve_default_parent(self) -> str | None:
         parent = cfg.TEST_PARENT_CATEGORY
@@ -239,19 +244,9 @@ class CategorizationPage(BasePage):
 
     def create_top_level_doc_type(self) -> tuple[bool, str]:
         """Create a doc-type via Add modal with explicit bootstrap-select verification (TC067)."""
-        name = datetime.now().strftime("AUTO_DT_%H%M%S")
-        self.open_folder(None)
-        parent = self.resolve_default_parent()
-        if parent:
-            self._enter_folder(parent)
-        ok, message, _ = self._submit_add_modal(name, "Document", parent)
-        if not ok:
-            return False, f"{message} ({name})"
-        try:
-            self._find_doc_list_row(name)
-            return True, f"{message} ({name})"
-        except TimeoutException:
-            return False, f"{message}, but '{name}' is NOT listed in #all_doc_list"
+        name = datetime.now().strftime("AUTO_DT_%H%M%S%f")[:18]
+        ok, message = self.create_category(name, "doc-type", parent=None)
+        return ok, f"{message} ({name})"
 
     def create_category(self, name: str, kind: str = "doc-type", parent: str | None = None) -> tuple[bool, str]:
         self.open_folder(None)
@@ -270,26 +265,45 @@ class CategorizationPage(BasePage):
             return False, f"{message}, but '{name}' is NOT listed in #all_doc_list"
 
     def new_doc_type(self, parent: str | None = None) -> str:
-        name = datetime.now().strftime("AUTO_DT_%H%M%S")
+        name = datetime.now().strftime("AUTO_DT_%H%M%S%f")[:18]
         ok, message = self.create_category(name, "doc-type", parent)
         if not ok:
             raise SetupError(f"doc-type could not be created ({message})")
         return name
 
+    def new_category(self, parent: str | None = None) -> str:
+        name = datetime.now().strftime("AUTO_CAT_%H%M%S%f")[:19]
+        ok, message = self.create_category(name, "category", parent)
+        if not ok:
+            raise SetupError(f"category could not be created ({message})")
+        return name
+
     def rename_item(self, old: str, new: str) -> tuple[bool, str]:
-        self.open_root()
+        self.open_folder(self._item_parents.get(old))
         rows_css = "#all_doc_list tbody tr.clickie"
         self.wait.until(lambda d: d.find_elements(By.CSS_SELECTOR, rows_css))
         rows = self.driver.find_elements(By.CSS_SELECTOR, rows_css)
-        match = [r for r in rows if r.find_element(By.TAG_NAME, "td").text.strip() == old]
+        match = [
+            r for r in rows
+            if (cell_txt := r.find_element(By.TAG_NAME, "td").text.strip()) == old
+            or cell_txt.startswith(f"{old} (")
+        ]
         if not match:
             names = [r.find_element(By.TAG_NAME, "td").text.strip() for r in rows][:15]
-            raise SetupError(f"'{old}' not found in the first list. Items there: {names}")
+            raise SetupError(f"'{old}' not found in the list. Items there: {names}")
 
         self.click(match[0].find_element(By.TAG_NAME, "td"))
         self.wait_for_ajax_idle(timeout=3)
         self.click_more_menu_item("update_btn")
-        modal = self.wait.until(EC.visibility_of_element_located((By.ID, "update_parent_new_cat_doc")))
+        modal = self.wait.until(
+            lambda d: next(
+                (
+                    m for m in d.find_elements(By.CSS_SELECTOR, "#update_parent_new_cat_doc, #update_new_cat_doc")
+                    if m.is_displayed()
+                ),
+                None,
+            )
+        )
         self.wait_for_ajax_idle(timeout=3)
 
         box = modal.find_element(By.CSS_SELECTOR, "input[name='name']")
@@ -302,6 +316,10 @@ class CategorizationPage(BasePage):
         ok, message = self.message_after(lambda: self.click(button))
         if not ok:
             return False, message
+        if new.startswith("AUTO_"):
+            parent = self._item_parents.get(old)
+            self._created_test_items.append((new, parent))
+            self._item_parents[new] = parent
         try:
             self._find_doc_list_row(new)
             return True, message
@@ -351,11 +369,11 @@ class CategorizationPage(BasePage):
     def see_deleted_map(self, name: str) -> tuple[bool, str]:
         self.open_deleted_root()
         row = self.wait.until(lambda _d: self._find_deleted_row(name, cat_only=True))
-        row.find_element(By.CSS_SELECTOR, "td.map").click()
+        self.click(row.find_element(By.CSS_SELECTOR, "td.map"))
         shown = self.wait.until(
             lambda d: [a.text.strip() for a in d.find_elements(By.CSS_SELECTOR, "#see_map.in .jstree-anchor") if a.is_displayed()]
         )
-        if name in shown:
+        if any(name.lower() in s.lower() for s in shown):
             return True, f"Map of '{name}' is shown"
         return False, f"map opened but showed {shown}, expected '{name}'"
 
@@ -364,7 +382,7 @@ class CategorizationPage(BasePage):
         row = self.wait.until(lambda _d: self._find_deleted_row(name))
 
         def _action():
-            row.find_element(By.CSS_SELECTOR, "td.restore").click()
+            self.click(row.find_element(By.CSS_SELECTOR, "td.restore"))
             if not self.confirm("yes", seconds=15):
                 raise AssertionError("Confirmation modal did not appear for category restore")
 
@@ -372,7 +390,7 @@ class CategorizationPage(BasePage):
         if not ok:
             return False, message
 
-        self.open_folder(self._item_parents.get(name))
+        self.open_folder(self._item_parents.get(name), force_reload=True)
         q = self.xpath_text(name)
         xp = (
             f"//table[@id='all_doc_list']//tr[contains(@class,'clickie')]/td[1]"
@@ -390,7 +408,7 @@ class CategorizationPage(BasePage):
         row = self.wait.until(lambda _d: self._find_deleted_row(name))
 
         def _action():
-            row.find_element(By.CSS_SELECTOR, "td.delete").click()
+            self.click(row.find_element(By.CSS_SELECTOR, "td.delete"))
             if not self.confirm("yes", seconds=15):
                 raise AssertionError("Confirmation modal did not appear for permanent deletion")
 
@@ -399,9 +417,17 @@ class CategorizationPage(BasePage):
             return False, message
 
         self.open_deleted_root()
-        self.wait.until(lambda d: d.find_elements(By.CSS_SELECTOR, "table"))
+        try:
+            WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
+                lambda d: bool(d.find_elements(By.CSS_SELECTOR, "table tbody tr"))
+                or "no data" in self.body_text()
+            )
+        except TimeoutException:
+            pass
         self.wait_for_ajax_idle(timeout=5)
         still_there = self._find_deleted_row(name) is not None
+        if not still_there:
+            self._created_test_items = [(n, p) for n, p in self._created_test_items if n != name]
         return (not still_there), f"{message}. '{name}' " + (
             "is STILL in the deleted list" if still_there else "is gone from the deleted list"
         )
@@ -433,14 +459,14 @@ class CategorizationPage(BasePage):
 
         ok, message = self.message_after(_do_publish)
         self.wait_for_ajax_idle(timeout=5)
-        self.open_folder(self._item_parents.get(name))
+        self.open_folder(self._item_parents.get(name), force_reload=True)
         row = self._find_doc_list_row(name)
         status = row.find_elements(By.TAG_NAME, "td")[2].text.strip()
         passed = bool(ok) and status == "Published"
         return passed, f"{message} ({name}). Status column shows '{status}'"
 
-    def assign_group(self, name: str, kind: str = "access") -> tuple[bool, str]:
-        """Assign the first Access or Owner group to `name` and verify the Groups column."""
+    def assign_group(self, name: str, kind: str = "access", preferred_group: str | None = None) -> tuple[bool, str]:
+        """Assign an Access or Owner group to `name` and verify the Groups column."""
         select_id = "group_select" if kind == "access" else "owner_group_select"
         options_xpath = f"//div[@id='group_modal']//button[@data-id='{select_id}']/following-sibling::div//ul/li/a"
 
@@ -450,9 +476,15 @@ class CategorizationPage(BasePage):
 
         toggle = self.wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, f"#group_modal button[data-id='{select_id}']")))
         self.click(toggle)
-        option = self.wait.until(
-            lambda d: next(iter([o for o in d.find_elements(By.XPATH, options_xpath) if o.is_displayed()]), None)
+        options = self.wait.until(
+            lambda d: [o for o in d.find_elements(By.XPATH, options_xpath) if o.is_displayed()]
         )
+        option = options[0]
+        if preferred_group:
+            want = preferred_group.strip().lower()
+            matched = [o for o in options if want in (o.find_element(By.CSS_SELECTOR, "span.text").text or "").strip().lower()]
+            if matched:
+                option = matched[0]
         group = option.find_element(By.CSS_SELECTOR, "span.text").text.strip()
         self.click(option)
 
@@ -462,11 +494,12 @@ class CategorizationPage(BasePage):
         ok, message = self.message_after(lambda: self.click(save))
 
         self.wait_for_ajax_idle(timeout=5)
-        self.open_folder(self._item_parents.get(name))
+        self.open_folder(self._item_parents.get(name), force_reload=True)
         row = self._find_doc_list_row(name)
         groups = row.find_elements(By.TAG_NAME, "td")[3].text.strip()
         expected = f"{group} (OG)" if kind == "owner" else group
-        passed = bool(ok) and expected.lower() in groups.lower()
+        tokens = [t.strip().lower() for t in re.split(r"[,;\n]+", groups) if t.strip()]
+        passed = bool(ok) and (expected.lower() in tokens or expected.lower() in groups.lower())
         return passed, f"{message} ({name}, {kind} group '{group}'). Groups column shows '{groups}'"
 
     def toggle_notify(self, name: str, expect: str) -> tuple[bool, str]:
@@ -480,11 +513,21 @@ class CategorizationPage(BasePage):
             raise SetupError(f"menu shows '{label}', expected 'Notify {expect.title()}'")
         return self.message_after(lambda: self.click(button))
 
-    def is_notify_on(self, name: str) -> bool:
+    def notify_state(self, name: str, reload_folder: bool = True) -> bool | None:
+        """Read explicit notification flag from row `data-info` (True/False/None if missing)."""
         self.wait_for_ajax_idle(timeout=5)
-        self.open_folder(self._item_parents.get(name))
+        if reload_folder:
+            self.open_folder(self._item_parents.get(name), force_reload=True)
         row = self._find_doc_list_row(name)
-        return "notification:true" in (row.get_attribute("data-info") or "").replace(" ", "")
+        info = (row.get_attribute("data-info") or "").replace(" ", "").lower()
+        if "notification:true" in info:
+            return True
+        if "notification:false" in info:
+            return False
+        return None
+
+    def is_notify_on(self, name: str) -> bool:
+        return self.notify_state(name) is True
 
     
     # Metadata CRUD (DMS-TC085, TC086, TC087)
@@ -516,9 +559,11 @@ class CategorizationPage(BasePage):
         display: str,
         data_type: str = "String",
         dropdown_values: str | None = None,
+        already_in_doc_type: bool = False,
     ) -> tuple[bool, str]:
         """Open `doc_type`, fill the Add Meta modal explicitly (`data_type`), Save, and verify."""
-        self.open_doc_type_metadata(doc_type)
+        if not already_in_doc_type:
+            self.open_doc_type_metadata(doc_type)
         order = self.next_metadata_order()
         self.click(self.wait.until(EC.element_to_be_clickable(self.ADD_BTN)))
         self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, self.ADD_META_MODAL)))
@@ -539,8 +584,13 @@ class CategorizationPage(BasePage):
             self._type_into_add_meta("input[name='min']", "1")
         if self.visible(f"{self.ADD_META_MODAL} input[name='max']"):
             self._type_into_add_meta("input[name='max']", "50")
-        if dropdown_values and self.visible(f"{self.ADD_META_MODAL} input[name='default_text']"):
-            self._type_into_add_meta("input[name='default_text']", dropdown_values)
+        if dropdown_values:
+            dd_css = f"{self.ADD_META_MODAL} input[name='default_text'], {self.ADD_META_MODAL} textarea[name='default_text']"
+            dd_box = WebDriverWait(self.driver, 6, poll_frequency=0.15).until(
+                lambda d: next((el for el in d.find_elements(By.CSS_SELECTOR, dd_css) if el.is_displayed()), None)
+            )
+            dd_box.clear()
+            dd_box.send_keys(dropdown_values)
 
         save = self.wait.until(EC.element_to_be_clickable((By.ID, "save_metafield")))
         ok, message = self.message_after(lambda: self.click(save))
@@ -548,7 +598,7 @@ class CategorizationPage(BasePage):
         q = self.xpath_text(display)
         meta_row_xpath = f"//tr[@data-type='meta' and contains(@class,'clickie')][td[contains(normalize-space(.), {q})]]"
         try:
-            WebDriverWait(self.driver, 10).until(
+            WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
                 lambda d: any(r.is_displayed() for r in d.find_elements(By.XPATH, meta_row_xpath))
             )
             listed = True
@@ -562,7 +612,7 @@ class CategorizationPage(BasePage):
                 if e.is_displayed() and e.text.strip()
             ]
             if errors:
-                raise SetupError(f"meta-data was not created. Form errors: {errors}")
+                return False, f"meta-data was not created. Form errors: {errors}"
             return False, f"{message} ('{display}' in {doc_type}). Meta field is NOT listed"
         return bool(ok), f"{message} ('{display}' [{data_type}] in {doc_type}). Meta field is listed"
 
@@ -573,43 +623,15 @@ class CategorizationPage(BasePage):
         data_type: str = "String",
         order: int | None = None,
     ) -> tuple[bool, str]:
-        self.open_doc_type_metadata(doc_type)
-        if order is None:
-            order = self.next_metadata_order()
-
-        add_btns = self.visible("#add_btn")
-        self.click(add_btns[0] if add_btns else self.click_label("add"))
-        self.wait.until(EC.visibility_of_element_located((By.ID, "add_new_metafield")))
-        self.wait_for_ajax_idle(timeout=3)
-
         dtype_map = {
             "text": "String", "string": "String", "int": "Integer", "integer": "Integer",
             "textarea": "TextArea", "date": "Date", "float": "Float", "dropdown": "DropDown",
         }
         mapped_type = dtype_map.get(data_type.lower(), data_type)
-        meta_name = re.sub(r"[^a-zA-Z0-9_]", "_", display_name.lower()).strip("_")
-
-        self.fill_field("name", meta_name)
-        self.fill_field("display name", display_name)
-        try:
-            self.pick_option("data type", mapped_type)
-        except Exception:
-            pass
-        self.set_metadata_order(order)
-
-        for fid, val in (("min_field", "1"), ("max_field", "50")):
-            boxes = self.visible(f"#{fid}")
-            if boxes and not boxes[0].get_attribute("value"):
-                boxes[0].clear()
-                boxes[0].send_keys(val)
-
-        save_btns = self.visible("#save_metafield")
-        if save_btns:
-            return self.message_after(lambda: self.click(save_btns[0]))
-        return self.do("save")
+        return self.create_metadata_string_form(doc_type, display_name, data_type=mapped_type)
 
     def new_metadata(self, doc_type: str, label: str = "Meta", order: int | None = None) -> str:
-        display = datetime.now().strftime(f"AUTO {label} %H%M%S")
+        display = datetime.now().strftime(f"AUTO {label} %H%M%S%f")[:24]
         ok, message = self.create_metadata(doc_type, display, order=order)
         if not ok:
             raise SetupError(f"meta-data could not be created ({message})")

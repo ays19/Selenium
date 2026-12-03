@@ -107,7 +107,7 @@ class ReviewPage(BasePage):
             boxes[0].send_keys(Keys.ENTER)
             self.wait_for_ajax_idle(timeout=8)
 
-    def _find_row(self, name: str, timeout: int = 10):
+    def _find_row(self, name: str, timeout: int = 10, expect_present: bool = True):
         self.search_table(name)
         low = name.lower()
 
@@ -117,13 +117,17 @@ class ReviewPage(BasePage):
                     return tr
             return None
 
+        if not expect_present:
+            self.wait_for_ajax_idle(timeout=5)
+            return _lookup(self.driver)
+
         try:
-            return WebDriverWait(self.driver, timeout).until(_lookup)
+            return WebDriverWait(self.driver, timeout, poll_frequency=0.15).until(_lookup)
         except TimeoutException:
             return None
 
-    def table_contains(self, name: str, timeout: int = 8) -> bool:
-        return self._find_row(name, timeout=timeout) is not None
+    def table_contains(self, name: str, timeout: int = 8, expect_present: bool = True) -> bool:
+        return self._find_row(name, timeout=timeout, expect_present=expect_present) is not None
 
     def review_document(self, name: str, action: str) -> tuple[bool, str]:
         """Open Pending For Review and approve/reject `name` via `.approve-doc` / `.reject-doc`."""
@@ -150,17 +154,32 @@ class ReviewPage(BasePage):
         reject = any(b.is_displayed() for b in row.find_elements(By.CSS_SELECTOR, "a.reject-doc"))
         return True, approve, reject
 
-    def is_listed_in_requested_by_me(self, status: str, name: str) -> bool:
+    def is_listed_in_requested_by_me(
+        self,
+        status: str,
+        name: str,
+        expect_present: bool = True,
+        reuse_page: bool = False,
+    ) -> bool:
+        if not reuse_page:
+            self.open()
+            self.select_user_scope("Requested By Me")
+        self.select_status(status)
+        return self.table_contains(name, timeout=6, expect_present=expect_present)
+
+    def requested_by_me_statuses(
+        self,
+        name: str,
+        expected_status: str | None = None,
+    ) -> list[bool]:
+        """Check Pending/Approved/Rejected in one page load (saves 2 reloads + ~12s negative waits per doc)."""
         self.open()
         self.select_user_scope("Requested By Me")
-        self.select_status(status)
-        return self.table_contains(name, timeout=6)
-
-    def requested_by_me_statuses(self, name: str) -> list[bool]:
-        return [
-            self.is_listed_in_requested_by_me(status, name)
-            for status in ("Pending", "Approved", "Rejected")
-        ]
+        out = []
+        for status in ("Pending", "Approved", "Rejected"):
+            exp = True if expected_status is None else (status.lower() == expected_status.lower())
+            out.append(self.is_listed_in_requested_by_me(status, name, expect_present=exp, reuse_page=True))
+        return out
 
     @staticmethod
     def today_ymd() -> str:

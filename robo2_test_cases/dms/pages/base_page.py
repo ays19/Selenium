@@ -18,7 +18,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import Select, WebDriverWait
+from selenium.webdriver.support.ui import WebDriverWait
 
 import dms_config as cfg
 
@@ -87,6 +87,17 @@ class BasePage:
     def clean(text: str | None) -> str:
         return re.sub(r"[*:]", "", text or "").strip().lower()
 
+    def safe_get(self, url: str, retries: int = 2) -> None:
+        """Navigate to `url`, retrying once if the server returns a transient 502/503/504 page."""
+        for attempt in range(retries):
+            self.driver.get(url)
+            self.wait_for_page_load()
+            title = (self.driver.title or "").lower()
+            if not any(code in title for code in ("502 bad gateway", "503 service", "504 gateway")):
+                return
+            if attempt < retries - 1:
+                time.sleep(2.0)
+
     def wait_for_page_load(self) -> None:
         self.wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
 
@@ -101,7 +112,7 @@ class BasePage:
                 return True
 
         try:
-            WebDriverWait(self.driver, timeout).until(_is_idle)
+            WebDriverWait(self.driver, timeout, poll_frequency=0.1).until(_is_idle)
         except TimeoutException:
             pass
 
@@ -266,12 +277,6 @@ class BasePage:
 
         return self._retry_lookup(lambda _d: self.find_by_label(label, slack=slack), _act)
 
-    def click_near(self, anchor_text: str, label: str, root=None):
-        return self._retry_lookup(
-            lambda _d: self.find_near(anchor_text, label, root=root),
-            lambda el: (self.click(el), el)[1],
-        )
-
     def double_click_label(self, label: str) -> None:
         def _act(element):
             self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
@@ -388,7 +393,6 @@ class BasePage:
 
     def wait_for_message(
         self,
-        text_before: str = "",
         seconds: int = 20,
         boxes_before: set[str] | None = None,
     ) -> tuple[bool, str]:
@@ -421,6 +425,7 @@ class BasePage:
         ok, msg = WebDriverWait(
             self.driver,
             seconds,
+            poll_frequency=0.15,
             ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
         ).until(_new_message)
         try:
@@ -432,12 +437,12 @@ class BasePage:
         return ok, msg
 
     def message_after(self, action, seconds: int = 20) -> tuple[bool, str]:
-        try:
-            WebDriverWait(self.driver, 6).until(lambda _d: not self.visible(self.MESSAGE_BOX))
-        except TimeoutException:
-            pass
+        # Remove transient stale toast containers instantly instead of waiting up to 6s
         try:
             self.driver.execute_script("""
+                document.querySelectorAll(
+                    '.toast, .snackbar, .Toastify__toast, .growl-animated, [data-notify], [data-growl="container"]'
+                ).forEach(function(el) { el.remove(); });
                 sessionStorage.removeItem('__last_notify_msg');
                 sessionStorage.removeItem('__last_notify_type');
                 if (typeof window.notify === 'function' && !window.__notify_wrapped_v2) {
@@ -458,7 +463,7 @@ class BasePage:
             pass
         boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
         action()
-        ok, message = self.wait_for_message("", seconds=seconds, boxes_before=boxes_before)
+        ok, message = self.wait_for_message(seconds=seconds, boxes_before=boxes_before)
         self._dismiss_result_swal()
         message = re.sub(r"<[^>]+>", " ", message)
         message = re.sub(r"^[×x]?\s*close\s*", "", " ".join(message.split()), flags=re.I)
@@ -466,6 +471,9 @@ class BasePage:
 
     def confirm(self, label: str = "yes", seconds: int = 15) -> bool:
         """Click the confirmation button in a SweetAlert or Bootstrap modal."""
+        wanted = label.strip().lower()
+        generic_labels = {"yes", "ok", "confirm"}
+
         def _shown_button(d):
             has_swal_error = any(
                 e.is_displayed() for e in d.find_elements(By.CSS_SELECTOR, ".swal2-error")
@@ -477,7 +485,14 @@ class BasePage:
                     if not btn.is_displayed():
                         continue
                     cls = btn.get_attribute("class") or ""
-                    if label in btn.text.lower() or ("swal2-confirm" in cls and not has_swal_error):
+                    txt = (btn.text or "").strip().lower()
+                    if wanted and wanted in txt:
+                        return btn
+                    if (
+                        "swal2-confirm" in cls
+                        and not has_swal_error
+                        and wanted in generic_labels
+                    ):
                         return btn
                 except StaleElementReferenceException:
                     continue
@@ -497,10 +512,16 @@ class BasePage:
 
         try:
             WebDriverWait(
-                self.driver, min(seconds, 5), ignored_exceptions=(NoSuchElementException, StaleElementReferenceException)
+                self.driver,
+                min(seconds, 5),
+                poll_frequency=0.15,
+                ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
             ).until(_shown_button)
             btn = WebDriverWait(
-                self.driver, seconds, ignored_exceptions=(NoSuchElementException, StaleElementReferenceException)
+                self.driver,
+                seconds,
+                poll_frequency=0.15,
+                ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
             ).until(_enabled_button)
             self.click(btn)
             return True
@@ -516,14 +537,6 @@ class BasePage:
     def do(self, label: str, confirm_label: str | None = None) -> tuple[bool, str]:
         def _action():
             self.click_label(label)
-            if confirm_label and not self.confirm(confirm_label):
-                raise AssertionError(f"Confirmation button '{confirm_label}' did not appear after clicking '{label}'")
-
-        return self.message_after(_action)
-
-    def do_near(self, anchor_text: str, label: str, confirm_label: str | None = None, root=None) -> tuple[bool, str]:
-        def _action():
-            self.click_near(anchor_text, label, root=root)
             if confirm_label and not self.confirm(confirm_label):
                 raise AssertionError(f"Confirmation button '{confirm_label}' did not appear after clicking '{label}'")
 
@@ -561,35 +574,6 @@ class BasePage:
         field.clear()
         field.send_keys(value)
 
-    def pick_option(self, label_text: str, option_text: str | None = None) -> str:
-        field = WebDriverWait(self.driver, 10).until(lambda _d: self.find_field(label_text))
-        if field.tag_name == "select" and field.is_displayed():
-            select = Select(field)
-            for option in select.options:
-                if option.get_attribute("value") and (
-                    not option_text or option_text.lower() in option.text.lower()
-                ):
-                    select.select_by_visible_text(option.text)
-                    return option.text
-            raise LookupError(f"No option '{option_text}' in '{label_text}'")
-
-        button = field.find_element(
-            By.XPATH, "following::*[contains(@class, 'dropdown-toggle') or contains(@class, 'select2-selection')][1]"
-        )
-        self.click(button)
-        menu_css = ".dropdown-menu.open li:not(.disabled) a, .select2-results__option"
-        options = WebDriverWait(self.driver, 5).until(
-            lambda _d: [o for o in self.visible(menu_css) if o.text.strip()]
-        )
-        if option_text:
-            matched = [o for o in options if option_text.lower() in o.text.lower()]
-            if not matched:
-                raise LookupError(f"No option matching '{option_text}' in '{label_text}'")
-            options = matched
-        text = options[0].text
-        self.click(options[0])
-        return text
-
     def pick_bootstrap_select(
         self, data_id: str, option_text: str, root_xpath: str = "", timeout: int | None = None
     ) -> str:
@@ -609,7 +593,7 @@ class BasePage:
         return chosen
 
     def select2_options(self, css: str) -> list:
-        skip = ("please enter", "searching", "no result", "loading")
+        skip = ("please enter", "searching", "no result", "loading", "could not be loaded")
         try:
             return [
                 o for o in self.driver.find_elements(By.CSS_SELECTOR, css)
@@ -638,6 +622,20 @@ class BasePage:
         available = [(o.get_attribute("title") or o.text or "").strip() for o in options[:5]]
         raise LookupError(f"No dropdown option matching '{term}' (available: {available})")
 
+    def _type_select2_fast(self, search_input, text: str) -> None:
+        """Type into a Select2 search input without artificial per-character sleeps."""
+        chunk = text[:30]
+        search_input.clear()
+        search_input.send_keys(chunk)
+        try:
+            self.driver.execute_script(
+                "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
+                "arguments[0].dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));",
+                search_input,
+            )
+        except Exception:
+            pass
+
     def pick_select2_by_id(self, select_id: str, term: str) -> None:
         box = self.wait.until(
             EC.element_to_be_clickable(
@@ -649,13 +647,10 @@ class BasePage:
             EC.visibility_of_element_located((By.CSS_SELECTOR, ".select2-container--open input.select2-search__field"))
         )
         wanted = term.strip().strip("/").split("/")[-1]
-        search_input.clear()
-        for letter in wanted[:30]:
-            search_input.send_keys(letter)
-            time.sleep(0.1)
+        self._type_select2_fast(search_input, wanted)
 
         option_css = f"#select2-{select_id}-results .select2-results__option"
-        WebDriverWait(self.driver, 10).until(lambda _d: bool(self.select2_options(option_css)))
+        WebDriverWait(self.driver, 10, poll_frequency=0.15).until(lambda _d: bool(self.select2_options(option_css)))
         self.wait_for_ajax_idle(timeout=5)
 
         def _chosen() -> bool:
@@ -673,16 +668,16 @@ class BasePage:
                 ActionChains(self.driver).move_to_element(target).click().perform()
                 break
             except (StaleElementReferenceException, IndexError):
-                time.sleep(0.5)
+                time.sleep(0.2)
             except LookupError as exc:
                 raise SetupError(f"the value '{wanted}' was not found in the '{select_id}' drop-down: {exc}") from exc
 
         try:
-            WebDriverWait(self.driver, 3).until(lambda _d: _chosen())
+            WebDriverWait(self.driver, 3, poll_frequency=0.15).until(lambda _d: _chosen())
         except TimeoutException:
             ActionChains(self.driver).send_keys(Keys.ENTER).perform()
             try:
-                WebDriverWait(self.driver, 3).until(lambda _d: _chosen())
+                WebDriverWait(self.driver, 3, poll_frequency=0.15).until(lambda _d: _chosen())
             except TimeoutException:
                 pass
         if not _chosen():
@@ -730,8 +725,8 @@ class BasePage:
     def wait_for_download(
         self, before: set[str], seconds: int = 30, started: float | None = None
     ) -> str | None:
-        """Wait for a finished non-empty file in cfg.DOWNLOAD_DIR (new, or overwritten since `started`)."""
-        download_dir = str(cfg.DOWNLOAD_DIR)
+        """Wait for a finished non-empty file in active download dir (new, or overwritten since `started`)."""
+        download_dir = str(cfg.active_download_dir())
 
         def _ready(_d):
             found = []
@@ -747,12 +742,12 @@ class BasePage:
             if found:
                 _, name, path = max(found)
                 size1 = os.path.getsize(path)
-                time.sleep(0.2)
+                time.sleep(0.1)
                 if os.path.isfile(path) and os.path.getsize(path) == size1 and size1 > 0:
                     return name
             return False
 
         try:
-            return WebDriverWait(self.driver, seconds, poll_frequency=0.5).until(_ready)
+            return WebDriverWait(self.driver, seconds, poll_frequency=0.2).until(_ready)
         except TimeoutException:
             return None

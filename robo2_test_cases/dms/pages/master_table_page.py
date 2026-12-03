@@ -256,14 +256,14 @@ class MasterTablePage(BasePage):
                 continue
         raise SetupError("no master table with fields was found for the method")
 
-    def _type_and_pick_select2(self, box_css: str, search_css: str, option_css: str, term: str) -> str:
+    def _type_and_pick_select2(self, search_css: str, option_css: str, term: str) -> str:
         search = self.wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, search_css)))
         search.click()
         typed = term.strip().strip("/").split("/")[-1]
-        for letter in typed[:30]:
-            search.send_keys(letter)
-            time.sleep(0.15)
-        WebDriverWait(self.driver, 15).until(lambda _d: bool(self.select2_options(option_css)))
+        self._type_select2_fast(search, typed)
+        WebDriverWait(self.driver, 15, poll_frequency=0.15).until(
+            lambda _d: bool(self.select2_options(option_css))
+        )
         self.wait_for_ajax_idle(timeout=5)
         options = self.select2_options(option_css)
         option = options[self.best_option_index(options, term)]
@@ -280,7 +280,6 @@ class MasterTablePage(BasePage):
         )
         self.click(box)
         self._type_and_pick_select2(
-            f"{self.MTM_FORM} .method_form_document_type-container",
             ".select2-container--open input.select2-search__field",
             ".select2-container--open .select2-results__option",
             term,
@@ -317,7 +316,9 @@ class MasterTablePage(BasePage):
         self.wait_for_ajax_idle(timeout=4)
 
         name = datetime.now().strftime("AUTO_MT_%H%M%S%f")[:18]
-        title_box = self.driver.find_element(By.CSS_SELECTOR, f'{self.MTM_FORM} input[name="method_name"]')
+        title_box = self.wait.until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, f'{self.MTM_FORM} input[name="method_name"]'))
+        )
         title_box.clear()
         title_box.send_keys(name)
         try:
@@ -416,6 +417,11 @@ class MasterTablePage(BasePage):
 
     def delete_method(self, name: str, mtm_id: int | None = None) -> tuple[bool, str]:
         card_xpath, button = self._open_card_action(name, "button.mtm_delete_button", mtm_id=mtm_id)
+        if mtm_id is None:
+            cards = self.driver.find_elements(By.XPATH, card_xpath)
+            raw_id = cards[0].get_attribute("data-mtm_id") if cards else None
+            if raw_id and str(raw_id).isdigit():
+                mtm_id = int(raw_id)
 
         def _action():
             self.click(button)
@@ -424,7 +430,7 @@ class MasterTablePage(BasePage):
 
         ok, message = self.message_after(_action)
         try:
-            WebDriverWait(self.driver, 8).until(
+            WebDriverWait(self.driver, 8, poll_frequency=0.15).until(
                 lambda d: not any(e.is_displayed() for e in d.find_elements(By.XPATH, card_xpath))
             )
             gone = True
@@ -465,6 +471,10 @@ class MasterTablePage(BasePage):
             state_ok = False
         return ok and state_ok, f"{message} (data-mtm-disabled='{actual_attr}', expected='{expected_attr}')"
 
+    def last_clone_ids(self) -> tuple[int | None, int | None]:
+        """Return (original_id, cloned_id) from the most recent clone_method() call."""
+        return self._last_clone_pair
+
     def clone_method(self, name: str) -> tuple[bool, str, str]:
         """Clone a method card via direct API toast + list reload, returning (ok, message, clone_name)."""
         card_xpath, button = self._open_card_action(name, "button.mtm_clone_button")
@@ -472,24 +482,24 @@ class MasterTablePage(BasePage):
         orig_id_raw = card.get_attribute("data-mtm_id")
         orig_id = int(orig_id_raw) if orig_id_raw and str(orig_id_raw).isdigit() else None
 
-        before_methods = self._api_list_methods(limit=50)
+        before_methods = self._api_list_methods(keyword=name, limit=100)
         before_ids = {int(m["id"]) for m in before_methods if m.get("id")}
 
         ok, message = self.message_after(lambda: self.click(button))
         if not ok:
             return False, message, ""
 
-        time.sleep(1.5)
         self.wait_for_ajax_idle(timeout=6)
 
         new_entry = None
-        for _ in range(5):
-            after_methods = self._api_list_methods(limit=50)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            after_methods = self._api_list_methods(keyword=name, limit=100)
             added = [m for m in after_methods if m.get("id") and int(m["id"]) not in before_ids]
             if added:
                 new_entry = added[0]
                 break
-            time.sleep(0.5)
+            time.sleep(0.3)
 
         if not new_entry:
             return False, f"{message}, but cloned method was not found in the method list", ""
@@ -507,13 +517,13 @@ class MasterTablePage(BasePage):
         return True, f"{message} (cloned '{name}' -> '{cloned_name}' id={new_id})", cloned_name
 
     def filter_by_doc_type(self, doc_type: str, expected_method: str | None = None) -> tuple[bool, str]:
-        self.open()
+        if "/master-table-method" not in (self.driver.current_url or "").lower():
+            self.open()
         box = self.wait.until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, ".MTM-doctype_method span.select2-selection"))
         )
         self.click(box)
         chosen = self._type_and_pick_select2(
-            ".MTM-doctype_method",
             ".select2-container--open input.select2-search__field",
             "#select2-doctype_method-results .select2-results__option",
             doc_type,
@@ -525,38 +535,55 @@ class MasterTablePage(BasePage):
         shown_names = []
         for card in cards:
             dt_spans = card.find_elements(By.CSS_SELECTOR, ".summary-item i[title='Document Type'] + span")
-            doc_types_shown.append(dt_spans[0].text.strip() if dt_spans else card.text.strip())
+            doc_types_shown.append(dt_spans[0].text.strip() if dt_spans else "")
             m_spans = card.find_elements(By.CSS_SELECTOR, ".summary-item i[title='Method'] + span")
             if m_spans:
                 shown_names.append(m_spans[0].text.strip())
 
-        target = chosen.strip().strip("/").split("/")[-1].lower()
-        wrong = [dt for dt in doc_types_shown if target not in dt.lower()]
+        target_full = chosen.strip().strip("/").lower()
+        target_leaf = target_full.split("/")[-1]
+
+        def _matches_dt(shown_dt: str) -> bool:
+            norm = shown_dt.strip().strip("/").lower()
+            return bool(norm) and (norm == target_full or norm.split("/")[-1] == target_leaf)
+
+        wrong = [dt for dt in doc_types_shown if not _matches_dt(dt)]
         expected_ok = True if not expected_method else (expected_method in shown_names)
         ok = bool(cards) and not wrong and expected_ok
         details = f"Filter '{chosen}' shows {len(cards)} method(s)"
         if wrong:
-            details += f", {len(wrong)} of them do not belong to '{chosen}'"
+            details += f", {len(wrong)} of them do not belong to '{chosen}' ({wrong[:3]})"
         if not expected_ok:
             details += f", expected method '{expected_method}' was missing"
         return ok, details
 
     def search_method(self, query: str, by: str = "method") -> tuple[bool, str]:
-        self.open()
+        if "/master-table-method" not in (self.driver.current_url or "").lower():
+            self.open()
+        before_ids = [
+            c.get_attribute("data-mtm_id")
+            for c in self.visible(".method-list-card-container .mtm-list-card")
+        ]
         search_box = self.wait.until(
             EC.visibility_of_element_located((By.CSS_SELECTOR, "input.method_search_input"))
         )
         search_box.click()
         search_box.clear()
         search_box.send_keys(query, Keys.ENTER)
+        time.sleep(0.25)
         self.wait_for_ajax_idle(timeout=6)
         try:
-            WebDriverWait(self.driver, 8).until(
-                lambda _d: bool(self.visible(".method-list-card-container .mtm-list-card"))
-                or bool(self.visible(".MTM-empty-card"))
+            WebDriverWait(self.driver, 6, poll_frequency=0.15).until(
+                lambda _d: (
+                    bool(self.visible(".MTM-empty-card"))
+                    or [
+                        c.get_attribute("data-mtm_id")
+                        for c in self.visible(".method-list-card-container .mtm-list-card")
+                    ] != before_ids
+                )
             )
         except TimeoutException:
-            pass
+            self.wait_for_ajax_idle(timeout=4)
 
         cards = self.visible(".method-list-card-container .mtm-list-card")
         icon_title = "Table" if by == "table" else "Method"
@@ -578,7 +605,6 @@ class MasterTablePage(BasePage):
         self.wait.until(EC.visibility_of_element_located((By.ID, "on_assign_method_doc_type_modal")))
         self.wait_for_ajax_idle(timeout=4)
         self._type_and_pick_select2(
-            assign_box,
             f"{assign_box} input.select2-search__field",
             ".select2-container--open .select2-results__option",
             doc_type.strip(),
@@ -734,18 +760,15 @@ class MasterTablePage(BasePage):
                 else f"field '{populate_field}' STILL fetched '{actual}'"
             )
 
-    def verify_fetch_in_upload(
+    def verify_fields_in_upload(
         self,
         upload_page,
         doc_type: str,
         criteria_field: str,
         criteria_value: str,
-        populate_field: str,
-        output_type: str,
-        expected_value: str,
-        expect_present: bool = True,
-    ) -> tuple[bool, str]:
-        """Verify MTM fetch (positive or negative) in Pending -> Add Meta Data panel."""
+        checks: list[tuple[str, str, str, bool]],
+    ) -> list[tuple[bool, str]]:
+        """Open Upload form ONCE and verify multiple (populate_field, output_type, expected_value, expect_present) checks."""
         upload_page.open_pending_list()
         pending_name = next(
             (
@@ -768,9 +791,9 @@ class MasterTablePage(BasePage):
         upload_page.clear_selected_files()
         if not upload_page.click_pending_icon(pending_name):
             raise SetupError(f"could not select pending file '{pending_name}'")
-        WebDriverWait(self.driver, 5).until(lambda _d: upload_page.selected_count() == 1)
+        WebDriverWait(self.driver, 5, poll_frequency=0.15).until(lambda _d: upload_page.selected_count() == 1)
         upload_page.select_document_type([doc_type])
-        WebDriverWait(self.driver, 10).until(
+        WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
             lambda _d: bool(
                 self.visible(
                     "#add_meta_data .meta-data-gen-wrap input, #add_meta_data .meta-data-gen-wrap select, "
@@ -779,17 +802,40 @@ class MasterTablePage(BasePage):
             )
         )
         self.wait_for_ajax_idle(timeout=6)
-        time.sleep(0.3)
-        ok, msg = self._trigger_and_read_populated(
-            "#add_meta_data",
+
+        outcomes: list[tuple[bool, str]] = []
+        for populate_field, output_type, expected_value, expect_present in checks:
+            ok, msg = self._trigger_and_read_populated(
+                "#add_meta_data",
+                criteria_field,
+                criteria_value,
+                populate_field,
+                output_type,
+                expected_value,
+                expect_present=expect_present,
+            )
+            outcomes.append((ok, f"Upload: {msg}"))
+        return outcomes
+
+    def verify_fetch_in_upload(
+        self,
+        upload_page,
+        doc_type: str,
+        criteria_field: str,
+        criteria_value: str,
+        populate_field: str,
+        output_type: str,
+        expected_value: str,
+        expect_present: bool = True,
+    ) -> tuple[bool, str]:
+        """Verify MTM fetch (positive or negative) in Pending -> Add Meta Data panel."""
+        return self.verify_fields_in_upload(
+            upload_page,
+            doc_type,
             criteria_field,
             criteria_value,
-            populate_field,
-            output_type,
-            expected_value,
-            expect_present=expect_present,
-        )
-        return ok, f"Upload: {msg}"
+            [(populate_field, output_type, expected_value, expect_present)],
+        )[0]
 
     def verify_fetch_in_edit_metadata(
         self,

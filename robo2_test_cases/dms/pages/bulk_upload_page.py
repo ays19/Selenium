@@ -5,7 +5,6 @@ import csv
 from datetime import datetime
 import os
 import random
-import re
 import shutil
 import tempfile
 import time
@@ -47,12 +46,12 @@ class BulkUploadPage(BasePage):
         )
         search.click()
         typed = term.strip().strip("/").split("/")[-1]
-        for letter in typed[:30]:
-            search.send_keys(letter)
-            time.sleep(0.15)
+        self._type_select2_fast(search, typed)
 
         option_css = f"#select2-{self.SELECT_ID}-results .select2-results__option"
-        WebDriverWait(self.driver, 15).until(lambda _d: bool(self.select2_options(option_css)))
+        WebDriverWait(self.driver, 15, poll_frequency=0.15).until(
+            lambda _d: bool(self.select2_options(option_css))
+        )
         self.wait_for_ajax_idle(timeout=5)
         options = self.select2_options(option_css)
         option = options[self.best_option_index(options, term)]
@@ -73,7 +72,8 @@ class BulkUploadPage(BasePage):
             and d.find_element(By.ID, "download_template_section").get_attribute("innerHTML").strip()
         )
         self.wait_for_ajax_idle(timeout=4)
-        before = set(os.listdir(cfg.DOWNLOAD_DIR))
+        dl_dir = str(cfg.active_download_dir())
+        before = set(os.listdir(dl_dir))
         for _ in range(2):
             started = time.time()
             buttons = self.visible("#download_template_section a, #download_template_section button, #download_template_section .btn")
@@ -83,7 +83,7 @@ class BulkUploadPage(BasePage):
                 self.click_label("download")
             file_name = self.wait_for_download(before, seconds=15, started=started)
             if file_name:
-                return os.path.join(str(cfg.DOWNLOAD_DIR), file_name)
+                return os.path.join(dl_dir, file_name)
         raise SetupError("template was not downloaded")
 
     @staticmethod
@@ -114,6 +114,8 @@ class BulkUploadPage(BasePage):
         """
         self.driver.set_script_timeout(15)
         info = self.driver.execute_async_script(script, doc_id)
+        if not isinstance(info, dict) or info.get("error"):
+            raise SetupError(f"failed to fetch bulk-upload metadata via API: {info}")
         fields = {f["title"].lower(): f for f in info.get("meta", [])}
         unique_vals = info.get("unique_vals", {})
         return fields, unique_vals
@@ -185,7 +187,12 @@ class BulkUploadPage(BasePage):
                     while is_unique and val in used_unique.get(field_title, set()):
                         val = f"{random.randint(10000, 99999)}.{random.randint(10, 99)}"
                 elif dtype == 3:
-                    options = [line.strip() for line in (mf.get("default_text") or "").splitlines() if line.strip()] or ["A", "B", "C"]
+                    raw_opts = mf.get("default_text") or ""
+                    if "\n" in raw_opts:
+                        options = [line.strip() for line in raw_opts.splitlines() if line.strip()]
+                    else:
+                        options = [tok.strip() for tok in raw_opts.split(",") if tok.strip()]
+                    options = options or ["A", "B", "C"]
                     val = options[0]
                     for _ in range(100):
                         k = min(len(options), random.randint(2, 5) if mf.get("multiselect") else 1)
@@ -293,10 +300,20 @@ class BulkUploadPage(BasePage):
         except TimeoutException:
             pass
 
-    def bulk_submit(self, term: str, csv_path: str, files: tuple[str, ...] | list[str] = ()) -> tuple[bool, str]:
-        self.pick_bulk_doc_type(term)
+    def bulk_submit(
+        self,
+        term: str,
+        csv_path: str,
+        files: tuple[str, ...] | list[str] = (),
+        skip_pick: bool = False,
+    ) -> tuple[bool, str]:
+        if not skip_pick or not self.selected_doc_type_id():
+            self.pick_bulk_doc_type(term)
         csv_input = self.driver.find_element(By.ID, "csv_file")
-        self.driver.execute_script("arguments[0].style.display='block'; arguments[0].style.visibility='visible';", csv_input)
+        self.driver.execute_script(
+            "arguments[0].value = ''; arguments[0].style.display='block'; arguments[0].style.visibility='visible';",
+            csv_input,
+        )
 
         def _section_shown(drv) -> bool:
             return drv.find_element(By.ID, "csv_file_section").is_displayed()

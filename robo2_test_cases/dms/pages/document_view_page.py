@@ -87,7 +87,8 @@ class DocumentViewPage(BasePage):
         old_val = target.get_attribute("value") or ""
         suffix = "9" if any(w in outer for w in ("digits", "number", "integer", "numeric")) else "_EDIT"
         new_val = old_val + suffix
-        target.send_keys(suffix)
+        target.clear()
+        target.send_keys(new_val)
 
         old_html = self.driver.find_element(By.TAG_NAME, "html")
         save_btn = self.find_by_label("save changes") or self.find_by_label("save")
@@ -98,16 +99,17 @@ class DocumentViewPage(BasePage):
             return False, msg
 
         try:
-            WebDriverWait(self.driver, 10).until(EC.staleness_of(old_html))
+            WebDriverWait(self.driver, 10, poll_frequency=0.15).until(EC.staleness_of(old_html))
         except TimeoutException:
             self.driver.refresh()
         self.wait_for_page_load()
         self.wait_for_ajax_idle(timeout=6)
 
-        persisted = WebDriverWait(self.driver, 10).until(
-            lambda d: new_val in (d.find_element(By.ID, "metaData").text or "")
-        )
-        if not persisted:
+        try:
+            WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+                lambda d: new_val in (d.find_element(By.ID, "metaData").text or "")
+            )
+        except TimeoutException:
             return False, f"{msg}, but updated metadata '{new_val}' did not persist after reload"
         return True, f"{msg} (updated value '{new_val}' persisted)"
 
@@ -150,9 +152,18 @@ class DocumentViewPage(BasePage):
             var sel = document.getElementById('version');
             if (sel && !sel.value) {
                 for (var i = 0; i < sel.options.length; i++) {
-                    if (sel.options[i].value) { sel.value = sel.options[i].value; break; }
+                    if (sel.options[i].value) {
+                        sel.value = sel.options[i].value;
+                        sel.options[i].selected = true;
+                        break;
+                    }
                 }
-                if (window.$ && $.fn.selectpicker) $(sel).selectpicker('refresh');
+                if (window.$) {
+                    if ($.fn.selectpicker) $(sel).selectpicker('val', sel.value).selectpicker('refresh');
+                    $(sel).trigger('change');
+                } else {
+                    sel.dispatchEvent(new Event('change', {bubbles: true}));
+                }
             }
             var cmt = document.getElementById('vcomment');
             if (cmt && !cmt.value.trim()) cmt.value = 'Version upload';
@@ -173,7 +184,8 @@ class DocumentViewPage(BasePage):
             self.wait_for_ajax_idle(timeout=5)
         return ok, msg
 
-    def show_versions(self, version_text: str) -> None:
+    def expand_versions_panel(self) -> None:
+        """Expand #versionHistory without waiting for any specific text (fast for absence checks)."""
         panels = self.driver.find_elements(*self.VERSION_HISTORY_PANEL)
         if panels:
             cls = (panels[0].get_attribute("class") or "").split()
@@ -183,8 +195,20 @@ class DocumentViewPage(BasePage):
                     self.click(headers[0])
                 else:
                     self.click_label("version history")
+                try:
+                    WebDriverWait(self.driver, 4, poll_frequency=0.15).until(
+                        lambda d: any(p.is_displayed() for p in d.find_elements(*self.VERSION_HISTORY_PANEL))
+                    )
+                except TimeoutException:
+                    pass
+            self.wait_for_ajax_idle(timeout=4)
+
+    def show_versions(self, version_text: str) -> None:
+        panels = self.driver.find_elements(*self.VERSION_HISTORY_PANEL)
+        if panels:
+            self.expand_versions_panel()
             try:
-                WebDriverWait(self.driver, 6).until(
+                WebDriverWait(self.driver, 6, poll_frequency=0.15).until(
                     lambda d: any(
                         p.is_displayed() and version_text.lower() in (p.text or "").lower()
                         for p in d.find_elements(*self.VERSION_HISTORY_PANEL)
@@ -212,7 +236,7 @@ class DocumentViewPage(BasePage):
     def is_version_listed(self, version_text: str, timeout: int = 8) -> bool:
         self.show_versions(version_text)
         try:
-            WebDriverWait(self.driver, timeout).until(
+            WebDriverWait(self.driver, timeout, poll_frequency=0.15).until(
                 lambda d: any(
                     p.is_displayed() and version_text.lower() in (p.text or "").lower()
                     for p in d.find_elements(*self.VERSION_HISTORY_PANEL)
@@ -223,16 +247,30 @@ class DocumentViewPage(BasePage):
             return False
 
     def download_version(self, version_text: str) -> str | None:
+        self.wait_for_ajax_idle(timeout=6)
         self.show_versions(version_text)
-        btn = WebDriverWait(self.driver, 10).until(lambda _d: self._find_version_action(version_text, "download"))
-        before = set(os.listdir(cfg.DOWNLOAD_DIR))
-        started = time.time()
-        self.click(btn)
-        return self.wait_for_download(before, started=started)
+        dl_dir = cfg.active_download_dir()
+        for attempt, wait_secs in enumerate((12, 18)):
+            btn = WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+                lambda _d: self._find_version_action(version_text, "download")
+            )
+            before = set(os.listdir(dl_dir))
+            started = time.time()
+            if attempt == 0:
+                self.click(btn)
+            else:
+                self.driver.execute_script("arguments[0].click();", btn)
+            downloaded = self.wait_for_download(before, seconds=wait_secs, started=started)
+            if downloaded:
+                return downloaded
+            self.wait_for_ajax_idle(timeout=4)
+        return None
 
     def delete_version(self, version_text: str) -> tuple[bool, str]:
         self.show_versions(version_text)
-        btn = WebDriverWait(self.driver, 10).until(lambda _d: self._find_version_action(version_text, "delete"))
+        btn = WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+            lambda _d: self._find_version_action(version_text, "delete")
+        )
         old_html = self.driver.find_element(By.TAG_NAME, "html")
 
         def _action():
@@ -244,12 +282,17 @@ class DocumentViewPage(BasePage):
         if not ok:
             return False, message
         try:
-            WebDriverWait(self.driver, 8).until(EC.staleness_of(old_html))
+            WebDriverWait(self.driver, 8, poll_frequency=0.15).until(EC.staleness_of(old_html))
         except TimeoutException:
             self.driver.refresh()
         self.wait_for_page_load()
         self.wait_for_ajax_idle(timeout=5)
-        if self.is_version_listed(version_text, timeout=4):
+        self.expand_versions_panel()
+        still_present = any(
+            p.is_displayed() and version_text.lower() in (p.text or "").lower()
+            for p in self.driver.find_elements(*self.VERSION_HISTORY_PANEL)
+        )
+        if still_present:
             return False, f"{message}, but version '{version_text}' is still listed in #versionHistory"
         return True, f"{message}. Version '{version_text}' removed from version history"
 
@@ -292,7 +335,7 @@ class DocumentViewPage(BasePage):
             return False
 
     def download_current(self) -> str | None:
-        before = set(os.listdir(cfg.DOWNLOAD_DIR))
+        before = set(os.listdir(cfg.active_download_dir()))
         started = time.time()
         self.click_label("download")
         return self.wait_for_download(before, started=started)
@@ -402,18 +445,30 @@ class DocumentViewPage(BasePage):
             return False, f"related file link '{other_name}' not found in #relatedFiles"
         self.click(links[0])
         try:
-            result = WebDriverWait(self.driver, 10).until(
-                lambda d: any(
-                    m.is_displayed()
-                    and bool(
-                        m.find_elements(
-                            By.CSS_SELECTOR,
-                            ".modal-preview iframe[src], .modal-preview img[src], "
-                            ".modal-preview object[data], .modal-preview audio[src], "
-                            ".modal-preview video[src], .ver-modal-preview table, .modal-preview h2",
-                        )
-                    )
-                    for m in d.find_elements(By.ID, "viewFile")
+            result = WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+                lambda d: d.execute_script(
+                    """
+                    function vis(el) {
+                        return !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+                    }
+                    var m = document.getElementById('viewFile');
+                    if (!vis(m)) return null;
+                    var media = m.querySelectorAll(
+                        '.modal-preview iframe[src], .modal-preview img[src], ' +
+                        '.modal-preview object[data], .modal-preview audio[src], ' +
+                        '.modal-preview video[src], .ver-modal-preview table'
+                    );
+                    for (var i = 0; i < media.length; i++) {
+                        if (!vis(media[i])) continue;
+                        if (media[i].tagName === 'IMG' && (!media[i].complete || media[i].naturalWidth === 0)) continue;
+                        return 'media';
+                    }
+                    var txt = ((m.querySelector('.modal-preview') || m).innerText || '').toLowerCase();
+                    if (txt.indexOf('preview not available') !== -1 || txt.indexOf('not supported') !== -1) {
+                        return 'unavailable';
+                    }
+                    return null;
+                    """
                 )
             )
         except TimeoutException:
@@ -422,23 +477,26 @@ class DocumentViewPage(BasePage):
         if close_btns:
             self.click(close_btns[0])
             try:
-                WebDriverWait(self.driver, 5).until(EC.invisibility_of_element_located((By.ID, "viewFile")))
+                WebDriverWait(self.driver, 5, poll_frequency=0.15).until(
+                    EC.invisibility_of_element_located((By.ID, "viewFile"))
+                )
             except TimeoutException:
                 pass
+        if result == "unavailable":
+            return False, f"related file preview modal (#viewFile) showed 'Preview Not Available' for '{other_name}'"
         return bool(result), f"Related file '{other_name}' preview opened in #viewFile"
 
-    def _related_panel_text(self) -> str:
-        return (
-            self.driver.execute_script(
-                "var el = document.getElementById('relatedFiles'); return el ? (el.innerText || '') : '';"
-            )
-            or ""
-        ).lower()
+    def _related_panel_text(self) -> str | None:
+        return self.driver.execute_script(
+            "var el = document.getElementById('relatedFiles'); return el ? (el.innerText || '') : null;"
+        )
 
     def wait_related_removed(self, name: str, timeout: int = 8) -> bool:
         self.expand_related_panel()
         try:
-            WebDriverWait(self.driver, timeout).until(lambda _d: name.lower() not in self._related_panel_text())
+            WebDriverWait(self.driver, timeout, poll_frequency=0.15).until(
+                lambda _d: (txt := self._related_panel_text()) is not None and name.lower() not in txt.lower()
+            )
             return True
         except TimeoutException:
             return False
@@ -611,7 +669,8 @@ class DocumentViewPage(BasePage):
 
         def _action():
             self.click(del_btn)
-            self.confirm_any(("yes", "delete", "remove", "ok"))
+            # Some ECM V6 builds delete shared participants directly without a confirmation dialog
+            self.confirm("yes", seconds=1) or self.confirm("delete", seconds=1)
 
         ok, msg = self.message_after(_action, seconds=15)
         if not ok:
@@ -630,10 +689,7 @@ class DocumentViewPage(BasePage):
         body_text: str = "Please find the shared document attached.",
     ) -> tuple[bool, str]:
         self.expand_share_section()
-        email_btn = self.driver.find_element(*self.EMAIL_SHARE_BTN)
-        if not email_btn.is_displayed():
-            self.click(self.driver.find_element(By.CSS_SELECTOR, "#document-share-id .card-header"))
-            self.wait.until(EC.visibility_of(email_btn))
+        email_btn = self.wait.until(EC.element_to_be_clickable(self.EMAIL_SHARE_BTN))
 
         self.driver.execute_script("""
             var s = document.getElementById('shared_docs');
@@ -648,7 +704,7 @@ class DocumentViewPage(BasePage):
         modal = self.wait.until(EC.visibility_of_element_located(self.EMAIL_SHARE_MODAL))
         self.wait_for_ajax_idle(timeout=5)
 
-        s2_inputs = modal.find_elements(By.CSS_SELECTOR, "input.select2-search__field")
+        s2_inputs = modal.find_elements(By.CSS_SELECTOR, "#to + .select2 input.select2-search__field, input.select2-search__field")
         if s2_inputs and s2_inputs[0].is_displayed():
             s2_inputs[0].send_keys(email, Keys.ENTER)
         else:
@@ -724,9 +780,12 @@ class DocumentViewPage(BasePage):
             self.wait_for_page_load()
             self.expand_system_metadata()
             current = self.read_ocr_status()
-            if current.strip().lower() == "done":
+            low = current.strip().lower()
+            if low == "done":
                 return True, f"OCR Status: {current}"
-            time.sleep(min(5.0, max(0.5, deadline - time.time())))
+            if any(err in low for err in ("failed", "error")):
+                return False, f"OCR failed on server (OCR Status: {current})"
+            time.sleep(min(2.5, max(0.5, deadline - time.time())))
             if time.time() < deadline:
                 self.driver.refresh()
         return False, f"OCR did not complete within {timeout_seconds}s (OCR Status: {current or 'missing'})"
@@ -734,18 +793,21 @@ class DocumentViewPage(BasePage):
     def ask_effy_chat(self, question: str = "What is this document about?", timeout_seconds: int = 60) -> tuple[bool, str]:
         self.wait_for_page_load()
         chat_box = self.wait.until(EC.element_to_be_clickable(self.AI_CHAT_INPUT))
-        before_answers = len(
-            self.driver.find_elements(By.CSS_SELECTOR, ".list-ai-group > div[style*='#f9f9fe'] p")
-        )
+        answer_css = ".list-ai-group > div[style*='#f9f9fe'] p, .list-ai-group .ai-response p"
+        before_answers = len(self.driver.find_elements(By.CSS_SELECTOR, answer_css))
         self.click(chat_box)
         chat_box.clear()
         chat_box.send_keys(question)
 
         try:
-            submit_btn = WebDriverWait(self.driver, 5).until(EC.element_to_be_clickable(self.AI_CHAT_SUBMIT))
+            submit_btn = WebDriverWait(self.driver, 5, poll_frequency=0.15).until(
+                EC.element_to_be_clickable(self.AI_CHAT_SUBMIT)
+            )
         except TimeoutException:
             self.click(chat_box)
-            submit_btn = WebDriverWait(self.driver, 10).until(EC.element_to_be_clickable(self.AI_CHAT_SUBMIT))
+            submit_btn = WebDriverWait(self.driver, 10, poll_frequency=0.15).until(
+                EC.element_to_be_clickable(self.AI_CHAT_SUBMIT)
+            )
         self.click(submit_btn)
 
         def _done(d):
@@ -757,7 +819,7 @@ class DocumentViewPage(BasePage):
             err_popup = self.popup_text()
             if err_popup and any(w in err_popup.lower() for w in self.ERROR_WORDS):
                 return ("error", err_popup)
-            answers = d.find_elements(By.CSS_SELECTOR, ".list-ai-group > div[style*='#f9f9fe'] p")
+            answers = d.find_elements(By.CSS_SELECTOR, answer_css)
             if len(answers) > before_answers:
                 txt = (answers[-1].text or "").strip()
                 if txt:
@@ -765,13 +827,24 @@ class DocumentViewPage(BasePage):
             return False
 
         try:
-            kind, payload = WebDriverWait(self.driver, timeout_seconds, poll_frequency=1).until(_done)
+            kind, payload = WebDriverWait(self.driver, timeout_seconds, poll_frequency=0.5).until(_done)
         except TimeoutException:
             return False, f"no answer from the AI within {timeout_seconds} seconds"
 
         if kind == "error":
             return False, f"AI chat error: {payload}"
         low = payload.lower()
-        if any(err in low for err in ("something went wrong", "unable to", "error occurred")):
-            return False, f"AI returned error message: {payload[:120]}"
+        bad_phrases = (
+            "something went wrong",
+            "unable to",
+            "error occurred",
+            "cannot read",
+            "can't read",
+            "no text found",
+            "could not extract",
+            "failed to process",
+            "no content",
+        )
+        if any(err in low for err in bad_phrases) or len(payload.strip()) < 5:
+            return False, f"AI returned non-substantive/error message: {payload[:140]}"
         return True, f"AI answered: {payload[:140]}"
