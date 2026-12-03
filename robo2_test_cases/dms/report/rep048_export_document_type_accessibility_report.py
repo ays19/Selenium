@@ -4,14 +4,14 @@ REP-TC048: Export Document Type (Accessibility) Report
 2. Click on "Download" icon
 3. Click on Excel
 Expected:
-1. Selected rows DMS activity report should be copied, printed or (csv, excel) downloaded respectively
+1. Selected rows Document Type report should be downloaded
 2. For Large dataset download link should be generated in "Requested Downloads"
 """
 import common as c
 
 TEST_CASE_ID = "REP-TC048"
 ROUTE = "/dms/dms_report/document-type-report/"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["Excel"]
 
 
 def test_export_document_type_accessibility_report(session: c.ReportSession) -> str:

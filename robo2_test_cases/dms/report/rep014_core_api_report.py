@@ -14,13 +14,14 @@ ROUTE = "/report/published-api-report/"
 def test_manager_core_api_report(session: c.ReportSession) -> str:
     session.login_as_role("core_report_manager")
     session.open_report(ROUTE)
+    rows_msg = session.verify_has_rows("Core API Report")
 
     if EXPECTED_API_TEXT:
         with session.step(f"Verify API log row '{EXPECTED_API_TEXT}' is visible"):
             session.report_page.assert_table_contains(EXPECTED_API_TEXT, "API log record")
-        return f"Core Report Manager accessed Core > API report page and verified '{EXPECTED_API_TEXT}'."
+        return f"{rows_msg} Verified '{EXPECTED_API_TEXT}'."
 
-    return session.verify_scope("accessible")
+    return rows_msg
 
 
 if __name__ == "__main__":

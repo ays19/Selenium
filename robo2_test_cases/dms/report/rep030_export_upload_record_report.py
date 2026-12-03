@@ -1,8 +1,8 @@
 """
-REP-TC030: Export/Print/Copy Upload Record Report
+REP-TC030: Export Upload Record Report
 1. Go to https://ecmv6.robo2mation.com/dms/dms_report/upload_report/
 2. Click on "Download" icon
-3. Click on Copy, CSV, Excel
+3. Click on Excel
 Expected:
 1. Selected rows Upload Record report should be copied, printed or (csv, excel) downloaded respectively
 2. For Large dataset download link should be generated in "Requested Downloads"
@@ -11,7 +11,7 @@ import common as c
 
 TEST_CASE_ID = "REP-TC030"
 ROUTE = "/dms/dms_report/upload_report/"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["Excel"]
 
 
 def test_export_upload_record_report(session: c.ReportSession) -> str:

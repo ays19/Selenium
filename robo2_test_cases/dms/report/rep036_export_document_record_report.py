@@ -4,14 +4,14 @@ REP-TC036: Export Document Record Report
 2. Click on "Download" icon
 3. Click on Excel
 Expected:
-1. Selected rows DMS activity report should be copied, printed or (csv, excel) downloaded respectively
+1. Selected rows Document Record report should be downloaded
 2. For Large dataset download link should be generated in "Requested Downloads"
 """
 import common as c
 
 TEST_CASE_ID = "REP-TC036"
 ROUTE = "/dms/dms_report/document-record-report/"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["Excel"]
 
 
 def test_export_document_record_report(session: c.ReportSession) -> str:

@@ -14,7 +14,7 @@ EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
 def test_export_core_activity_report(session: c.ReportSession) -> str:
     session.login_as_role("core_report_manager")
     session.open_report(ROUTE)
-    return session.export(EXPORT_ACTIONS)
+    return session.export(EXPORT_ACTIONS, optional_actions=["Print"])
 
 
 if __name__ == "__main__":

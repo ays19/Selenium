@@ -13,7 +13,7 @@ ROUTE = "/dms/dms_report/upload_report/"
 def test_filter_upload_record_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.verify_document_type_rows()
+    return session.verify_document_type_rows(verify_text=True)
 
 
 if __name__ == "__main__":

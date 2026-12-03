@@ -13,7 +13,7 @@ ROUTE = "/report/login_report/"
 def test_export_login_report(session: c.ReportSession) -> str:
     session.login_as_role("core_report_manager")
     session.open_report(ROUTE)
-    return session.export(["Copy", "CSV"])
+    return session.export(["Copy", "CSV"], optional_actions=["Print"])
 
 
 if __name__ == "__main__":

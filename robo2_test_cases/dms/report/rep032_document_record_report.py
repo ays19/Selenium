@@ -13,7 +13,8 @@ ROUTE = "/dms/dms_report/document-record-report/"
 def test_document_record_report_manager_scope(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.verify_document_type_rows()
+    session.select_document_type()
+    return session.verify_scope("all")
 
 
 if __name__ == "__main__":
