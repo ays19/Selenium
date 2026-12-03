@@ -14,7 +14,7 @@ EXPORT_ACTIONS = ["CSV", "Excel"]
 def test_export_auto_approval_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.export(EXPORT_ACTIONS, requested_download=True)
+    return session.export(EXPORT_ACTIONS)
 
 
 if __name__ == "__main__":

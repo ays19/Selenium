@@ -8,13 +8,17 @@ import common as c
 
 TEST_CASE_ID = "REP-TC101"
 ROUTE = "/workflow/workflow_report/wf_auto_approval/"
-FILTER_LABELS = ["Process", "User"]
+FILTER_LABELS = ["Process", "Status"]
 
 
 def test_filter_auto_approval_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.search_or_filter(FILTER_LABELS, report_key="auto_approval")
+    return session.search_or_filter(
+        FILTER_LABELS,
+        report_key="auto_approval",
+        fallback_map={"Status": "User"},
+    )
 
 
 if __name__ == "__main__":

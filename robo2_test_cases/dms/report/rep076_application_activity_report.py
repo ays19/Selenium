@@ -1,13 +1,13 @@
 """
 REP-TC076: Application Activity Report
-1. Go to https://ecmv6.robo2mation.com/report/login_report/
+1. Go to https://ecmv6.robo2mation.com/workflow/workflow_report/overall_monitor/
 2. Select a date range
 Expected: Only selected dates data should be shown
 """
 import common as c
 
 TEST_CASE_ID = "REP-TC076"
-ROUTE = "/report/login_report/"
+ROUTE = "/workflow/workflow_report/overall_monitor/"
 
 
 def test_date_range_application_activity_report(session: c.ReportSession) -> str:

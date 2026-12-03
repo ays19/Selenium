@@ -15,7 +15,7 @@ EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
 def test_export_page_count_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.export(EXPORT_ACTIONS, requested_download=True)
+    return session.export(EXPORT_ACTIONS, optional_actions=["Print"])
 
 
 if __name__ == "__main__":

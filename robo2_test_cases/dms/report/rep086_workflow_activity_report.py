@@ -14,7 +14,7 @@ EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
 def test_download_workflow_activity_frontend(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.export(EXPORT_ACTIONS, requested_download=False)
+    return session.export(EXPORT_ACTIONS, requested_download=False, mode="frontend")
 
 
 if __name__ == "__main__":

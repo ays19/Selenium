@@ -15,7 +15,7 @@ EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
 def test_download_custom_report_frontend(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_custom_report(ROUTE, report_name=REPORT_NAME)
-    return session.export(EXPORT_ACTIONS, requested_download=False)
+    return session.export(EXPORT_ACTIONS, requested_download=False, mode="frontend")
 
 
 if __name__ == "__main__":

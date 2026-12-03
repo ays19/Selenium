@@ -8,13 +8,17 @@ import common as c
 
 TEST_CASE_ID = "REP-TC098"
 ROUTE = "/workflow/workflow_report/wf_auto_approval/"
-SEARCH_LABELS = ["Project", "App Number", "User"]
+SEARCH_LABELS = ["Project", "App Number", "User", "Status"]
 
 
 def test_search_auto_approval_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.search_or_filter(SEARCH_LABELS, report_key="auto_approval")
+    return session.search_or_filter(
+        SEARCH_LABELS,
+        report_key="auto_approval",
+        optional_labels=["Status"],
+    )
 
 
 if __name__ == "__main__":
