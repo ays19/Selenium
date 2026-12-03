@@ -16,7 +16,7 @@ TEST_CASE_ID = "DMS-TC046"
 
 
 def search_watermark(session: c.DmsSession) -> tuple[bool, str]:
-    session.upload.prepare_upload("pdf")
+    session.upload.open_watermark_context()
     run_id = datetime.now().strftime("%H%M%S")
     wanted, other = f"AUTO_WM_A{run_id}", f"AUTO_WM_B{run_id}"
     for text in (wanted, other):

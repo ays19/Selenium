@@ -11,12 +11,14 @@ TEST_CASE_ID = "DMS-TC034"
 
 
 def delete_share(session: c.DmsSession) -> tuple[bool, str]:
+    main_tab = session.driver.current_window_handle
     info = session.upload_document("pdf", share="users")
     name = info["name"]
     shared_with = info["shared_with"]
 
     session.explorer.open_document(name)
     ok, msg = session.document.delete_shared_participant()
+    session.document.close_extra_tabs(main_tab)
     if not ok:
         return False, msg
     icons = session.explorer.explorer_doc_icons(info["doc_type"], name)

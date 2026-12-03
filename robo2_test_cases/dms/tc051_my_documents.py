@@ -15,9 +15,9 @@ def permitted_only(session: c.DmsSession) -> tuple[bool, str]:
     visible_type = os.getenv("OTHER_USER_VISIBLE_DOC_TYPE", "").strip()
     hidden_type = os.getenv("OTHER_USER_HIDDEN_DOC_TYPE", "").strip()
 
-    names = [n.lower() for n in session.as_other_user(session.explorer.load_explorer_tree_names)]
-    sees_visible = visible_type.lower() in names
-    sees_hidden = hidden_type.lower() in names
+    # Logged in directly as OTHER_USERNAME via initial_user="other" (saves 2 extra login/logout cycles)
+    sees_visible = session.explorer.explorer_has_tree_path(visible_type)
+    sees_hidden = session.explorer.explorer_has_tree_path(hidden_type)
     ok = sees_visible and not sees_hidden
     return ok, (
         f"General user sees '{visible_type}': {'yes' if sees_visible else 'NO'}. "
@@ -34,9 +34,10 @@ def main() -> None:
         SCENARIOS,
         doc=__doc__,
         need_other_user=True,
+        initial_user="other",
         required_env=[
-            ("OTHER_USER_VISIBLE_DOC_TYPE", "(a doc-type the second user can see)"),
-            ("OTHER_USER_HIDDEN_DOC_TYPE", "(a doc-type the second user can not see)"),
+            ("OTHER_USER_VISIBLE_DOC_TYPE", "(a doc-type or path the second user can see)"),
+            ("OTHER_USER_HIDDEN_DOC_TYPE", "(a doc-type or path the second user can not see)"),
         ],
     )
 

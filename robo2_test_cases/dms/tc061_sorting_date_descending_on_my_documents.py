@@ -15,12 +15,14 @@ TEST_CASE_ID = "DMS-TC061"
 
 def sorting(session: c.DmsSession) -> tuple[bool, str]:
     doc_type = os.getenv("EXPLORER_DOC_TYPE", "").strip()
+    # Switch away from default Date Descending first so re-selecting it proves the sort control works
     return session.explorer.verify_document_sorting(
         doc_type,
         order_label="Date (New to Old)",
         by="date",
         descending=True,
         label_desc="Date descending",
+        pre_switch_label="Date (Old to New)",
     )
 
 

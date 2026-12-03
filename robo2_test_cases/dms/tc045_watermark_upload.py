@@ -15,7 +15,7 @@ TEST_CASE_ID = "DMS-TC045"
 
 
 def upload_watermark(session: c.DmsSession) -> tuple[bool, str]:
-    session.upload.prepare_upload("pdf")
+    session.upload.open_watermark_context()
     sample = session.upload.find_sample_file("png")
     if not sample:
         raise c.SetupError(f"no .png sample file in {c.SAMPLE_DIR}")

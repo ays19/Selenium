@@ -18,9 +18,9 @@ def delete_document(session: c.DmsSession) -> tuple[bool, str]:
     if not ok:
         return False, message
 
-    if session.explorer.search_finds(name):
+    if session.explorer.search_finds(name, expect_present=False):
         return False, f"{message}. Deleted document is still found in quick search"
-    if session.explorer.explorer_has(info["doc_type"], name):
+    if session.explorer.explorer_has(info["doc_type"], name, expect_present=False):
         return False, f"{message}. Deleted document is still shown in explorer view"
     if not session.explorer.open_restore_page(name):
         return False, f"{message}. Deleted document '{name}' not listed on Restore page"

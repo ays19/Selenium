@@ -8,16 +8,27 @@ Categorization/Doc-Type Creation
 5. Click on "Save" button
 Category/doc-type should be created with proper confirmation message
 """
+from datetime import datetime
+
 import common as c
 
 TEST_CASE_ID = "DMS-TC067"
+
+
+def create_category(session: c.DmsSession) -> tuple[bool, str]:
+    name = datetime.now().strftime("AUTO_CAT_%H%M%S%f")[:19]
+    ok, msg = session.categorization.create_category(name, "category")
+    return ok, f"{msg} ({name})"
 
 
 def create_doc_type(session: c.DmsSession) -> tuple[bool, str]:
     return session.categorization.create_top_level_doc_type()
 
 
-SCENARIOS = [("Create doc-type", create_doc_type)]
+SCENARIOS = [
+    ("Create category", create_category),
+    ("Create doc-type", create_doc_type),
+]
 
 
 def main() -> None:

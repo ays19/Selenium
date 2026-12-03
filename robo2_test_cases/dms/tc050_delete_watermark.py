@@ -16,7 +16,7 @@ TEST_CASE_ID = "DMS-TC050"
 
 
 def delete_watermark(session: c.DmsSession) -> tuple[bool, str]:
-    session.upload.prepare_upload("pdf")
+    session.upload.open_watermark_context()
     text = datetime.now().strftime("AUTO_WM_%H%M%S")
     ok, message = session.upload.create_text_watermark(text)
     if not ok:

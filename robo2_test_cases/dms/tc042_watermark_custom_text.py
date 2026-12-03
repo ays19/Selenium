@@ -17,7 +17,7 @@ TEST_CASE_ID = "DMS-TC042"
 
 
 def custom_text(session: c.DmsSession) -> tuple[bool, str]:
-    session.upload.prepare_upload("pdf")
+    session.upload.open_watermark_context()
     text = datetime.now().strftime("AUTO_WM_%H%M%S")  # max 20 characters
     ok, message = session.upload.create_text_watermark(text)
     if not ok:

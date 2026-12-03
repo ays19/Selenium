@@ -15,7 +15,10 @@ TEST_CASE_ID = "DMS-TC069"
 
 
 def update_category(session: c.DmsSession) -> tuple[bool, str]:
-    category = os.getenv("CATEGORY_TO_UPDATE", "").strip()
+    # Prefer a disposable AUTO_* category so real QA data is never mutated; honor explicit env if provided
+    configured = os.getenv("CATEGORY_TO_UPDATE", "").strip()
+    disposable = not bool(configured)
+    category = configured if configured else session.categorization.new_category()
     new_name = category + "_UPD"
     if len(new_name) > 50:
         raise c.SetupError(f"'{new_name}' is longer than 50 characters, use a shorter category name")
@@ -23,6 +26,9 @@ def update_category(session: c.DmsSession) -> tuple[bool, str]:
     ok, message = session.categorization.rename_item(category, new_name)
     if not ok:
         return False, message
+
+    if disposable:
+        return True, f"{message} ({category} -> {new_name})"
 
     try:
         restored, note = session.categorization.rename_item(new_name, category)
@@ -41,7 +47,6 @@ def main() -> None:
         TEST_CASE_ID,
         SCENARIOS,
         doc=__doc__,
-        required_env=[("CATEGORY_TO_UPDATE", "(name of an existing top-level category)")],
     )
 
 

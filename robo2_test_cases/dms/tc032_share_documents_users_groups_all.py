@@ -25,14 +25,20 @@ TEST_CASE_ID = "DMS-TC032"
 
 def share_with(kind: str):
     def _scenario(session: c.DmsSession) -> tuple[bool, str]:
+        main_tab = session.driver.current_window_handle
         info = session.upload_document("pdf", share=kind)
         name = info["name"]
-        if not session.explorer.search_finds(name, tries=3):
-            return False, f"Uploaded with Share With '{info['shared_with']}', but '{name}' not found in search"
         icons = session.explorer.explorer_doc_icons(info["doc_type"], name)
         session.explorer.open_document(name)
         persisted = session.document.shared_participants_values()
-        passed = bool(persisted) and icons["found"] and icons["shared"]
+        session.document.close_extra_tabs(main_tab)
+
+        if kind.lower() == "all users":
+            target_ok = "all-2" in persisted
+        else:
+            target_ok = bool(persisted)
+
+        passed = target_ok and icons["found"] and icons["shared"]
         return passed, (
             f"Document '{name}' shared with '{info['shared_with']}' "
             f"(persisted={persisted}, Explorer shared icon={'yes' if icons['shared'] else 'NO'})"

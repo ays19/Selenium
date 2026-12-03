@@ -31,7 +31,7 @@ def non_ocr_doc_has_no_icon(session: c.DmsSession) -> tuple[bool, str]:
 def ocr_uploaded_file(ext: str):
     def _scenario(session: c.DmsSession) -> tuple[bool, str]:
         doc_type = os.getenv("OCR_DOC_TYPE", "").strip()
-        ocr_timeout = int(os.getenv("OCR_TIMEOUT", "65"))
+        ocr_timeout = c.cfg.env_int("OCR_TIMEOUT", 65)
         info = session.upload_document(ext, doc_type=doc_type)
         ok, status_msg = session.open_and_wait_for_ocr(info["name"], timeout_seconds=ocr_timeout)
         if not ok:
