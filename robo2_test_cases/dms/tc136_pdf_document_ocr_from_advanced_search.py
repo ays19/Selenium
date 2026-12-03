@@ -20,7 +20,8 @@ TEST_CASE_ID = "DMS-TC136"
 def ocr_advanced_search(session: c.DmsSession) -> tuple[bool, str]:
     doc_type = os.getenv("OCR_DOC_TYPE", "").strip()
     search_text = os.getenv("OCR_SEARCH_TEXT", "").strip()
-    ocr_timeout = int(os.getenv("OCR_TIMEOUT", "65"))
+    ocr_timeout = c.cfg.env_int("OCR_TIMEOUT", 65)
+    index_timeout = c.cfg.env_int("OCR_INDEX_TIMEOUT", 90)
 
     info = session.upload_document("pdf", doc_type=doc_type)
     name = info["name"]
@@ -28,14 +29,24 @@ def ocr_advanced_search(session: c.DmsSession) -> tuple[bool, str]:
     if not ok:
         return False, f"{status_msg} for document '{name}'"
 
-    with session.step("Wait 65s for server OCR search index update"):
-        time.sleep(65)
-
-    session.explorer.open()
-    session.explorer.advanced_search(
-        None, match_all=True, doc_type=info["doc_type"], extra=[("content search", search_text)]
-    )
-    pos_found = bool(session.explorer.find_in_search_result_pages([name], max_pages=20))
+    # Poll Advanced Search until the OCR search index includes the document (exits immediately once indexed)
+    pos_found = False
+    started = time.time()
+    deadline = started + index_timeout
+    with session.step(f"Poll OCR Advanced Search index (up to {index_timeout}s)"):
+        while time.time() < deadline:
+            session.explorer.open()
+            session.explorer.advanced_search(
+                None, match_all=True, doc_type=info["doc_type"], extra=[("content search", search_text)]
+            )
+            if session.explorer.find_in_search_result_pages([name], max_pages=20):
+                pos_found = True
+                break
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(8.0, remaining))
+    index_elapsed = time.time() - started
 
     neg_query = "ZZZ_NO_MATCH_99999"
     session.explorer.open()
@@ -46,7 +57,8 @@ def ocr_advanced_search(session: c.DmsSession) -> tuple[bool, str]:
 
     passed = pos_found and not neg_found
     return passed, (
-        f"Content search '{search_text}' found='{pos_found}', negative '{neg_query}' found='{neg_found}' ({status_msg})"
+        f"Content search '{search_text}' found='{pos_found}' (indexed in {index_elapsed:.1f}s), "
+        f"negative '{neg_query}' found='{neg_found}' ({status_msg})"
     )
 
 

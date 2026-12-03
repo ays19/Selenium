@@ -19,7 +19,6 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
     if len(first["values"]) < 2 or len(second["values"]) < 2:
         raise c.SetupError(f"Doc type '{first['doc_type']}' needs >= 2 text metadata fields (got {first['values']})")
 
-    pos_name = session.explorer.build_cross_search_criteria(first, first)
     session.explorer.open()
     session.explorer.advanced_search(
         None, match_all=True, doc_type=first["doc_type"], extra=first["values"][:2]

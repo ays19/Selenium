@@ -31,16 +31,24 @@ def bulk_upload(session: c.DmsSession) -> tuple[bool, str]:
     date_fmt = session.bulk_upload.system_date_format()
 
     run_id = datetime.now().strftime("%H%M%S")
-    files = [prepare_sized_file(session, ext, min_mb=1.1) for ext in ("pdf", "ppt", "txt")]
+    # Prefer native >=1MB .mp4 + safely pad .pdf/.txt instead of padding binary .ppt
+    media_ext = "mp4" if session.upload.find_sample_file("mp4") else "ppt"
+    files = [prepare_sized_file(session, ext, min_mb=1.0) for ext in ("pdf", media_ext, "txt")]
     used_unique = {k: set(str(v) for v in vals if v is not None) for k, vals in unique_vals.items()}
     rows = [
         session.bulk_upload.build_valid_csv_row(header, idx, path, run_id, meta_fields, used_unique, date_fmt)
         for idx, path in enumerate(files)
     ]
-    doc_names = [row[0] for row in rows]
+    doc_name_idx = next(
+        (i for i, col in enumerate(header) if col.strip().lower() == "document_name"),
+        0,
+    )
+    doc_names = [row[doc_name_idx] for row in rows]
 
-    csv_path = session.bulk_upload.write_csv(os.path.join(c.DOWNLOAD_DIR, "AUTO_bulk.csv"), header, rows)
-    ok, message = session.bulk_upload.bulk_submit(doc_type, csv_path, files)
+    csv_path = os.path.join(str(c.cfg.active_download_dir()), f"AUTO_bulk_large_{run_id}.csv")
+    session.upload._local_temp_files.append(csv_path)
+    session.bulk_upload.write_csv(csv_path, header, rows)
+    ok, message = session.bulk_upload.bulk_submit(doc_type, csv_path, files, skip_pick=True)
     if not ok:
         return False, message
 

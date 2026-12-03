@@ -14,14 +14,19 @@ TEST_CASE_ID = "DMS-TC124"
 
 
 def include_archive(session: c.DmsSession) -> tuple[bool, str]:
+    main_tab = session.driver.current_window_handle
     info = session.new_document()
     name = info["name"]
     ok, message = session.document.archive()
+    session.document.close_extra_tabs(main_tab)
     if not ok:
         raise c.SetupError(f"could not archive the test document ({message})")
 
-    without = session.explorer.advanced_finds(name, doc_type=info["doc_type"])
-    with_archive = session.explorer.advanced_finds(name, doc_type=info["doc_type"], include_archive=True)
+    extra = info["values"][:1] if info.get("values") else None
+    without = session.explorer.advanced_finds(name, doc_type=info["doc_type"], extra=extra)
+    with_archive = session.explorer.advanced_finds(
+        name, doc_type=info["doc_type"], extra=extra, include_archive=True
+    )
     ok = with_archive and not without
     return ok, (
         f"Archived document: found with Include Archive {'yes' if with_archive else 'NO'}, "

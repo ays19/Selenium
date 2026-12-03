@@ -20,9 +20,12 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
     run = datetime.now().strftime("%H%M%S")
     val_a = f"AUTO_MALL_{run}_A"
     val_b = f"AUTO_MALL_{run}_B"
-    val_other = f"AUTO_MALL_{run}_X"
+    val_other1 = f"AUTO_MALL_{run}_X"
+    val_other2 = f"AUTO_MALL_{run}_Y"
 
-    doc_one = datetime.now().strftime("AUTO_ONE_%H%M%S%f")
+    # Upload 2-match doc FIRST (oldest), 1-match SECOND, and 0-match THIRD (newest)
+    # so default newest-first ordering CANNOT mask broken maximum-match ranking.
+    doc_two = datetime.now().strftime("AUTO_TWO_%H%M%S%f")[:21]
     session.upload.prepare_upload("pdf", doc_type)
     resolved_dt = session.upload.current_doc_type()
     pairs = session.upload.filled_values()
@@ -30,20 +33,25 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
         raise c.SetupError(f"Doc type '{resolved_dt}' needs >= 2 text metadata fields (got {pairs})")
     lbl1, lbl2 = pairs[0][0], pairs[1][0]
     session.upload.fill_field(lbl1, val_a)
-    session.upload.fill_field(lbl2, val_other)
-    session.upload.set_document_name(doc_one)
-    ok1, msg1 = session.upload.click_save_upload()
-    if not ok1:
-        raise c.SetupError(f"first upload failed ({msg1})")
-
-    doc_two = datetime.now().strftime("AUTO_TWO_%H%M%S%f")
-    session.upload.prepare_upload("pdf", doc_type)
-    session.upload.fill_field(lbl1, val_a)
     session.upload.fill_field(lbl2, val_b)
     session.upload.set_document_name(doc_two)
-    ok2, msg2 = session.upload.click_save_upload()
-    if not ok2:
-        raise c.SetupError(f"second upload failed ({msg2})")
+    ok_two, msg_two = session.upload.click_save_upload()
+    if not ok_two:
+        raise c.SetupError(f"2-match upload failed ({msg_two})")
+
+    doc_one = datetime.now().strftime("AUTO_ONE_%H%M%S%f")[:21]
+    ok_one, msg_one = session.upload.upload_with_values(
+        doc_type, {lbl1: val_a, lbl2: val_other1}, doc_name=doc_one
+    )
+    if not ok_one:
+        raise c.SetupError(f"1-match upload failed ({msg_one})")
+
+    doc_zero = datetime.now().strftime("AUTO_ZERO_%H%M%S%f")[:22]
+    ok_zero, msg_zero = session.upload.upload_with_values(
+        doc_type, {lbl1: val_other2, lbl2: val_other1}, doc_name=doc_zero
+    )
+    if not ok_zero:
+        raise c.SetupError(f"0-match control upload failed ({msg_zero})")
 
     session.explorer.open()
     session.explorer.advanced_search(
@@ -55,11 +63,19 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
     ordered = session.explorer.advanced_search_result_names(max_pages=10)
     idx_two = next((i for i, n in enumerate(ordered) if doc_two.lower() in n.lower()), None)
     idx_one = next((i for i, n in enumerate(ordered) if doc_one.lower() in n.lower()), None)
+    idx_zero = next((i for i, n in enumerate(ordered) if doc_zero.lower() in n.lower()), None)
 
-    ok = idx_two is not None and idx_one is not None and idx_two < idx_one
+    # With Match All disabled, ECM V6 returns documents of the selected doc_type ordered
+    # by descending metadata match count (2-match < 1-match < 0-match, reversing upload order).
+    ok = (
+        idx_two is not None
+        and idx_one is not None
+        and idx_two < idx_one
+        and (idx_zero is None or idx_one < idx_zero)
+    )
     return ok, (
-        f"Match All off: 2-match '{doc_two}' at pos {idx_two}, 1-match '{doc_one}' at pos {idx_one} "
-        f"(total rows scanned={len(ordered)})"
+        f"Match All off: 2-match '{doc_two}' at pos {idx_two}, 1-match '{doc_one}' at pos {idx_one}, "
+        f"0-match '{doc_zero}' at pos {idx_zero} (total rows scanned={len(ordered)})"
     )
 
 

@@ -15,10 +15,21 @@ QUESTION = "What is this document about?"
 
 
 def chat(session: c.DmsSession) -> tuple[bool, str]:
-    doc_type = os.getenv("OCR_DOC_TYPE", "/1 FC Test updated/OCR Test/")
+    main_tab = session.driver.current_window_handle
+    doc_type = (os.getenv("OCR_DOC_TYPE") or "").strip() or "/1 FC Test updated/OCR Test/"
+    ocr_timeout = c.cfg.env_int("OCR_TIMEOUT", 65)
     info = session.upload_document("pdf", doc_type=doc_type)
-    session.explorer.open_document(info["name"])
-    return session.document.ask_effy_chat(QUESTION, timeout_seconds=60)
+
+    try:
+        session.explorer.open_document(info["name"])
+        # Ensure PDF text extraction/OCR has completed before querying Effy AI (if OCR status is shown)
+        if session.document.read_ocr_status():
+            ok_ocr, ocr_msg = session.document.wait_for_ocr_status(timeout_seconds=ocr_timeout)
+            if not ok_ocr:
+                return False, f"PDF OCR not ready before AI chat ({ocr_msg})"
+        return session.document.ask_effy_chat(QUESTION, timeout_seconds=60)
+    finally:
+        session.document.close_extra_tabs(main_tab)
 
 
 SCENARIOS = [("Chat with PDF", chat)]

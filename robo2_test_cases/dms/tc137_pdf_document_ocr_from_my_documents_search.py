@@ -20,7 +20,8 @@ TEST_CASE_ID = "DMS-TC137"
 def ocr_explorer_search(session: c.DmsSession) -> tuple[bool, str]:
     doc_type = os.getenv("OCR_DOC_TYPE", "").strip()
     search_text = os.getenv("OCR_SEARCH_TEXT", "").strip()
-    ocr_timeout = int(os.getenv("OCR_TIMEOUT", "65"))
+    ocr_timeout = c.cfg.env_int("OCR_TIMEOUT", 65)
+    index_timeout = c.cfg.env_int("OCR_INDEX_TIMEOUT", 90)
 
     info = session.upload_document("pdf", doc_type=doc_type)
     name = info["name"]
@@ -28,17 +29,35 @@ def ocr_explorer_search(session: c.DmsSession) -> tuple[bool, str]:
     if not ok:
         return False, f"{status_msg} for document '{name}'"
 
-    with session.step("Wait 65s for server OCR search index update"):
-        time.sleep(65)
+    # Poll Explorer Content Search until the OCR search index includes the document
+    pos_found = False
+    pos_rows: list[str] = []
+    started = time.time()
+    deadline = started + index_timeout
+    first_try = True
+    with session.step(f"Poll OCR Explorer Content Search index (up to {index_timeout}s)"):
+        while time.time() < deadline:
+            pos_found, pos_rows = session.explorer.explorer_content_search(
+                info["doc_type"], search_text, name, reuse_current_node=(not first_try)
+            )
+            first_try = False
+            if pos_found:
+                break
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(8.0, remaining))
+    index_elapsed = time.time() - started
 
-    pos_found, pos_rows = session.explorer.explorer_content_search(info["doc_type"], search_text, name)
     neg_query = "ZZZ_NO_MATCH_99999"
-    neg_found, _ = session.explorer.explorer_content_search(info["doc_type"], neg_query, name)
+    neg_found, _ = session.explorer.explorer_content_search(
+        info["doc_type"], neg_query, name, reuse_current_node=True
+    )
 
     passed = pos_found and not neg_found
     return passed, (
-        f"Explorer content search '{search_text}' found='{pos_found}' ({len(pos_rows)} row(s)), "
-        f"negative '{neg_query}' found='{neg_found}' ({status_msg})"
+        f"Explorer content search '{search_text}' found='{pos_found}' ({len(pos_rows)} row(s), "
+        f"indexed in {index_elapsed:.1f}s), negative '{neg_query}' found='{neg_found}' ({status_msg})"
     )
 
 
