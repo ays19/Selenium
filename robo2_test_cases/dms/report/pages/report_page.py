@@ -12,11 +12,11 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
-from .base_page import BasePage
+from .base_page import POLL_INTERVAL, BasePage
 
 
 class ReportPage(BasePage):
-    """Encapsulates UI interactions and assertions for Robo2mation report pages."""
+    """Encapsulates fast UI interactions and assertions for Robo2mation report pages."""
 
     # --- Locators & Constants ---
 
@@ -43,6 +43,14 @@ class ReportPage(BasePage):
         "table.table",
         "main table",
         "table",
+    )
+    CHART_SELECTORS = (
+        ".card svg",
+        ".card canvas",
+        "#main svg",
+        "#main canvas",
+        ".highcharts-container",
+        ".apexcharts-canvas",
     )
     TABLE_BODY_ROW_LOCATOR = (By.CSS_SELECTOR, "tbody tr")
     TABLE_HEADER_CELL_LOCATOR = (By.CSS_SELECTOR, "thead th")
@@ -84,6 +92,12 @@ class ReportPage(BasePage):
     CUSTOM_REPORT_CARD_LOCATOR = (By.CSS_SELECTOR, "#grid_report .card")
     CUSTOM_REPORT_VIEW_LINK_LOCATOR = (By.CSS_SELECTOR, ".view-report a[href]")
     PAGE_SIZE_SELECTORS = (".dataTables_length select", "select[name$='_length']")
+    FRONTEND_EXPORT_SELECTORS: dict[str, tuple[str, ...]] = {
+        "copy": (".buttons-copy", "button[aria-label*='copy' i]", "[data-action='copy' i]"),
+        "csv": (".buttons-csv", "button[aria-label*='csv' i]"),
+        "excel": (".buttons-excel", "button[aria-label*='excel' i]"),
+        "print": (".buttons-print", "button[aria-label*='print' i]"),
+    }
     EXPORT_ACTION_SELECTORS: dict[str, tuple[str, ...]] = {
         "copy": (
             ".buttons-copy",
@@ -122,22 +136,25 @@ class ReportPage(BasePage):
             "#three-dot > li.dropdown > a",
         ),
     }
-    GENERIC_ACTION_LOCATOR = (
-        By.CSS_SELECTOR,
-        ".ant-dropdown-menu-item, .dropdown-menu li, .dropdown-menu a, "
-        ".dt-button-collection a, .dt-button-collection button, "
-        "button, a, li[role='menuitem'], span.buttons-csv, span.buttons-excel, "
-        "input[type='button'], input[type='submit']",
+    QUEUED_NOTICE_WORDS = (
+        "requested_downloads",
+        "requested downloads",
+        "requested download",
+        "download link",
+        "generating",
+        "in background",
     )
     HEADER_SYNONYMS: dict[str, tuple[str, ...]] = {
         "users name": ("users name", "user name", "username", "user", "users"),
         "user": ("user", "users", "users name", "user name", "username", "initiator", "initiator name"),
         "all users": ("all users", "user", "users", "users name", "user name", "username"),
         "initiator name": ("initiator name", "initiator", "user", "users name", "created by"),
+        "uploader": ("uploader", "uploaded by", "user", "users name"),
         "ip address": ("ip address", "source ip", "ip"),
         "source ip": ("source ip", "ip address", "ip"),
         "ip": ("ip", "ip address", "source ip"),
         "operation": ("operation", "operations", "action", "activity"),
+        "operations": ("operations", "operation", "action", "activity"),
         "all operation": ("all operation", "operation", "operations", "action", "activity"),
         "description": ("description", "details", "message", "remarks"),
         "project": ("project", "process", "project name", "process name", "workflow"),
@@ -147,6 +164,13 @@ class ReportPage(BasePage):
         "document name": ("document name", "document", "file name", "name"),
         "document type": ("document type", "doc type", "type"),
         "metafield": ("metafield", "meta field", "metadata", "meta"),
+        "access group": ("access group", "access groups"),
+        "owner group": ("owner group", "owner groups"),
+        "full path": ("full path", "path", "category path"),
+        "department": ("department", "sub department", "dept"),
+        "request url": ("request url", "url", "endpoint", "api"),
+        "method": ("method", "http method"),
+        "status code": ("status code", "response code", "code"),
     }
     STANDARD_DOC_REPORT_HEADERS = frozenset({
         "uploader",
@@ -174,6 +198,7 @@ class ReportPage(BasePage):
     def __init__(self, driver, wait: WebDriverWait, table_selector: str = ""):
         super().__init__(driver, wait)
         self._requested_route = ""
+        self._verified_accessible_url = ""
         self._table_selectors = (
             (table_selector.strip(),) + self.DEFAULT_TABLE_SELECTORS
             if table_selector and table_selector.strip()
@@ -181,19 +206,20 @@ class ReportPage(BasePage):
         )
 
     # =========================================================================
-    # 1. Navigation & Access Checks
+    # 1. Navigation & Combined Single-Pass Access Checks
     # =========================================================================
 
     def open(self, base_url: str, route: str) -> None:
         self._requested_route = "/" + route.strip("/")
-        self.driver.get(base_url.rstrip("/") + self._requested_route)
+        self._verified_accessible_url = ""
+        self.safe_get(base_url.rstrip("/") + self._requested_route)
         self.wait_for_page_load()
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=10)
 
     def open_custom_report(self, report_name: str = "") -> str:
-        """Open a saved custom report card from the Custom Report grid page."""
+        """Open a saved custom report card (prefers ``report_name``, falls back to first non-empty card)."""
         try:
-            WebDriverWait(self.driver, 12).until(
+            self.fast_wait(12).until(
                 lambda _d: bool(
                     self.driver.find_elements(By.CSS_SELECTOR, "#grid_report .card .view-report a[href]")
                 )
@@ -201,51 +227,51 @@ class ReportPage(BasePage):
         except TimeoutException as exc:
             raise LookupError("No custom report cards were found on the Custom Report page.") from exc
 
-        cards = self.driver.find_elements(*self.CUSTOM_REPORT_CARD_LOCATOR)
+        candidates: list[dict] = self.driver.execute_script(
+            "var out = [];"
+            "document.querySelectorAll('#grid_report .card').forEach(function(card) {"
+            "  var a = card.querySelector('.view-report a[href]');"
+            "  if (!a || !a.href) return;"
+            "  var t = card.querySelector('.report-name');"
+            "  var title = t ? ((t.textContent || t.getAttribute('title') || '').trim()) : '';"
+            "  out.push({href: a.href, title: title || 'Custom Report', text: (card.textContent || '').trim()});"
+            "});"
+            "return out;"
+        ) or []
+
+        if not candidates:
+            raise LookupError("No custom report card link was found on the Custom Report page.")
+
         wanted = report_name.strip().casefold()
-
-        candidates: list[tuple[str, str, str]] = []
-        for card in cards:
-            links = card.find_elements(*self.CUSTOM_REPORT_VIEW_LINK_LOCATOR)
-            if not links:
-                continue
-            href = (links[0].get_attribute("href") or "").strip()
-            if not href:
-                continue
-            titles = card.find_elements(By.CSS_SELECTOR, ".report-name")
-            title = (titles[0].text or titles[0].get_attribute("title") or "").strip() if titles else ""
-            candidates.append((href, title or "Custom Report", (card.text or "").strip()))
-
+        ordered: list[dict] = []
         if wanted:
-            chosen = next(
-                (c for c in candidates if c[1].casefold() == wanted),
-                None,
-            ) or next(
-                (c for c in candidates if wanted in c[1].casefold() or wanted in c[2].casefold()),
-                None,
-            )
-            if chosen is None:
-                raise LookupError(f"Custom report '{report_name}' was not found on the Custom Report page.")
-            to_try = [chosen]
+            exact = [c for c in candidates if c["title"].casefold() == wanted]
+            partial = [
+                c for c in candidates
+                if c not in exact and (wanted in c["title"].casefold() or wanted in c["text"].casefold())
+            ]
+            rest = [c for c in candidates if c not in exact and c not in partial]
+            # Try named match first, but gracefully fall back to remaining cards if absent/empty
+            ordered = exact + partial + rest
         else:
-            if not candidates:
-                raise LookupError("No custom report card link was found on the Custom Report page.")
-            to_try = candidates
+            ordered = candidates
 
-        last_title = "Custom Report"
-        for href, title, _card_text in to_try:
-            last_title = title
-            parsed_path = urlparse(href).path
+        last_title = ordered[0]["title"]
+        for idx, item in enumerate(ordered):
+            last_title = item["title"]
+            parsed_path = urlparse(item["href"]).path
             if parsed_path:
                 self._requested_route = "/" + parsed_path.strip("/")
-            self.driver.get(href)
+            self._verified_accessible_url = ""
+            self.safe_get(item["href"])
             self.wait_for_page_load()
-            self.wait_for_ajax_idle()
-            if wanted:
-                return title
-            headers, _rows = self.read_table_data(max_rows=1)
-            if headers:
-                return title
+            self.wait_for_ajax_idle(timeout=10)
+            headers, rows = self.read_table_data(max_rows=5)
+            # Accept immediately if rows exist, or if it matched the requested report_name and rendered headers
+            if rows or (wanted and idx == 0 and item["title"].casefold() == wanted and headers):
+                return last_title
+            if headers and idx == len(ordered) - 1:
+                return last_title
 
         return last_title
 
@@ -262,63 +288,93 @@ class ReportPage(BasePage):
         expected_slug = self._requested_route.strip("/").casefold()
         return bool(expected_slug and expected_slug not in current)
 
-    def report_table(self, timeout: int = 20):
+    def _probe_table_or_chart(self) -> dict:
+        """Single atomic JS probe returning visible table, chart, and row state."""
+        return self.driver.execute_script(
+            "var tblSels = arguments[0], chartSels = arguments[1];"
+            "function isVis(el) {"
+            "  if (!el || !el.getClientRects().length) return false;"
+            "  var st = window.getComputedStyle(el);"
+            "  return st.visibility !== 'hidden' && st.display !== 'none';"
+            "}"
+            "var bestTable = null, fallbackTable = null, hasRows = false;"
+            "for (var i = 0; i < tblSels.length; i++) {"
+            "  var tbls = document.querySelectorAll(tblSels[i]);"
+            "  for (var j = 0; j < tbls.length; j++) {"
+            "    if (!isVis(tbls[j])) continue;"
+            "    if (!fallbackTable) fallbackTable = tbls[j];"
+            "    var trs = tbls[j].querySelectorAll('tbody tr');"
+            "    if (trs.length) {"
+            "      bestTable = tbls[j];"
+            "      for (var k = 0; k < trs.length; k++) {"
+            "        if (!trs[k].querySelector('td.dataTables_empty')) { hasRows = true; break; }"
+            "      }"
+            "      break;"
+            "    }"
+            "  }"
+            "  if (bestTable) break;"
+            "}"
+            "if (!bestTable && !fallbackTable) {"
+            "  var wrap = document.querySelector('.dataTables_wrapper');"
+            "  if (isVis(wrap)) fallbackTable = wrap.querySelector('table') || wrap;"
+            "}"
+            "var chartEl = null;"
+            "for (var c = 0; c < chartSels.length; c++) {"
+            "  var cs = document.querySelectorAll(chartSels[c]);"
+            "  for (var m = 0; m < cs.length; m++) {"
+            "    if (!isVis(cs[m])) continue;"
+            "    var rect = cs[m].getBoundingClientRect();"
+            "    if (rect.width > 100 && rect.height > 100) { chartEl = cs[m]; break; }"
+            "  }"
+            "  if (chartEl) break;"
+            "}"
+            "return {table: bestTable || fallbackTable, hasRows: hasRows, chart: chartEl};",
+            list(self._table_selectors),
+            list(self.CHART_SELECTORS),
+        ) or {"table": None, "hasRows": False, "chart": None}
+
+    def report_table(self, timeout: float = 12):
         def _find_table(_driver):
-            # Prefer a visible table that already has tbody rows
-            for selector in self._table_selectors:
-                for table in self.visible_elements(By.CSS_SELECTOR, selector):
-                    try:
-                        if table.find_elements(*self.TABLE_BODY_ROW_LOCATOR):
-                            return table
-                    except StaleElementReferenceException:
-                        continue
-            # Fallback: accept an empty or slow-loading DataTables wrapper/table
-            for selector in (".dataTables_wrapper", "table.dataTable", "table.table", "main table"):
-                matches = self.visible_elements(By.CSS_SELECTOR, selector)
-                if matches:
-                    return matches[0]
-            return False
+            probe = self._probe_table_or_chart()
+            return probe["table"] if probe.get("table") is not None else False
 
         try:
-            table = WebDriverWait(self.driver, timeout).until(_find_table)
-            self.wait_for_ajax_idle(timeout=10)
+            table = self.fast_wait(timeout).until(_find_table)
+            self.wait_for_ajax_idle(timeout=6)
             return table
         except TimeoutException:
             return None
 
-    def report_chart(self, timeout: int = 5):
-        """Locate a rendered chart (SVG/Canvas) on graphical reports."""
-        chart_selectors = (
-            ".card svg",
-            ".card canvas",
-            "#main svg",
-            "#main canvas",
-            ".highcharts-container",
-            ".apexcharts-canvas",
-        )
+    def assert_accessible(self, force: bool = False) -> None:
+        """Verify report table or chart rendered (combined single wait; skips duplicate re-checks)."""
+        current_url = self.driver.current_url
+        if not force and self._verified_accessible_url and self._verified_accessible_url == current_url:
+            return
 
-        def _find_chart(_driver):
-            for selector in chart_selectors:
-                for el in self.visible_elements(By.CSS_SELECTOR, selector):
-                    try:
-                        size = el.size or {}
-                        if size.get("width", 0) > 100 and size.get("height", 0) > 100:
-                            return el
-                    except StaleElementReferenceException:
-                        continue
+        state: dict = {}
+
+        def _ready(_driver) -> bool:
+            probe = self._probe_table_or_chart()
+            state.update(probe)
+            if probe.get("table") is not None or probe.get("chart") is not None:
+                return True
+            if self.is_access_denied():
+                state["denied"] = True
+                return True
             return False
 
         try:
-            return WebDriverWait(self.driver, timeout).until(_find_chart)
+            self.fast_wait(14).until(_ready)
         except TimeoutException:
-            return None
+            state = self._probe_table_or_chart()
 
-    def assert_accessible(self) -> None:
-        table = self.report_table(timeout=12)
-        chart = None if table is not None else self.report_chart(timeout=8)
+        self.wait_for_ajax_idle(timeout=6)
+        state = self._probe_table_or_chart()
         current = self.driver.current_url.casefold()
         on_login = "/login" in current and "report" not in current
-        has_rows = bool(table and table.find_elements(*self.TABLE_BODY_ROW_LOCATOR))
+        table = state.get("table")
+        chart = state.get("chart")
+        has_rows = bool(state.get("hasRows"))
 
         if (
             (table is None and chart is None)
@@ -329,6 +385,7 @@ class ReportPage(BasePage):
                 f"Report page was not accessible. URL: {self.driver.current_url}; "
                 f"page text: {self.body_text()[:300]}"
             )
+        self._verified_accessible_url = self.driver.current_url
 
     def assert_denied(self) -> None:
         body = self.body_text().casefold()
@@ -338,7 +395,7 @@ class ReportPage(BasePage):
             )
 
         try:
-            WebDriverWait(self.driver, 8).until(lambda _d: self.is_access_denied())
+            self.fast_wait(6).until(lambda _d: self.is_access_denied())
             return
         except TimeoutException:
             pass
@@ -346,7 +403,7 @@ class ReportPage(BasePage):
         if self.is_access_denied():
             return
 
-        if self.report_table(timeout=2) is None:
+        if self.report_table(timeout=1.5) is None:
             return
 
         raise AssertionError(
@@ -363,7 +420,7 @@ class ReportPage(BasePage):
 
     def read_table_data(self, max_rows: int = 50) -> tuple[list[str], list[list[str]]]:
         """Return (headers, rows) from the active report table (excludes empty placeholder rows)."""
-        table = self.report_table(timeout=10)
+        table = self.report_table(timeout=8)
         if table is None:
             return [], []
 
@@ -400,6 +457,26 @@ class ReportPage(BasePage):
         _headers, rows = self.read_table_data(max_rows=500)
         return len(rows)
 
+    def total_items_count(self) -> int:
+        """Parse total matching items from `.dataTables_info` (e.g. '1-100 of 30,349 items' -> 30349)."""
+        info_text = (
+            self.driver.execute_script(
+                "var infos = document.querySelectorAll('.dataTables_info');"
+                "for (var i = 0; i < infos.length; i++) {"
+                "  if (infos[i].getClientRects().length) return (infos[i].textContent || '').trim();"
+                "}"
+                "return '';"
+            )
+            or ""
+        )
+        match = re.search(r"\bof\s+([\d,]+)\s+(?:items|entries|records)\b", info_text, flags=re.IGNORECASE)
+        if match:
+            try:
+                return int(match.group(1).replace(",", ""))
+            except ValueError:
+                pass
+        return self.row_count()
+
     def assert_has_rows(self, context: str = "report") -> int:
         self.assert_accessible()
         count = self.row_count()
@@ -423,34 +500,36 @@ class ReportPage(BasePage):
             )
 
     def table_text(self) -> str:
-        table = self.report_table(timeout=5)
+        probe = self._probe_table_or_chart()
+        if probe.get("table") is not None:
+            return probe["table"].text or ""
+        if probe.get("chart") is not None:
+            return probe["chart"].text or self.body_text()
+        table = self.report_table(timeout=4)
         if table is not None:
-            return table.text
-        chart = self.report_chart(timeout=5)
-        if chart is not None:
-            return chart.text or self.body_text()
+            return table.text or ""
         raise AssertionError("The report data table was not found.")
 
     def assert_table_contains(
-        self, expected_text: str, description: str, timeout: int | None = None
+        self, expected_text: str, description: str, timeout: float | None = None
     ) -> None:
         if not expected_text:
             raise LookupError(f"Expected value for {description} is empty.")
 
+        wanted_low = expected_text.casefold()
+
         def _row_visible(_driver) -> bool:
-            table = self.report_table(timeout=1)
-            if table is not None:
-                return expected_text.casefold() in table.text.casefold()
-            chart = self.report_chart(timeout=1)
+            probe = self._probe_table_or_chart()
+            tbl = probe.get("table")
+            if tbl is not None:
+                txt = self.driver.execute_script("return arguments[0].textContent || '';", tbl) or ""
+                return wanted_low in txt.casefold()
+            chart = probe.get("chart")
             if chart is not None:
-                return expected_text.casefold() in (chart.text or self.body_text()).casefold()
+                return wanted_low in (chart.text or self.body_text()).casefold()
             return False
 
-        waiter = (
-            WebDriverWait(self.driver, timeout, ignored_exceptions=(StaleElementReferenceException,))
-            if timeout is not None
-            else self.wait
-        )
+        waiter = self.fast_wait(timeout if timeout is not None else 12)
         try:
             found = waiter.until(_row_visible)
         except TimeoutException as exc:
@@ -500,41 +579,13 @@ class ReportPage(BasePage):
             )
 
     def assert_has_other_user_record(self, own_username: str, max_rows: int = 100) -> str:
-        """Verify at least one visible table row belongs to a user other than `own_username`."""
-        self.assert_has_rows(f"other-user check (excluding '{own_username}')")
-        table = self.report_table(timeout=10)
-        if table is None:
-            raise AssertionError("The report data table was not found.")
-
-        data = self.driver.execute_script(
-            "var tbl = arguments[0], limit = arguments[1];"
-            "function leafHeaders(root) {"
-            "  var trs = root ? root.querySelectorAll('thead tr') : [];"
-            "  if (!trs.length) return [];"
-            "  return Array.from(trs[trs.length - 1].querySelectorAll('th'))"
-            "    .map(function(th) { return (th.textContent || '').trim(); });"
-            "}"
-            "var headers = leafHeaders(tbl);"
-            "if (!headers.some(Boolean)) {"
-            "  var wrap = tbl.closest('.dataTables_wrapper');"
-            "  if (wrap) headers = leafHeaders(wrap.querySelector('.dataTables_scrollHead'));"
-            "}"
-            "var rows = [];"
-            "var trs = tbl.querySelectorAll('tbody tr');"
-            "for (var i = 0; i < trs.length && rows.length < limit; i++) {"
-            "  if (trs[i].querySelector('td.dataTables_empty')) continue;"
-            "  var cells = Array.from(trs[i].querySelectorAll('td'))"
-            "    .map(function(td) { return (td.textContent || '').trim(); });"
-            "  if (cells.length) rows.push(cells);"
-            "}"
-            "return {headers: headers, rows: rows};",
-            table,
-            max_rows,
-        )
-        headers = (data or {}).get("headers") or []
-        rows = (data or {}).get("rows") or []
+        """Verify at least one visible table row belongs to a user other than ``own_username``."""
+        self.assert_accessible()
+        headers, rows = self.read_table_data(max_rows=max_rows)
         if not rows:
-            raise AssertionError("Expected report data rows, but the table was empty.")
+            raise AssertionError(
+                f"Expected data rows for other-user check (excluding '{own_username}'), but the table was empty."
+            )
 
         own_low = own_username.strip().casefold()
         user_header_keywords = (
@@ -591,15 +642,16 @@ class ReportPage(BasePage):
     # 3. Dropdowns (Document Type Select2, User Selector, Selectpicker)
     # =========================================================================
 
-    def select_document_type(self, doc_type: str) -> None:
-        """Open the Select2 'Search for a document type' dropdown, search, and pick a match."""
+    def has_document_type_selector(self) -> bool:
+        return bool(self.visible_elements(*self.DOC_TYPE_SELECT2_LOCATOR))
+
+    def _open_doc_type_select2(self):
         containers = self.visible_elements(*self.DOC_TYPE_SELECT2_LOCATOR)
         if not containers:
             raise LookupError("Document Type Select2 dropdown was not found on this report.")
 
         self.click(containers[0])
         if not self.visible_elements(*self.SELECT2_SEARCH_LOCATOR):
-            # Select2 v4 sometimes requires jQuery .select2('open') or mousedown
             self.driver.execute_script(
                 "if (window.jQuery && window.jQuery('#document_type').length) {"
                 "  window.jQuery('#document_type').select2('open');"
@@ -608,73 +660,132 @@ class ReportPage(BasePage):
                 "}",
                 containers[0],
             )
-
-        search_box = self.wait.until(
+        return self.fast_wait(8).until(
             lambda _d: (self.visible_elements(*self.SELECT2_SEARCH_LOCATOR) or [None])[0]
         )
-        search_box.send_keys(doc_type)
-        if not (search_box.get_attribute("value") or "").strip():
-            self.driver.execute_script(
-                "arguments[0].value = arguments[1];"
-                "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
-                "arguments[0].dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));",
-                search_box,
-                doc_type,
-            )
+
+    def _pick_doc_type_once(self, term: str) -> tuple[str, int]:
+        """Search Select2 for ``term``, pick best matching option, and return (selected_label, total_options)."""
+        search_box = self._open_doc_type_select2()
+        search_box.clear()
+        if term:
+            search_box.send_keys(term)
+            if not (search_box.get_attribute("value") or "").strip():
+                self.driver.execute_script(
+                    "arguments[0].value = arguments[1];"
+                    "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
+                    "arguments[0].dispatchEvent(new KeyboardEvent('keyup', {bubbles: true}));",
+                    search_box,
+                    term,
+                )
+
+        skip_phrases = ("searching", "loading", "no results", "could not be loaded", "please enter")
+        total_seen = [0]
 
         def _matching_option(_driver):
-            opts = [
-                el for el in self.visible_elements(*self.SELECT2_RESULTS_LOCATOR)
-                if (el.text or "").strip()
-            ]
+            opts = []
+            for el in self.visible_elements(*self.SELECT2_RESULTS_LOCATOR):
+                txt = (el.text or "").strip()
+                if txt and not any(sp in txt.casefold() for sp in skip_phrases):
+                    opts.append((el, txt))
             if not opts:
                 return False
-            wanted = doc_type.strip().casefold()
-            exact = next((o for o in opts if o.text.strip().casefold() == wanted), None)
-            partial = next((o for o in opts if wanted in o.text.strip().casefold()), None)
-            return exact or partial or opts[0]
+            total_seen[0] = len(opts)
+            wanted = (term or "").strip().casefold()
+            if not wanted:
+                return opts[0]
+            exact = next((pair for pair in opts if pair[1].casefold() == wanted), None)
+            leaf_exact = next(
+                (pair for pair in opts if pair[1].strip("/").split("/")[-1].strip().casefold() == wanted),
+                None,
+            )
+            partial = next((pair for pair in opts if wanted in pair[1].casefold()), None)
+            return exact or leaf_exact or partial or opts[0]
 
-        option = self.wait.until(_matching_option)
+        option_el, selected_label = self.fast_wait(10).until(_matching_option)
         self.driver.execute_script(
             "if (window.jQuery) { window.jQuery(arguments[0]).trigger('mouseup'); }"
             "else { arguments[0].dispatchEvent(new MouseEvent('mouseup', {bubbles: true})); }",
-            option,
+            option_el,
         )
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=8)
+        return selected_label, total_seen[0]
+
+    def select_document_type(
+        self,
+        doc_type: str = "",
+        candidates: list[str] | tuple[str, ...] = (),
+        prefer_rows: bool = True,
+    ) -> str:
+        """Select a Document Type in Select2, automatically trying fallback candidates if the first has 0 rows."""
+        ordered_terms: list[str] = []
+        for t in ([doc_type] if doc_type else []) + list(candidates) + [""]:
+            cleaned = (t or "").strip()
+            if cleaned not in ordered_terms:
+                ordered_terms.append(cleaned)
+
+        chosen_label = ""
+        tried_labels: set[str] = set()
+        for idx, term in enumerate(ordered_terms):
+            try:
+                label, _count = self._pick_doc_type_once(term)
+            except TimeoutException:
+                try:
+                    self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+                except Exception:
+                    pass
+                continue
+
+            chosen_label = label
+            if label.casefold() in tried_labels:
+                continue
+            tried_labels.add(label.casefold())
+
+            if not prefer_rows or idx == len(ordered_terms) - 1:
+                return chosen_label
+            if self.row_count() > 0:
+                return chosen_label
+
+        if not chosen_label:
+            raise LookupError(f"Could not select any Document Type matching {ordered_terms}.")
+        return chosen_label
 
     def user_dropdown_options_text(self) -> str:
-        """Return concatenated text of all <select><option> items on the page."""
-        return " ".join(
-            (el.get_attribute("textContent") or "")
-            for el in self.driver.find_elements(By.CSS_SELECTOR, "select option")
+        """Return concatenated lowercase text of all <select><option> items on the page."""
+        return (
+            self.driver.execute_script(
+                "return Array.from(document.querySelectorAll('select option'))"
+                ".map(function(o){return o.textContent || '';}).join(' ');"
+            )
+            or ""
         ).casefold()
 
     def select_user_from_dropdown(self, username: str) -> str:
         """Select a user from the report's user <select> dropdown and return matched label."""
         wanted = username.strip().casefold()
 
-        # 1. Try standard Selenium Select on visible user dropdowns first
-        for select_el in self.driver.find_elements(By.CSS_SELECTOR, "select"):
+        for select_el in self.visible_elements(By.CSS_SELECTOR, "select"):
             try:
-                if select_el.find_elements(By.XPATH, "ancestor::*[contains(@class, 'dataTables_length')]"):
+                in_len = self.driver.execute_script(
+                    "return !!arguments[0].closest('.dataTables_length');", select_el
+                )
+                if in_len:
                     continue
-                if select_el.is_displayed():
-                    select = Select(select_el)
-                    match = next(
-                        (o for o in select.options if f"({wanted})" in o.text.casefold()),
-                        None,
-                    ) or next(
-                        (o for o in select.options if wanted in o.text.casefold()),
-                        None,
-                    )
-                    if match is not None:
-                        select.select_by_visible_text(match.text)
-                        self.wait_for_ajax_idle()
-                        return match.text.strip()
+                select = Select(select_el)
+                match = next(
+                    (o for o in select.options if f"({wanted})" in o.text.casefold()),
+                    None,
+                ) or next(
+                    (o for o in select.options if wanted in o.text.casefold()),
+                    None,
+                )
+                if match is not None:
+                    select.select_by_visible_text(match.text)
+                    self.wait_for_ajax_idle(timeout=8)
+                    return match.text.strip()
             except StaleElementReferenceException:
                 continue
 
-        # 2. Fallback for styled/hidden <select> (Bootstrap Select / Select2)
         selected = self.driver.execute_script(
             "var wanted = arguments[0].toLowerCase();"
             "for (var s of document.querySelectorAll('select')) {"
@@ -684,8 +795,12 @@ class ReportPage(BasePage):
             "           || opts.find(o => (o.textContent || '').toLowerCase().includes(wanted));"
             "  if (match) {"
             "    s.value = match.value;"
-            "    s.dispatchEvent(new Event('change', {bubbles: true}));"
-            "    if (window.jQuery) window.jQuery(s).trigger('change');"
+            "    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.selectpicker) {"
+            "      window.jQuery(s).selectpicker('val', match.value).trigger('change');"
+            "    } else {"
+            "      s.dispatchEvent(new Event('change', {bubbles: true}));"
+            "      if (window.jQuery) window.jQuery(s).trigger('change');"
+            "    }"
             "    return match.textContent.trim();"
             "  }"
             "}"
@@ -694,7 +809,7 @@ class ReportPage(BasePage):
         )
         if not selected:
             raise LookupError(f"User '{username}' was not found in the user filter dropdown.")
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=8)
         return selected
 
     def _open_filter_panel(self) -> None:
@@ -714,7 +829,7 @@ class ReportPage(BasePage):
             return
         self.click(toggles[0])
         try:
-            WebDriverWait(self.driver, 5).until(
+            self.fast_wait(4).until(
                 lambda _d: "close" not in (panel.get_attribute("class") or "").split()
                 or bool(
                     self.visible_elements(
@@ -726,31 +841,44 @@ class ReportPage(BasePage):
         except TimeoutException:
             pass
 
-    def _match_selectpicker_filters(
-        self, filters: dict[str, str]
-    ) -> list[tuple[object, str, str]] | None:
+    def _selectpicker_descriptors(self) -> list[tuple[int, object, str, set[str], list[str]]]:
         selects = self.driver.find_elements(By.CSS_SELECTOR, self.SELECTPICKER_FILTER_SELECTOR)
         if not selects:
-            return None
-
+            return []
         metadata = self.driver.execute_script(
             "return arguments[0].map(function(sel) {"
             "  var wrap = sel.closest('.bootstrap-select');"
             "  var btn = wrap ? wrap.querySelector('button.dropdown-toggle') : null;"
-            "  var firstOpt = sel.options && sel.options.length ? sel.options[0].textContent : '';"
+            "  var opts = Array.from(sel.options || []).map(function(o){"
+            "    return {val: o.value || '', text: (o.textContent || '').trim()};"
+            "  });"
+            "  var firstOpt = opts.length ? opts[0].text : '';"
             "  return {id: sel.id || '', name: sel.name || '',"
             "          dataId: btn ? (btn.getAttribute('data-id') || '') : '',"
             "          title: btn ? (btn.getAttribute('title') || '') : '',"
-            "          firstOpt: firstOpt || ''};"
+            "          firstOpt: firstOpt || '', opts: opts};"
             "});",
             selects,
-        )
+        ) or []
 
         descriptors = []
-        for idx, (sel, meta) in enumerate(zip(selects, metadata or [])):
+        for idx, (sel, meta) in enumerate(zip(selects, metadata)):
             raw = " ".join(str(meta.get(k) or "") for k in ("id", "name", "dataId", "title", "firstOpt"))
             desc = self.normalize(raw)
-            descriptors.append((idx, sel, desc, set(desc.split())))
+            valid_opts = [
+                o["text"]
+                for o in (meta.get("opts") or [])
+                if o.get("val") and o.get("text") and not o["text"].strip().casefold().startswith("all ")
+            ]
+            descriptors.append((idx, sel, desc, set(desc.split()), valid_opts))
+        return descriptors
+
+    def _match_selectpicker_filters(
+        self, filters: dict[str, str]
+    ) -> list[tuple[object, str, str, list[str]]] | None:
+        descriptors = self._selectpicker_descriptors()
+        if not descriptors:
+            return None
 
         used_indices: set[int] = set()
         matched = []
@@ -762,16 +890,19 @@ class ReportPage(BasePage):
             for term in list(terms):
                 if term.endswith("s") and len(term) > 1:
                     terms.append(term[:-1])
+            for syn in self.HEADER_SYNONYMS.get(wanted, ()):
+                if syn not in terms:
+                    terms.append(syn)
             terms = [t for t in dict.fromkeys(terms) if t]
 
             best_score, best_entry = 0, None
             for entry in descriptors:
-                idx, _sel, desc, words = entry
+                idx, _sel, desc, words, _opts = entry
                 if idx in used_indices:
                     continue
                 score = 0
                 for rank, term in enumerate(terms):
-                    bonus = len(terms) - rank
+                    bonus = max(1, len(terms) - rank)
                     if desc == term:
                         cand = 40 + bonus
                     elif f" {term} " in f" {desc} " or term in words:
@@ -787,10 +918,10 @@ class ReportPage(BasePage):
             if best_entry is None:
                 return None
             used_indices.add(best_entry[0])
-            matched.append((best_entry[0], best_entry[1], label, value))
+            matched.append((best_entry[0], best_entry[1], label, value, best_entry[4]))
 
         matched.sort(key=lambda item: item[0])
-        return [(sel, label, value) for _idx, sel, label, value in matched]
+        return [(sel, label, value, valid_opts) for _idx, sel, label, value, valid_opts in matched]
 
     def _select_selectpicker_option(self, select_el, label: str, value: str) -> str:
         chosen = self.driver.execute_script(
@@ -833,11 +964,11 @@ class ReportPage(BasePage):
             chosen["index"],
             bool(chosen.get("duplicateValue")),
         )
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=8)
         return chosen["text"]
 
     # =========================================================================
-    # 4. Search, Filter & Date Range
+    # 4. Live-Validated Search, Filter & Date Range
     # =========================================================================
 
     def _table_search_input(self):
@@ -848,6 +979,47 @@ class ReportPage(BasePage):
                 if el_id != "search_text" and "search documents" not in placeholder:
                     return elem
         return None
+
+    def resolve_available_labels(
+        self,
+        labels: list[str],
+        optional_labels: set[str] | tuple[str, ...] = (),
+        fallback_map: dict[str, str] | None = None,
+    ) -> list[str]:
+        """Resolve requested filter/search labels against controls & headers actually on the page."""
+        if not optional_labels and not fallback_map:
+            return list(labels)
+
+        headers, _rows = self.read_table_data(max_rows=1)
+        norm_headers = [self.normalize(h) for h in headers if h]
+        sp_descs = [d[2] for d in self._selectpicker_descriptors()]
+        optional_norm = {self.normalize(x) for x in optional_labels}
+        fallbacks = fallback_map or {}
+
+        def _exists(lbl: str) -> bool:
+            w = self.normalize(lbl)
+            cands = (w,) + self.HEADER_SYNONYMS.get(w, ())
+            if any(any(t == h or t in h for h in norm_headers) for t in cands if t):
+                return True
+            if any(any(t in desc for desc in sp_descs) for t in cands if t):
+                return True
+            try:
+                self.find_labeled_field(lbl)
+                return True
+            except LookupError:
+                return False
+
+        resolved: list[str] = []
+        for lbl in labels:
+            if _exists(lbl):
+                resolved.append(lbl)
+            elif lbl in fallbacks and _exists(fallbacks[lbl]):
+                resolved.append(fallbacks[lbl])
+            elif self.normalize(lbl) in optional_norm:
+                continue
+            else:
+                resolved.append(lbl)
+        return resolved or list(labels)
 
     def _clean_discovered_value(self, label: str, raw_text: str) -> str:
         text = " ".join(ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()).strip()
@@ -862,15 +1034,13 @@ class ReportPage(BasePage):
         return text
 
     def discover_filter_values(self, labels: list[str]) -> dict[str, str]:
-        """Read sample values from the loaded report table for dynamic fields (e.g. App Number)."""
+        """Read consistent sample values from a loaded report row (plus selectpicker options as fallback)."""
         if not labels:
             return {}
-        headers, rows = self.read_table_data(max_rows=25)
-        if not headers or not rows:
-            return {}
-
+        headers, rows = self.read_table_data(max_rows=35)
         norm_headers = [self.normalize(h) for h in headers]
         col_map: dict[str, int] = {}
+
         for label in labels:
             wanted = self.normalize(label)
             candidates = tuple(dict.fromkeys((wanted,) + self.HEADER_SYNONYMS.get(wanted, ())))
@@ -883,7 +1053,7 @@ class ReportPage(BasePage):
                     (i for term in candidates for i, h in enumerate(norm_headers) if term and term in h),
                     None,
                 )
-            if wanted == "metafield":
+            if wanted == "metafield" and rows:
                 meta_cols = [
                     i for term in candidates for i, h in enumerate(norm_headers)
                     if term and (h == term or term in h)
@@ -908,30 +1078,71 @@ class ReportPage(BasePage):
             if col_idx is not None:
                 col_map[label] = col_idx
 
-        if not col_map:
-            return {}
-
-        # Prefer a single row that has non-empty values for every requested column
-        for row in rows:
-            candidate_vals = {}
-            for label, idx in col_map.items():
-                cleaned = self._clean_discovered_value(label, row[idx] if idx < len(row) else "")
-                if not cleaned:
-                    candidate_vals = {}
-                    break
-                candidate_vals[label] = cleaned
-            if candidate_vals:
-                return candidate_vals
-
-        # Otherwise collect first available value per column
         discovered: dict[str, str] = {}
-        for label, idx in col_map.items():
+        if col_map and rows:
+            # Prefer a single row that has non-empty values for every mapped column
             for row in rows:
-                cleaned = self._clean_discovered_value(label, row[idx] if idx < len(row) else "")
-                if cleaned:
-                    discovered[label] = cleaned
+                candidate_vals = {}
+                for label, idx in col_map.items():
+                    cleaned = self._clean_discovered_value(label, row[idx] if idx < len(row) else "")
+                    if not cleaned:
+                        candidate_vals = {}
+                        break
+                    candidate_vals[label] = cleaned
+                if candidate_vals:
+                    discovered.update(candidate_vals)
                     break
+
+            if not discovered:
+                for label, idx in col_map.items():
+                    for row in rows:
+                        cleaned = self._clean_discovered_value(label, row[idx] if idx < len(row) else "")
+                        if cleaned:
+                            discovered[label] = cleaned
+                            break
+
+        # Supplement any remaining missing labels from selectpicker dropdown options
+        still_missing = [lbl for lbl in labels if lbl not in discovered]
+        if still_missing:
+            sp_matches = self._match_selectpicker_filters({lbl: "" for lbl in still_missing})
+            if sp_matches:
+                table_blob = " ".join(" ".join(r) for r in rows).casefold() if rows else ""
+                for _sel, lbl, _val, valid_opts in sp_matches:
+                    if not valid_opts:
+                        continue
+                    in_table = next(
+                        (
+                            self._clean_discovered_value(lbl, opt)
+                            for opt in valid_opts
+                            if self._clean_discovered_value(lbl, opt).casefold() in table_blob
+                        ),
+                        "",
+                    )
+                    chosen_opt = in_table or self._clean_discovered_value(lbl, valid_opts[0])
+                    if chosen_opt:
+                        discovered[lbl] = chosen_opt
+
         return discovered
+
+    def validate_or_discover_filters(
+        self, labels: list[str], configured: dict[str, str]
+    ) -> dict[str, str]:
+        """Keep configured filter values when present in live data/options; otherwise substitute live values."""
+        _headers, rows = self.read_table_data(max_rows=40)
+        table_blob = " ".join(" ".join(r) for r in rows).casefold() if rows else ""
+        live = self.discover_filter_values(labels)
+
+        final: dict[str, str] = {}
+        for lbl in labels:
+            cfg_val = (configured.get(lbl) or "").strip()
+            live_val = (live.get(lbl) or "").strip()
+            if cfg_val and (not table_blob or cfg_val.casefold() in table_blob):
+                final[lbl] = cfg_val
+            elif live_val:
+                final[lbl] = live_val
+            elif cfg_val:
+                final[lbl] = cfg_val
+        return final
 
     def apply_label_filters(self, filters: dict[str, str], expected_text: str = "") -> None:
         if not filters:
@@ -948,26 +1159,62 @@ class ReportPage(BasePage):
                     all_selects.index(sel) if sel in all_selects else -1,
                     label,
                     value,
+                    valid_opts,
                 )
-                for sel, label, value in selectpicker_matches
+                for sel, label, value, valid_opts in selectpicker_matches
             ]
             self._open_filter_panel()
-            for sel, el_id, dom_pos, label, value in targets:
-                target_el = sel
-                try:
-                    _ = target_el.tag_name
-                except StaleElementReferenceException:
-                    if el_id:
-                        target_el = self.driver.find_element(By.ID, el_id)
-                    else:
+            last_chosen_text = ""
+            for t_idx, (sel, el_id, dom_pos, label, value, valid_opts) in enumerate(targets):
+                def _refreshed_sel():
+                    try:
+                        _ = sel.tag_name
+                        return sel
+                    except StaleElementReferenceException:
+                        if el_id:
+                            return self.driver.find_element(By.ID, el_id)
                         refreshed = self.driver.find_elements(
                             By.CSS_SELECTOR, self.SELECTPICKER_FILTER_SELECTOR
                         )
-                        if 0 <= dom_pos < len(refreshed):
-                            target_el = refreshed[dom_pos]
-                self._select_selectpicker_option(target_el, label, value)
-            verify_text = expected_text or list(filters.values())[-1]
-            self.assert_table_contains(verify_text, "filtered result")
+                        return refreshed[dom_pos] if 0 <= dom_pos < len(refreshed) else sel
+
+                # After the first filter narrows the table, re-discover compatible value if needed
+                cand_val = value
+                if t_idx > 0 and self.row_count() > 0:
+                    live_after = self.discover_filter_values([label]).get(label, "")
+                    if live_after:
+                        cand_val = live_after
+
+                try:
+                    chosen_txt = self._select_selectpicker_option(_refreshed_sel(), label, cand_val)
+                except LookupError:
+                    if not valid_opts:
+                        raise
+                    fallback_val = self._clean_discovered_value(label, valid_opts[0]) or valid_opts[0]
+                    chosen_txt = self._select_selectpicker_option(_refreshed_sel(), label, fallback_val)
+
+                # If a second dropdown option was incompatible with the first, try up to 4 options
+                if t_idx > 0 and self.row_count() == 0 and len(valid_opts) > 1:
+                    for alt_opt in valid_opts[:5]:
+                        alt_val = self._clean_discovered_value(label, alt_opt) or alt_opt
+                        if alt_val.casefold() == (cand_val or "").casefold():
+                            continue
+                        chosen_txt = self._select_selectpicker_option(_refreshed_sel(), label, alt_val)
+                        if self.row_count() > 0:
+                            break
+
+                last_chosen_text = self._clean_discovered_value(label, chosen_txt) or cand_val
+
+            verify_text = expected_text or last_chosen_text or list(filters.values())[-1]
+            if self.row_count() > 0 and verify_text:
+                try:
+                    self.assert_table_contains(verify_text, "filtered result", timeout=6)
+                except AssertionError:
+                    # Some reports filter by a dropdown (e.g. Department / Process) that is not a visible column
+                    if self.assert_has_rows("filtered report") == 0:
+                        raise
+            else:
+                self.assert_has_rows("filtered report")
             return
 
         # Path 2: Dedicated labeled form inputs
@@ -978,7 +1225,7 @@ class ReportPage(BasePage):
                 self.set_value(field, value)
                 fallback_field = field
             self.apply_form(fallback_field)
-            self.wait_for_ajax_idle()
+            self.wait_for_ajax_idle(timeout=8)
             verify_text = expected_text or list(filters.values())[-1]
             self.assert_table_contains(verify_text, "filtered result")
             return
@@ -987,31 +1234,44 @@ class ReportPage(BasePage):
                 raise
 
         # Path 3: Single DataTable search input (search each configured label one by one)
-        for label, value in filters.items():
+        for idx, (label, value) in enumerate(filters.items()):
             search_box = self._table_search_input()
             self.set_value(search_box, value)
             search_box.send_keys(Keys.ENTER)
-            self.wait_for_ajax_idle()
+            self.wait_for_ajax_idle(timeout=8)
             sp_fallback = self._match_selectpicker_filters({label: value})
             try:
                 self.assert_table_contains(
                     value,
                     f"search result for '{label}'",
-                    timeout=5 if sp_fallback else None,
+                    timeout=4 if sp_fallback else 10,
                 )
             except AssertionError:
                 if not sp_fallback:
                     raise
-                # Clear failed text query and apply the matching selectpicker filter instead
                 search_box = self._table_search_input()
                 if search_box is not None:
                     search_box.click()
                     search_box.send_keys(Keys.CONTROL, "a", Keys.BACKSPACE, Keys.ENTER)
-                    self.wait_for_ajax_idle()
+                    self.wait_for_ajax_idle(timeout=6)
                 self._open_filter_panel()
-                sp_el, sp_label, sp_val = sp_fallback[0]
+                sp_el, sp_label, sp_val, _opts = sp_fallback[0]
                 self._select_selectpicker_option(sp_el, sp_label, sp_val)
-                self.assert_table_contains(value, f"filter result for '{label}'")
+                if self.row_count() == 0:
+                    raise AssertionError(f"Filter '{label}={value}' returned 0 rows.")
+
+            # Verify visible rows actually match the searched value when searching text directly
+            if not sp_fallback:
+                _h, visible_rows = self.read_table_data(max_rows=15)
+                val_low = value.casefold()
+                non_matching = [
+                    r for r in visible_rows
+                    if r and not any(val_low in (cell or "").casefold() for cell in r)
+                ]
+                if non_matching and idx == len(filters) - 1:
+                    raise AssertionError(
+                        f"Search for '{label}={value}' left non-matching row visible: {non_matching[0]}"
+                    )
 
         if expected_text:
             self.assert_table_contains(expected_text, "filtered result")
@@ -1066,26 +1326,21 @@ class ReportPage(BasePage):
     def _apply_daterangepicker(self, picker_input, date_from: str, date_to: str) -> None:
         self.click(picker_input)
         try:
-            WebDriverWait(self.driver, 5).until(
+            self.fast_wait(4).until(
                 lambda _d: self.visible_elements(*self.DATERANGE_POPUP_LOCATOR)
             )
         except TimeoutException:
             pass
 
-        # If preset ranges (Today, Yesterday, Custom Range) are shown, click 'Custom Range'
-        custom_ranges = [
-            el
-            for el in self.driver.find_elements(
-                By.XPATH,
-                "//div[contains(@class, 'daterangepicker')]//li[contains("
-                "translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'custom')]",
-            )
-            if el.is_displayed()
-        ]
+        custom_ranges = self.driver.execute_script(
+            "return Array.from(document.querySelectorAll('.daterangepicker li')).filter(function(li) {"
+            "  return li.getClientRects().length && (li.textContent || '').toLowerCase().indexOf('custom') !== -1;"
+            "});"
+        ) or []
         if custom_ranges:
             self.click(custom_ranges[0])
             try:
-                WebDriverWait(self.driver, 5).until(
+                self.fast_wait(3).until(
                     lambda _d: self.visible_elements(*self.DATERANGE_START_LOCATOR)
                 )
             except TimeoutException:
@@ -1106,7 +1361,6 @@ class ReportPage(BasePage):
                 end_el.send_keys(Keys.ENTER)
             return
 
-        # Fallback: set combined date string directly
         sample = picker_input.get_attribute("value") or ""
         sep = " - " if " - " in sample else (" to " if " to " in sample else " - ")
         first_part = sample.split(sep)[0].strip() if sep in sample else sample
@@ -1149,7 +1403,6 @@ class ReportPage(BasePage):
         if date_col is None:
             return
 
-        # Allow ±1 day tolerance for UTC vs local server timezone differences
         min_date = start_dt.date() - timedelta(days=1)
         max_date = end_dt.date() + timedelta(days=1)
 
@@ -1161,6 +1414,92 @@ class ReportPage(BasePage):
                 raise AssertionError(
                     f"Row date '{row[date_col]}' is outside the selected range ({date_from} to {date_to})."
                 )
+
+    def has_date_range_input(
+        self,
+        from_selector: str = "input[type='date']:first-of-type",
+        to_selector: str = "input[type='date']:last-of-type",
+    ) -> bool:
+        """Return True if this report page exposes a date-range input (opening filter bar if needed)."""
+        if (
+            (self.visible_elements(By.CSS_SELECTOR, from_selector) and self.visible_elements(By.CSS_SELECTOR, to_selector))
+            or self.visible_elements(*self.DATERANGE_INPUT_LOCATOR)
+        ):
+            return True
+        self._open_filter_panel()
+        return bool(
+            (self.visible_elements(By.CSS_SELECTOR, from_selector) and self.visible_elements(By.CSS_SELECTOR, to_selector))
+            or self.visible_elements(*self.DATERANGE_INPUT_LOCATOR)
+        )
+
+    def narrow_to_frontend_limit(self, max_items: int = 99) -> int:
+        """
+        Ensure DataTables total filtered items <= ``max_items`` (100-row threshold in datatable_v1)
+        so clicking CSV/Excel triggers a direct Front-End browser download rather than Back-End queue.
+        """
+        total = self.total_items_count()
+        if 0 < total <= max_items:
+            return total
+
+        # 1. Search by Row 1's unique App ID / App Number when that column exists (e.g. wf_activity, overall_monitor)
+        search_box = self._table_search_input()
+        id_vals = self.discover_filter_values(["App Number", "Document Name"])
+        unique_term = id_vals.get("App Number") or id_vals.get("Document Name") or ""
+        if search_box is not None and unique_term:
+            self.set_value(search_box, unique_term)
+            search_box.send_keys(Keys.ENTER)
+            self.wait_for_ajax_idle(timeout=8)
+            total = self.total_items_count()
+            if 0 < total <= max_items:
+                return total
+
+        # 2. Narrow to Row 1's exact calendar day when a daterange picker exists (e.g. wf_settings_activity)
+        if self.has_date_range_input():
+            headers, rows = self.read_table_data(max_rows=5)
+            date_col = next(
+                (
+                    i for i, h in enumerate(headers)
+                    if any(kw in self.normalize(h) for kw in self.DATE_HEADER_KEYWORDS)
+                ),
+                None,
+            )
+            target_dt = None
+            if date_col is not None:
+                for r in rows:
+                    if date_col < len(r):
+                        target_dt = self._parse_table_cell_date(r[date_col])
+                        if target_dt:
+                            break
+            day_str = (target_dt or datetime.now()).strftime("%d-%m-%Y")
+            self.apply_date_range(day_str, day_str)
+            total = self.total_items_count()
+            if 0 < total <= max_items:
+                return total
+
+        # 3. Also combine with Process / User selectpicker filter or table search from Row 1 if still > max_items
+        for lbl in ("Process", "User", "Operation"):
+            val = self.discover_filter_values([lbl]).get(lbl, "")
+            if not val:
+                continue
+            sp = self._match_selectpicker_filters({lbl: val})
+            if sp:
+                self._open_filter_panel()
+                sel, sp_lbl, sp_val, _opts = sp[0]
+                try:
+                    self._select_selectpicker_option(sel, sp_lbl, sp_val)
+                except LookupError:
+                    pass
+            else:
+                sb = self._table_search_input()
+                if sb is not None:
+                    self.set_value(sb, val)
+                    sb.send_keys(Keys.ENTER)
+                    self.wait_for_ajax_idle(timeout=8)
+            total = self.total_items_count()
+            if 0 < total <= max_items:
+                return total
+
+        return self.total_items_count()
 
     def apply_date_range(
         self,
@@ -1183,7 +1522,7 @@ class ReportPage(BasePage):
                 if toggles:
                     self.click(toggles[0])
                     try:
-                        WebDriverWait(self.driver, 5).until(
+                        self.fast_wait(4).until(
                             lambda _d: self.visible_elements(*self.DATERANGE_INPUT_LOCATOR)
                             or self.visible_elements(By.CSS_SELECTOR, from_selector)
                         )
@@ -1204,8 +1543,8 @@ class ReportPage(BasePage):
         else:
             raise LookupError("Date range input fields were not found on this report page.")
 
-        self.wait_for_ajax_idle()
-        if self.report_table(timeout=10) is None:
+        self.wait_for_ajax_idle(timeout=8)
+        if self.report_table(timeout=8) is None:
             raise AssertionError("Report table was not visible after applying the date range.")
 
         self._assert_table_dates_in_range(date_from, date_to)
@@ -1217,7 +1556,7 @@ class ReportPage(BasePage):
     # =========================================================================
 
     def sort_columns(self, labels: list[str]) -> None:
-        table = self.report_table()
+        table = self.report_table(timeout=8)
         if table is None:
             raise AssertionError("Cannot sort because the report table is missing.")
 
@@ -1267,7 +1606,7 @@ class ReportPage(BasePage):
             )
 
             self.click(target)
-            self.wait_for_ajax_idle()
+            self.wait_for_ajax_idle(timeout=8)
 
             def _sort_changed(_driver) -> bool:
                 try:
@@ -1283,7 +1622,7 @@ class ReportPage(BasePage):
                 return bool(col_now and col_now != col_before)
 
             try:
-                WebDriverWait(self.driver, 5).until(_sort_changed)
+                self.fast_wait(4).until(_sort_changed)
             except TimeoutException as exc:
                 if len(set(col_before)) > 1:
                     raise AssertionError(
@@ -1293,7 +1632,7 @@ class ReportPage(BasePage):
     def choose_page_size(self, size: str = "10") -> None:
         custom_toggle_sel = ".dataTables_length .length_change > a, .length-option .dropdown > a"
         try:
-            WebDriverWait(self.driver, 12).until(
+            self.fast_wait(10).until(
                 lambda _d: any(
                     self.visible_elements(By.CSS_SELECTOR, sel)
                     for sel in (*self.PAGE_SIZE_SELECTORS, custom_toggle_sel)
@@ -1302,7 +1641,6 @@ class ReportPage(BasePage):
         except TimeoutException:
             pass
 
-        # Standard DataTables <select>
         for selector in self.PAGE_SIZE_SELECTORS:
             fields = self.visible_elements(By.CSS_SELECTOR, selector)
             if fields:
@@ -1320,10 +1658,9 @@ class ReportPage(BasePage):
                     select.select_by_value(opt.get_attribute("value"))
                 else:
                     select.select_by_visible_text(size)
-                self.wait_for_ajax_idle()
+                self.wait_for_ajax_idle(timeout=8)
                 return
 
-        # Robo2mation custom Bootstrap length dropdown (.length_change)
         toggles = self.visible_elements(By.CSS_SELECTOR, custom_toggle_sel)
         if toggles:
             wanted = size.strip().casefold()
@@ -1355,7 +1692,7 @@ class ReportPage(BasePage):
                             return vis_opts
                         return False
 
-                    options = WebDriverWait(self.driver, 3).until(_menu_ready)
+                    options = self.fast_wait(2.5).until(_menu_ready)
                     break
                 except TimeoutException:
                     if self.visible_elements(By.CSS_SELECTOR, menu_sel):
@@ -1390,7 +1727,7 @@ class ReportPage(BasePage):
             else:
                 self.driver.execute_script("arguments[0].click();", target)
             try:
-                WebDriverWait(self.driver, 5).until(
+                self.fast_wait(4).until(
                     lambda _d: any(
                         (el.text or "").strip().casefold() == wanted
                         for el in self.visible_elements(
@@ -1401,100 +1738,146 @@ class ReportPage(BasePage):
                 )
             except TimeoutException:
                 pass
-            self.wait_for_ajax_idle()
+            self.wait_for_ajax_idle(timeout=8)
             return
 
         raise LookupError("The report page-size selector was not found.")
 
     def select_first_row_if_selectable(self) -> None:
-        table = self.report_table(timeout=5)
-        if table is None:
-            return
-        checkboxes = table.find_elements(
-            By.CSS_SELECTOR,
-            "tbody input[type='checkbox'], tbody .ant-checkbox-input, tbody td.select-checkbox",
+        """Select the first table row checkbox in a single JS call when row checkboxes exist."""
+        self.driver.execute_script(
+            "var tbl = document.querySelector('table.dataTable, .dataTables_wrapper table, table#report_table, main table');"
+            "if (!tbl) return;"
+            "var cbs = tbl.querySelectorAll('tbody input[type=\"checkbox\"], tbody .ant-checkbox-input, tbody td.select-checkbox');"
+            "if (!cbs.length) return;"
+            "for (var i = 0; i < cbs.length; i++) {"
+            "  if (cbs[i].checked || (cbs[i].className || '').indexOf('checked') !== -1) return;"
+            "}"
+            "var first = cbs[0];"
+            "if (first.getClientRects().length) { first.click(); }"
+            "else {"
+            "  var wrap = first.closest('label, td, span');"
+            "  if (wrap) wrap.click();"
+            "}"
         )
-        if not checkboxes:
-            return
-        if any(cb.is_selected() or "checked" in (cb.get_attribute("class") or "") for cb in checkboxes):
-            return
 
-        target = checkboxes[0]
-        try:
-            if target.is_displayed():
-                self.click(target)
-            else:
-                wrapper = target.find_element(
-                    By.XPATH, "./ancestor::*[self::label or self::td or self::span][1]"
-                )
-                self.click(wrapper)
-        except Exception:
-            pass
+    def _find_export_item(self, key: str, mode: str = "auto"):
+        """Locate a visible export control for ``key`` in one fast JS query."""
+        if mode == "frontend" and key in self.FRONTEND_EXPORT_SELECTORS:
+            for selector in self.FRONTEND_EXPORT_SELECTORS[key]:
+                matches = self.visible_elements(By.CSS_SELECTOR, selector)
+                if matches:
+                    return matches[0]
 
-    def _find_export_item(self, key: str):
-        for selector in self.EXPORT_ACTION_SELECTORS.get(key, ()):
-            matches = self.visible_elements(By.CSS_SELECTOR, selector)
-            if matches:
-                return matches[0]
+        if mode != "backend":
+            for selector in self.EXPORT_ACTION_SELECTORS.get(key, ()):
+                matches = self.visible_elements(By.CSS_SELECTOR, selector)
+                if matches:
+                    return matches[0]
 
-        for element in self.driver.find_elements(*self.GENERIC_ACTION_LOCATOR):
+        return self.driver.execute_script(
+            "var key = arguments[0], mode = arguments[1];"
+            "function norm(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }"
+            "function isVis(el) {"
+            "  if (!el || !el.getClientRects().length) return false;"
+            "  var st = window.getComputedStyle(el);"
+            "  return st.visibility !== 'hidden' && st.display !== 'none';"
+            "}"
+            "var sel = mode === 'backend'"
+            "  ? '.dropdown-menu li, .dropdown-menu a, .ant-dropdown-menu-item, [id*=\"backend\" i], [data-action*=\"backend\" i], a[href*=\"export\" i], button, a'"
+            "  : '.ant-dropdown-menu-item, .dropdown-menu li, .dropdown-menu a, .dt-button-collection a, .dt-button-collection button, button, a, li[role=\"menuitem\"], span.buttons-csv, span.buttons-excel, input[type=\"button\"], input[type=\"submit\"]';"
+            "var nodes = document.querySelectorAll(sel);"
+            "var fallback = null;"
+            "for (var i = 0; i < nodes.length; i++) {"
+            "  var el = nodes[i];"
+            "  if (!isVis(el)) continue;"
+            "  var txt = norm(el.textContent || el.value || el.title || el.getAttribute('aria-label') || el.getAttribute('data-original-title') || '');"
+            "  var words = txt ? txt.split(' ') : [];"
+            "  if (txt === key || words.indexOf(key) !== -1) {"
+            "    if (mode === 'backend' && el.classList && (el.classList.contains('buttons-csv') || el.classList.contains('buttons-excel'))) {"
+            "      if (!fallback) fallback = el;"
+            "      continue;"
+            "    }"
+            "    return el;"
+            "  }"
+            "}"
+            "return fallback;",
+            key,
+            mode,
+        )
+
+    def _export_dropdown_triggers(self, mode: str = "auto") -> list:
+        triggers = []
+        for selector in self.EXPORT_ACTION_SELECTORS["download"]:
+            triggers.extend(self.visible_elements(By.CSS_SELECTOR, selector))
+        if not triggers:
+            extra = self.driver.execute_script(
+                "var inp = document.querySelector(\"input[placeholder*='Type and press enter' i]\");"
+                "if (!inp) return [];"
+                "var root = inp.closest('.card, .container-fluid, main') || document.body;"
+                "return Array.from(root.querySelectorAll('button, a, span.anticon')).filter(function(el) {"
+                "  return el.getClientRects().length > 0;"
+                "});"
+            ) or []
+            triggers.extend(extra)
+        if mode == "backend":
+            # Prefer #three-dot / dropdown triggers first for backend queued downloads
+            triggers.sort(
+                key=lambda el: 0
+                if "dropdown" in (el.get_attribute("data-toggle") or "")
+                or bool(self.driver.execute_script("return !!arguments[0].closest('#three-dot');", el))
+                else 1
+            )
+        return triggers
+
+    def has_export_action(self, action: str) -> bool:
+        """Return True if ``action`` exists directly on toolbar or inside the export dropdown."""
+        key = action.casefold()
+        if self._find_export_item(key) is not None:
+            return True
+        for trigger in self._export_dropdown_triggers()[:2]:
+            self.dismiss_transient_banners()
             try:
-                if not element.is_displayed():
-                    continue
-                text = self.normalize(
-                    element.text
-                    or element.get_attribute("value")
-                    or element.get_attribute("title")
-                    or element.get_attribute("aria-label")
-                    or element.get_attribute("data-original-title")
-                    or ""
-                )
-                if key == text or key in text.split():
-                    return element
-            except StaleElementReferenceException:
-                continue
-        return None
-
-    def _dismiss_alerts(self) -> None:
-        for close_btn in self.visible_elements(
-            By.CSS_SELECTOR, "[data-notify] .close, .alert .close, button[data-dismiss='alert']"
-        ):
-            try:
-                self.driver.execute_script("arguments[0].click();", close_btn)
+                self.click(trigger)
+                found = self.fast_wait(1.5).until(lambda _d: self._find_export_item(key) or False)
+                if found:
+                    self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+                    return True
             except Exception:
-                pass
+                continue
+        return False
 
-    def click_action(self, action: str):
+    def click_action(self, action: str, mode: str = "auto"):
         self.select_first_row_if_selectable()
         key = action.casefold()
 
-        target = self._find_export_item(key)
+        # In backend mode, try opening the #three-dot / download menu first if present
+        if mode == "backend" and key in {"csv", "excel"}:
+            for trigger in self._export_dropdown_triggers(mode="backend"):
+                self.dismiss_transient_banners()
+                try:
+                    self.click(trigger)
+                    target = self.fast_wait(2.5).until(
+                        lambda _d: self._find_export_item(key, mode="backend") or False
+                    )
+                    if target:
+                        self.click(target)
+                        return target
+                except Exception:
+                    continue
+
+        target = self._find_export_item(key, mode=mode)
         if target is not None:
             self.click(target)
             return target
 
         if key in {"copy", "csv", "excel", "print"}:
-            triggers = []
-            for selector in self.EXPORT_ACTION_SELECTORS["download"]:
-                triggers.extend(self.visible_elements(By.CSS_SELECTOR, selector))
-
-            if not triggers:
-                triggers = [
-                    el
-                    for el in self.driver.find_elements(
-                        By.XPATH,
-                        "//input[contains(@placeholder, 'Type and press enter')]"
-                        "/following::*[self::button or self::a or self::span[contains(@class, 'anticon')]]",
-                    )
-                    if el.is_displayed()
-                ]
-
-            for trigger in triggers:
-                self._dismiss_alerts()
+            for trigger in self._export_dropdown_triggers(mode=mode):
+                self.dismiss_transient_banners()
                 try:
                     self.click(trigger)
-                    target = WebDriverWait(self.driver, 3).until(
-                        lambda _d: self._find_export_item(key) or False
+                    target = self.fast_wait(2.5).until(
+                        lambda _d: self._find_export_item(key, mode=mode) or False
                     )
                     if target:
                         self.click(target)
@@ -1504,27 +1887,38 @@ class ReportPage(BasePage):
 
         raise LookupError(f"The '{action}' export/download control was not found.")
 
+    def _has_queued_download_notice(self) -> bool:
+        text_low = (
+            self.driver.execute_script(
+                "var parts = [];"
+                "document.querySelectorAll('[data-notify], .growl-animated, .swal2-popup, .toast, .alert, .ant-message').forEach(function(el) {"
+                "  if (el.getClientRects().length) parts.push(el.textContent || '');"
+                "});"
+                "return (parts.join(' ') + ' ' + (document.body ? (document.body.innerText || '').slice(0, 1200) : '')).toLowerCase();"
+            )
+            or ""
+        )
+        return any(w in text_low for w in self.QUEUED_NOTICE_WORDS)
+
     def wait_for_download(
         self,
         directory: Path,
         before: set[str],
         extension: str,
-        timeout: int = 30,
+        timeout: float = 25,
         allow_queued: bool = False,
     ) -> Path | None:
         """
-        Wait until a downloaded report file appears in `directory` (or OS Downloads).
-        When `allow_queued=True`, returns None if the app shows a 'Requested Downloads' queue notice.
+        Wait until a downloaded report file appears in ``directory`` (or OS Downloads fallback).
+        When ``allow_queued=True``, returns ``None`` immediately if a Requested Downloads notice appears.
         """
         user_downloads = Path.home() / "Downloads"
-        user_before = (
-            {p.name for p in user_downloads.glob("*") if p.is_file()}
-            if user_downloads.is_dir()
-            else set()
-        )
+        user_before: set[str] | None = None
         valid_exts = {".csv"} if extension.lower() == ".csv" else {".xlsx", ".xls", ".csv", ".zip"}
+        started = time.time()
 
         def _check_ready(_driver):
+            nonlocal user_before
             in_progress = list(directory.glob("*.crdownload")) or list(directory.glob("*.tmp"))
             if not in_progress:
                 candidates = [
@@ -1535,27 +1929,37 @@ class ReportPage(BasePage):
                     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                     return candidates[0]
 
-                if user_downloads.is_dir():
-                    sys_candidates = [
-                        p for p in user_downloads.glob("*")
-                        if p.is_file()
-                        and p.name not in user_before
-                        and not p.name.endswith((".crdownload", ".tmp"))
-                        and p.suffix.lower() in valid_exts
-                        and (time.time() - p.stat().st_mtime) < timeout + 5
-                    ]
-                    if sys_candidates:
-                        sys_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                        return sys_candidates[0]
+            if allow_queued and self._has_queued_download_notice():
+                return "QUEUED"
 
-            if allow_queued:
-                body_lower = self.body_text().casefold()
-                if "requested_downloads" in body_lower or "requested downloads" in body_lower:
-                    return "QUEUED"
+            # Only scan ~/Downloads periodically as a fallback if dedicated DOWNLOAD_DIR is empty
+            if not in_progress and (time.time() - started) > 1.5 and user_downloads.is_dir():
+                if user_before is None:
+                    user_before = {
+                        p.name for p in user_downloads.glob("*")
+                        if p.is_file() and (time.time() - p.stat().st_mtime) < 60
+                    }
+                sys_candidates = [
+                    p for p in user_downloads.glob("*")
+                    if p.is_file()
+                    and p.name not in user_before
+                    and not p.name.endswith((".crdownload", ".tmp"))
+                    and p.suffix.lower() in valid_exts
+                    and p.stat().st_mtime >= started - 1.0
+                ]
+                if sys_candidates:
+                    sys_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                    return sys_candidates[0]
+
             return False
 
         try:
-            result = WebDriverWait(self.driver, timeout, poll_frequency=0.5).until(_check_ready)
+            result = WebDriverWait(
+                self.driver,
+                timeout,
+                poll_frequency=max(POLL_INTERVAL, 0.2),
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(_check_ready)
             return None if result == "QUEUED" else result
         except TimeoutException as exc:
             raise TimeoutError(

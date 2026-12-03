@@ -44,18 +44,15 @@ class LoginPage(BasePage):
             return self.reporter.step(title)
         return nullcontext()
 
-    def is_login_page_displayed(self, timeout: int = 5) -> bool:
-        try:
-            WebDriverWait(self.driver, timeout).until(
-                EC.visibility_of_element_located(self.USERNAME_INPUT)
-            )
-            return True
-        except TimeoutException:
-            return False
+    def _has_username_box(self) -> bool:
+        return bool(self.visible_elements(*self.USERNAME_INPUT))
 
     def clear_session(self) -> None:
         try:
             self.driver.delete_all_cookies()
+        except Exception:
+            pass
+        try:
             self.driver.execute_script(
                 "window.localStorage.clear(); window.sessionStorage.clear();"
             )
@@ -66,21 +63,33 @@ class LoginPage(BasePage):
         messages = [
             el.text.strip()
             for el in self.visible_elements(By.CSS_SELECTOR, self.MESSAGE_SELECTORS)
-            if el.text.strip()
+            if (el.text or "").strip()
         ]
         return " | ".join(messages)
+
+    def _ensure_on_login_form(self) -> None:
+        """Reach the login form without burning 5s when an older session is active."""
+        if not self._has_username_box():
+            self.safe_get(self.base_url)
+            self.wait_for_page_load(timeout=12)
+
+        if not self._has_username_box():
+            # Either redirected into an authenticated dashboard or slow render — check quickly
+            try:
+                self.fast_wait(1.5).until(lambda _d: self._has_username_box())
+            except TimeoutException:
+                self.clear_session()
+                self.safe_get(self.base_url)
+                self.wait_for_page_load(timeout=12)
 
     def login_as(self, username: str, password: str) -> None:
         if not self.base_url:
             raise LoginError("BASE_URL is not configured in .env.")
 
         with self._step(f"Sign in as user '{username}'"):
-            self.driver.get(self.base_url)
-            if not self.is_login_page_displayed(timeout=5):
-                self.clear_session()
-                self.driver.get(self.base_url)
+            self._ensure_on_login_form()
 
-            user_field = self.wait.until(
+            user_field = self.fast_wait(12).until(
                 EC.visibility_of_element_located(self.USERNAME_INPUT)
             )
             user_field.clear()
@@ -91,19 +100,21 @@ class LoginPage(BasePage):
             pass_field.send_keys(password, Keys.ENTER)
 
             try:
-                self.wait.until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
+                self.fast_wait(15).until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
             except TimeoutException as exc:
                 popup = self.get_popup_message() or "no error banner shown"
                 raise LoginError(
-                    f"Login as '{username}' failed. Check dms/.env. Page message: {popup}"
+                    f"Login as '{username}' failed. Check .env credentials. Page message: {popup}"
                 ) from exc
 
     def logout(self) -> None:
         with self._step("Log out of current session"):
-            self.driver.get(f"{self.base_url}{self.LOGOUT_ROUTE}")
-            if not self.is_login_page_displayed(timeout=5):
+            self.safe_get(f"{self.base_url}{self.LOGOUT_ROUTE}")
+            self.wait_for_page_load(timeout=10)
+            if not self._has_username_box():
                 self.clear_session()
-                self.driver.get(self.base_url)
+                self.safe_get(self.base_url)
+                self.wait_for_page_load(timeout=10)
 
     def switch_user(self, username: str, password: str) -> None:
         with self._step(f"Switch session to user '{username}'"):

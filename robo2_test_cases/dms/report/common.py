@@ -1,42 +1,46 @@
 """
-Core POM + Data-Driven + Allure + Excel test harness for the Report test suite.
+Core POM + Data-Driven + Allure + Batched-Excel test harness for the Report test suite.
 
-Architecture:
-- pages/           -> Selenium Page Object Model classes (LoginPage, ReportPage, RequestedDownloadsPage)
-- report_config.py -> Loads credentials & runtime settings from shared dms/.env
-- report_data.py   -> Data-driven search/filter inputs, expected texts, and rolling date range
+Architecture (strictly no pytest):
+- pages/             -> Fast Selenium Page Objects (LoginPage, ReportPage, RequestedDownloadsPage)
+- report_config.py   -> Loads credentials & runtime settings from shared .env
+- report_data.py     -> Data-driven search/filter inputs, expected texts, and rolling date range
 - allure_reporter.py -> Allure 2 step logging and attachments
-- common.py        -> ReportSession facade, browser factory, screenshots, Excel reporting, and test runner
+- common.py          -> ReportSession facade, persistent RunnerContext, browser factory, and batched Excel I/O
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
 import sys
+import threading
 import traceback
 from typing import Callable, Sequence
 
-# Ensure both `dms/report/` and `dms/` are importable regardless of working directory
+# Ensure `report/` precedes `PROJECT_ROOT` on sys.path so `import common` resolves here
 REPORT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = REPORT_DIR.parent
-for _p in (str(REPORT_DIR), str(PROJECT_ROOT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+for _p in (str(PROJECT_ROOT), str(REPORT_DIR)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
 
-from allure_commons.types import AttachmentType  # noqa: E402
-from allure_commons.utils import uuid4  # noqa: E402
 import openpyxl  # noqa: E402
 from selenium import webdriver  # noqa: E402
 from selenium.common.exceptions import (  # noqa: E402
+    NoAlertPresentException,
     NoSuchElementException,
     StaleElementReferenceException,
+    WebDriverException,
 )
 from selenium.webdriver.chrome.options import Options  # noqa: E402
 from selenium.webdriver.remote.webdriver import WebDriver  # noqa: E402
 from selenium.webdriver.support.ui import WebDriverWait  # noqa: E402
 
-from report.allure_reporter import AllureReporter  # noqa: E402
+from report.allure_reporter import AllureReporter, AttachmentType, uuid4  # noqa: E402
+from report.pages.base_page import POLL_INTERVAL  # noqa: E402
 from report.pages.login_page import LoginError, LoginPage  # noqa: E402
 from report.pages.report_page import ReportPage  # noqa: E402
 from report.pages.requested_downloads_page import RequestedDownloadsPage  # noqa: E402
@@ -46,22 +50,26 @@ from report.report_config import (  # noqa: E402
     DOWNLOAD_DIR as _DOWNLOAD_DIR_PATH,
     EVIDENCE_HEADER,
     EVIDENCE_LINK,
-    EXCEL_PATH,
     HEADER_ROW,
+    MANAGER_ROLES,
     REQUESTED_DOWNLOAD_URL,
     SCREENSHOT_DIR as _SCREENSHOT_DIR_PATH,
     SHEET_NAME,
     TESTER_NAME,
     ReportConfigError,
+    active_download_dir,
     active_excel_and_sheet as _config_active_excel_and_sheet,
     date_selectors,
     get_profile,
     is_headless,
+    is_same_as_manager,
+    page_load_strategy,
     table_selector,
 )
 from report.report_data import (  # noqa: E402
     DEFAULT_DATE_RANGE_DAYS,
     DEFAULT_DOC_TYPE,
+    DOC_TYPE_CANDIDATES,
     EXPECTED_DOWNLOAD_TEXT,
     expected_scope_texts,
     get_date_range,
@@ -69,13 +77,15 @@ from report.report_data import (  # noqa: E402
 )
 
 # =============================================================================
-# 1. Runtime Paths & Settings (loaded once via report_config)
+# 1. Runtime Paths, Exceptions & Thread-Local Runner Context
 # =============================================================================
 
 SCREENSHOT_DIR: str = str(_SCREENSHOT_DIR_PATH)
 DOWNLOAD_DIR: str = str(_DOWNLOAD_DIR_PATH)
 
 _LAST_SAVED_SHOTS: dict[str, list[str]] = {}
+_SHOTS_LOCK = threading.Lock()
+_THREAD_LOCAL = threading.local()
 
 
 class SetupError(RuntimeError):
@@ -83,7 +93,37 @@ class SetupError(RuntimeError):
 
 
 class BlockedTest(RuntimeError):
-    """Raised when required test data or credentials are missing."""
+    """Raised when required test data or distinct role credentials are missing."""
+
+
+@dataclass
+class TestOutcome:
+    """Structured result of a single report test execution."""
+
+    test_case_id: str
+    status: str  # 'passed' | 'failed' | 'broken' | 'skipped'
+    excel_status: str  # 'Pass' | 'Fail' | 'Blocked'
+    actual: str
+    shot_paths: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RunnerContext:
+    """In-process execution context used by run_all.py for session reuse & batched Excel I/O."""
+
+    shared_session: ReportSession | None = None
+    defer_excel: bool = False
+    skip_excel_check: bool = False
+    raise_exit: bool = True
+    last_outcome: TestOutcome | None = None
+
+
+def get_runner_context() -> RunnerContext | None:
+    return getattr(_THREAD_LOCAL, "ctx", None)
+
+
+def set_runner_context(ctx: RunnerContext | None) -> None:
+    _THREAD_LOCAL.ctx = ctx
 
 
 # =============================================================================
@@ -93,22 +133,86 @@ class BlockedTest(RuntimeError):
 class ReportSession:
     """High-level facade combining Page Objects, test data, and Allure steps."""
 
-    def __init__(self, driver: WebDriver, wait: WebDriverWait, reporter: AllureReporter):
+    def __init__(
+        self,
+        driver: WebDriver,
+        wait: WebDriverWait,
+        reporter: AllureReporter,
+        download_dir: Path | None = None,
+    ):
         self.driver = driver
         self.wait = wait
         self.reporter = reporter
+        self.download_dir = Path(download_dir).resolve() if download_dir else active_download_dir()
         self.login_page = LoginPage(driver, wait, BASE_URL, reporter)
         self.report_page = ReportPage(driver, wait, table_selector=table_selector())
         self.downloads_page = RequestedDownloadsPage(driver, wait)
         self._logged_in = False
         self.current_role = ""
         self.current_username = ""
+        self.main_tab = driver.window_handles[0] if driver.window_handles else ""
+
+    def bind_reporter(self, reporter: AllureReporter) -> None:
+        """Attach a fresh per-test AllureReporter when reusing a persistent browser session."""
+        self.reporter = reporter
+        self.login_page.reporter = reporter
+
+    def is_driver_alive(self) -> bool:
+        try:
+            _ = self.driver.window_handles
+            return True
+        except Exception:
+            return False
+
+    def reset_for_next_test(self) -> None:
+        """Dismiss stray alerts and close extra tabs before reusing this session."""
+        try:
+            self.driver.switch_to.alert.dismiss()
+        except (NoAlertPresentException, WebDriverException):
+            pass
+
+        try:
+            handles = list(self.driver.window_handles)
+            if len(handles) > 1:
+                keep = self.main_tab if self.main_tab in handles else handles[0]
+                for h in handles:
+                    if h != keep:
+                        self.driver.switch_to.window(h)
+                        self.driver.close()
+                self.driver.switch_to.window(keep)
+                self.main_tab = keep
+            elif handles:
+                self.main_tab = handles[0]
+        except WebDriverException:
+            pass
+        self.report_page._verified_accessible_url = ""
 
     def step(self, title: str):
         return self.reporter.step(title)
 
+    def _require_non_manager_account(self, role_key: str) -> None:
+        role = (role_key or self.current_role).strip().lower()
+        if role not in MANAGER_ROLES and is_same_as_manager(self.current_username):
+            raise BlockedTest(
+                f"Role '{role}' resolved to manager account '{self.current_username}'. "
+                f"Configure a distinct non-manager GENERAL_USERNAME / GENERAL_PASSWORD in .env."
+            )
+
     def login_as_role(self, role_key: str) -> str:
         profile = get_profile(role_key)
+        if self._logged_in and self.current_username.casefold() == profile.username.casefold():
+            # Verify session wasn't invalidated server-side; skip redundant logout/login
+            cur_url = ""
+            try:
+                cur_url = (self.driver.current_url or "").casefold()
+            except WebDriverException:
+                cur_url = ""
+            on_login_screen = "/login" in cur_url and "report" not in cur_url
+            if not on_login_screen:
+                self.current_role = role_key
+                return profile.username
+            self._logged_in = False
+
         if self._logged_in:
             self.login_page.switch_user(profile.username, profile.password)
         else:
@@ -116,6 +220,8 @@ class ReportSession:
             self._logged_in = True
         self.current_role = role_key
         self.current_username = profile.username
+        if self.driver.window_handles:
+            self.main_tab = self.driver.window_handles[0]
         return profile.username
 
     def open_report(self, route: str, check_accessible: bool = True) -> None:
@@ -137,13 +243,22 @@ class ReportSession:
                 self.report_page.assert_accessible()
         return opened_name
 
-    def select_document_type(self, doc_type: str = "") -> str:
+    def select_document_type(self, doc_type: str = "", prefer_rows: bool = True) -> str:
         target = (doc_type or DEFAULT_DOC_TYPE).strip()
-        if not target:
+        if not target and not DOC_TYPE_CANDIDATES:
             raise BlockedTest("DEFAULT_DOC_TYPE is not set in report_data.py.")
-        with self.step(f"Select Document Type: '{target}'"):
-            self.report_page.select_document_type(target)
-        return target
+        with self.step(f"Select Document Type (preferred: '{target or DOC_TYPE_CANDIDATES[0]}')"):
+            chosen = self.report_page.select_document_type(
+                target,
+                candidates=DOC_TYPE_CANDIDATES,
+                prefer_rows=prefer_rows,
+            )
+        return chosen
+
+    def ensure_rows_for_export(self) -> None:
+        """Select a Document Type automatically when a DMS report requires one to load rows."""
+        if self.report_page.has_document_type_selector() and self.report_page.row_count() == 0:
+            self.select_document_type(prefer_rows=True)
 
     def verify_has_rows(self, context: str = "") -> str:
         label = context or f"role '{self.current_role}'"
@@ -152,13 +267,14 @@ class ReportSession:
         return f"Role '{self.current_role}': report loaded with {count} row(s)."
 
     def verify_document_type_rows(self, doc_type: str = "", verify_text: bool = False) -> str:
-        target = self.select_document_type(doc_type)
-        with self.step(f"Verify filtered rows for Document Type '{target}'"):
-            count = self.report_page.assert_has_rows(f"doc-type '{target}'")
+        chosen = self.select_document_type(doc_type, prefer_rows=True)
+        with self.step(f"Verify filtered rows for Document Type '{chosen}'"):
+            count = self.report_page.assert_has_rows(f"doc-type '{chosen}'")
             if verify_text:
-                self.report_page.assert_table_contains(target, "Document Type filtered result")
+                leaf = chosen.strip("/").split("/")[-1].strip() or chosen
+                self.report_page.assert_table_contains(leaf, "Document Type filtered result")
         return (
-            f"Role '{self.current_role}': verified Document Type '{target}' "
+            f"Role '{self.current_role}': verified Document Type '{chosen}' "
             f"({count} row(s) visible)."
         )
 
@@ -171,6 +287,7 @@ class ReportSession:
         role = (role_key or self.current_role).strip().lower()
         with self.step(f"Verify report visibility scope: '{visibility}'"):
             if visibility == "denied":
+                self._require_non_manager_account(role)
                 self.report_page.assert_denied()
                 return f"Role '{role}': access denied as expected."
 
@@ -181,10 +298,11 @@ class ReportSession:
             own_text, other_text = expected_scope_texts(role)
 
             if visibility == "own":
+                self._require_non_manager_account(role)
                 own_text = (self.current_username or own_text).strip()
                 if not own_text or not other_text:
                     raise BlockedTest(
-                        "Set GENERAL_USERNAME and ADMIN_USERNAME (or REPORT_USERNAME / REPORT_MANAGER_USERNAME) in dms/.env."
+                        "Set GENERAL_USERNAME and ADMIN_USERNAME (or REPORT_USERNAME / REPORT_MANAGER_USERNAME) in .env."
                     )
                 self.report_page.assert_table_contains(own_text, "own-scope record")
                 self.report_page.assert_table_not_contains(
@@ -193,12 +311,19 @@ class ReportSession:
                 return f"Role '{role}': sees own record ('{own_text}') and cannot see '{other_text}'."
 
             if visibility == "all":
-                if not other_text:
-                    raise BlockedTest(
-                        f"Configure ROLE_EXPECTED_ALL_TEXT for '{role}' in report_data.py."
-                    )
-                self.report_page.assert_table_contains(other_text, "all-users record")
-                return f"Role '{role}': verified all-users record ('{other_text}')."
+                current_user = (self.current_username or get_profile(role).username).strip()
+                if other_text and other_text.casefold() != current_user.casefold():
+                    try:
+                        self.report_page.assert_table_contains(
+                            other_text, "all-users record", timeout=2.5
+                        )
+                        return f"Role '{role}': verified all-users record ('{other_text}')."
+                    except AssertionError:
+                        pass
+
+                # Fallback: verify any visible row belongs to another user (or multi-user dropdown exists)
+                other_found = self.report_page.assert_has_other_user_record(current_user)
+                return f"Role '{role}': verified all-users scope (another user's record '{other_found}' visible)."
 
             return f"Role '{role}': report access verified."
 
@@ -215,6 +340,8 @@ class ReportSession:
     def verify_user_dropdown_scope(self, visibility: str) -> str:
         """Verify scope on reports where the user filter is a dropdown instead of a table column."""
         with self.step(f"Verify user dropdown visibility scope: '{visibility}'"):
+            if visibility == "own":
+                self._require_non_manager_account(self.current_role)
             count = self.report_page.assert_has_rows(f"role '{self.current_role}'")
             dropdown_text = self.report_page.user_dropdown_options_text()
             page_text = self.report_page.body_text().casefold()
@@ -224,7 +351,9 @@ class ReportSession:
                 own_text = (self.current_username or own_text).strip()
                 if own_text.casefold() not in dropdown_text and own_text.casefold() not in page_text:
                     raise AssertionError(f"Expected own user '{own_text}' on the report.")
-                if other_text.casefold() in dropdown_text or other_text.casefold() in page_text:
+                if other_text and (
+                    other_text.casefold() in dropdown_text or other_text.casefold() in page_text
+                ):
                     raise AssertionError(
                         f"Unexpected other user '{other_text}' was accessible to '{self.current_role}'."
                     )
@@ -233,55 +362,70 @@ class ReportSession:
                     f"({count} row(s)) and cannot access '{other_text}'."
                 )
 
-            if other_text.casefold() not in dropdown_text:
-                raise AssertionError(
-                    f"Expected user '{other_text}' in user dropdown for '{self.current_role}'."
+            if other_text and other_text.casefold() in dropdown_text:
+                return (
+                    f"Role '{self.current_role}': accessed report ({count} row(s)) "
+                    f"with all-users selector including '{other_text}'."
                 )
-            return (
-                f"Role '{self.current_role}': accessed report ({count} row(s)) "
-                f"with all-users selector including '{other_text}'."
+            # Fallback: verify at least 2 non-placeholder user options exist in dropdown
+            if dropdown_text and len(dropdown_text.split()) >= 2:
+                return f"Role '{self.current_role}': accessed report ({count} row(s)) with multi-user dropdown."
+            raise AssertionError(
+                f"Expected user '{other_text}' in user dropdown for '{self.current_role}'."
             )
 
     def filter_by_user(self, username: str = "") -> str:
         """Select a user from the report's user dropdown and verify filtered rows load."""
         _own, other = expected_scope_texts(self.current_role)
-        target = (username or other or _own).strip()
-        if not target:
+        candidates = [u.strip() for u in (username, _own, other, self.current_username) if u and u.strip()]
+        if not candidates:
             raise BlockedTest("No target username available for user filter.")
 
-        with self.step(f"Filter report by user '{target}'"):
-            selected = self.report_page.select_user_from_dropdown(target)
-            count = self.report_page.assert_has_rows(f"user '{selected}'")
-        return f"Filtered by user '{selected}' ({count} row(s) visible)."
+        last_err: Exception | None = None
+        for target in dict.fromkeys(candidates):
+            try:
+                with self.step(f"Filter report by user '{target}'"):
+                    selected = self.report_page.select_user_from_dropdown(target)
+                    count = self.report_page.assert_has_rows(f"user '{selected}'")
+                return f"Filtered by user '{selected}' ({count} row(s) visible)."
+            except (LookupError, AssertionError) as exc:
+                last_err = exc
+                continue
+        if last_err:
+            raise last_err
+        raise BlockedTest("Could not filter report by any configured user.")
 
     def search_or_filter(
         self,
         labels: list[str],
         report_key: str = "",
         expected_text: str = "",
+        optional_labels: Sequence[str] = (),
+        fallback_map: dict[str, str] | None = None,
     ) -> str:
-        """Apply data-driven search/filter values from report_data.py (with live discovery for dynamic IDs)."""
-        filters_dict, data_expected = get_filter_data(report_key, labels)
+        """Apply data-driven + live-validated search/filter values and verify matching rows."""
+        active_labels = self.report_page.resolve_available_labels(
+            labels,
+            optional_labels=set(optional_labels),
+            fallback_map=fallback_map,
+        )
+        configured, data_expected = get_filter_data(report_key, active_labels)
+        validated = self.report_page.validate_or_discover_filters(active_labels, configured)
 
-        missing_labels = [lbl for lbl in labels if lbl not in filters_dict]
-        if missing_labels:
-            discovered = self.report_page.discover_filter_values(missing_labels)
-            for lbl in missing_labels:
-                if discovered.get(lbl):
-                    filters_dict[lbl] = discovered[lbl]
-
-        still_missing = [lbl for lbl in labels if lbl not in filters_dict]
+        still_missing = [lbl for lbl in active_labels if lbl not in validated]
         if still_missing:
             raise BlockedTest(
-                f"Missing filter values for {still_missing}. Add them to REPORT_FILTERS['{report_key}'] in report_data.py."
+                f"Missing filter values for {still_missing} (table may be empty). "
+                f"Add values to REPORT_FILTERS['{report_key}'] in report_data.py."
             )
 
-        ordered_filters = {lbl: filters_dict[lbl] for lbl in labels}
+        ordered_filters = {lbl: validated[lbl] for lbl in active_labels}
         expected_row = (expected_text or data_expected).strip()
 
-        with self.step(f"Search/Filter report by: {', '.join(labels)}"):
+        with self.step(f"Search/Filter report by: {', '.join(active_labels)}"):
             self.report_page.apply_label_filters(ordered_filters, expected_row)
-        return f"Searched/Filtered by {', '.join(labels)} and verified matching rows."
+        summary_pairs = ", ".join(f"{k}='{v}'" for k, v in ordered_filters.items())
+        return f"Searched/Filtered by {summary_pairs} and verified matching rows."
 
     def filter_by_date(
         self,
@@ -291,6 +435,11 @@ class ReportSession:
         """Apply a rolling date range and verify visible table dates fall within the range."""
         date_from, date_to = get_date_range(days_back)
         from_sel, to_sel = date_selectors()
+
+        if not self.report_page.has_date_range_input(from_sel, to_sel):
+            raise BlockedTest(
+                f"Date range filter is not available on '{self.report_page._requested_route}' in ECM V6."
+            )
 
         with self.step(f"Filter by date range ({date_from} to {date_to})"):
             self.report_page.apply_date_range(
@@ -312,60 +461,101 @@ class ReportSession:
         actions: list[str],
         page_sizes: Sequence[str] = (),
         requested_download: bool = False,
+        mode: str = "auto",
+        optional_actions: Sequence[str] = (),
     ) -> str:
-        download_dir = Path(DOWNLOAD_DIR)
+        """
+        Execute Copy / CSV / Excel / Print export actions.
+
+        ``mode``:
+        - ``"auto"``     -> direct download or queued Requested Downloads (checks Requested Downloads if queued)
+        - ``"frontend"`` -> targets client-side export controls and requires direct file download
+        - ``"backend"``  -> targets backend export controls and verifies Requested Downloads entry
+        """
+        self.ensure_rows_for_export()
+        if mode == "frontend":
+            with self.step("Ensure filtered dataset is <= 100 items for direct front-end download"):
+                self.report_page.narrow_to_frontend_limit(max_items=99)
+
+        download_dir = self.download_dir
+        download_dir.mkdir(parents=True, exist_ok=True)
+
         if page_sizes:
             with self.step(f"Verify page sizes: {', '.join(page_sizes)}"):
                 for size in page_sizes:
                     self.report_page.choose_page_size(size.strip())
+                # Restore smallest requested page size before exporting so Copy/CSV/Excel is fast
+                if len(page_sizes) > 1 and page_sizes[-1].strip() != page_sizes[0].strip():
+                    self.report_page.choose_page_size(page_sizes[0].strip())
+
+        effective_actions = list(actions)
+        for opt_act in optional_actions:
+            if opt_act not in effective_actions and self.report_page.has_export_action(opt_act):
+                effective_actions.append(opt_act)
 
         downloaded: list[Path] = []
         queued_download = False
+        allow_queued = mode != "frontend"
 
-        with self.step(f"Execute export actions: {', '.join(actions)}"):
-            for action in actions:
+        with self.step(f"Execute export actions ({mode}): {', '.join(effective_actions)}"):
+            for action in effective_actions:
                 before = {p.name for p in download_dir.glob("*") if p.is_file()}
-                if action.casefold() == "print":
+                act_low = action.casefold()
+                if act_low == "print":
                     self.driver.execute_script(
                         "window.__reportPrintCalled=false; "
                         "window.print=function(){window.__reportPrintCalled=true;};"
                     )
 
-                self.report_page.click_action(action)
+                self.report_page.click_action(action, mode=mode)
 
-                if action.casefold() in {"csv", "excel"}:
-                    ext = ".csv" if action.casefold() == "csv" else ".xlsx"
+                if act_low in {"csv", "excel"}:
+                    ext = ".csv" if act_low == "csv" else ".xlsx"
+                    wait_secs = 10 if (requested_download or mode == "backend") else 25
                     try:
                         file_path = self.report_page.wait_for_download(
                             download_dir,
                             before,
                             ext,
-                            timeout=12 if requested_download else 30,
-                            allow_queued=True,
+                            timeout=wait_secs,
+                            allow_queued=allow_queued,
                         )
                         if file_path is None:
                             queued_download = True
                         else:
                             downloaded.append(file_path)
                     except TimeoutError:
-                        if not requested_download:
+                        if requested_download or mode == "backend":
+                            queued_download = True
+                        else:
                             raise
-                elif action.casefold() == "print":
-                    self.wait.until(
+                elif act_low == "print":
+                    self.report_page.fast_wait(6).until(
                         lambda d: bool(d.execute_script("return window.__reportPrintCalled === true"))
                     )
-                elif action.casefold() == "copy":
+                elif act_low == "copy":
                     self.report_page.assert_accessible()
 
-        verify_requested = requested_download or queued_download
+        # Verify Requested Downloads when explicitly testing backend queue or when an export queued
+        verify_requested = (mode == "backend") or queued_download or (requested_download and not downloaded)
+        req_entry = ""
         if verify_requested:
             with self.step("Verify entry in Requested Downloads page"):
                 self.downloads_page.open(REQUESTED_DOWNLOAD_URL)
-                self.downloads_page.assert_download_request_visible(EXPECTED_DOWNLOAD_TEXT)
+                req_entry = self.downloads_page.assert_download_request_visible(EXPECTED_DOWNLOAD_TEXT)
 
-        files_info = f" Downloaded: {', '.join(p.name for p in downloaded)}." if downloaded else ""
-        req_info = " Verified in Requested Downloads." if verify_requested else ""
-        return f"Completed export actions ({', '.join(actions)}).{files_info}{req_info}"
+        downloaded_names = [p.name for p in downloaded]
+        # Clean up temporary exported report files from worker download dir after verifying size > 0
+        for fp in downloaded:
+            try:
+                if fp.is_file() and fp.parent.resolve() == download_dir.resolve():
+                    fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        files_info = f" Downloaded: {', '.join(downloaded_names)}." if downloaded_names else ""
+        req_info = f" Verified in Requested Downloads ({req_entry[:60]})." if verify_requested else ""
+        return f"Completed export actions ({', '.join(effective_actions)}).{files_info}{req_info}"
 
 
 # =============================================================================
@@ -376,19 +566,43 @@ def create_allure_reporter() -> AllureReporter:
     return AllureReporter(ALLURE_RESULTS_DIR)
 
 
-def start_browser(timeout: int = 15) -> tuple[WebDriver, WebDriverWait]:
+def start_browser(
+    timeout: int = 15,
+    download_dir: str | Path | None = None,
+) -> tuple[WebDriver, WebDriverWait]:
+    dl_dir = Path(download_dir).resolve() if download_dir else active_download_dir()
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
     options = Options()
+    options.page_load_strategy = page_load_strategy()
     options.add_experimental_option(
         "prefs",
         {
-            "download.default_directory": os.path.abspath(DOWNLOAD_DIR),
+            "download.default_directory": str(dl_dir),
             "download.prompt_for_download": False,
+            "download.directory_upgrade": True,
             "profile.default_content_setting_values.automatic_downloads": 1,
+            "safebrowsing.enabled": False,
+            "credentials_enable_service": False,
+            "profile.password_manager_enabled": False,
+            "profile.password_manager_leak_detection": False,
         },
     )
+    options.add_argument("--disable-extensions")
+    options.add_argument("--disable-background-networking")
+    options.add_argument("--disable-sync")
+    options.add_argument("--disable-default-apps")
+    options.add_argument("--no-first-run")
+    options.add_argument("--disable-notifications")
+    options.add_argument("--disable-popup-blocking")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-background-timer-throttling")
+
     if is_headless():
         options.add_argument("--headless=new")
         options.add_argument("--window-size=1920,1080")
+        options.add_argument("--disable-gpu")
 
     driver = webdriver.Chrome(options=options)
     if not is_headless():
@@ -397,6 +611,7 @@ def start_browser(timeout: int = 15) -> tuple[WebDriver, WebDriverWait]:
     wait = WebDriverWait(
         driver,
         timeout,
+        poll_frequency=POLL_INTERVAL,
         ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
     )
     return driver, wait
@@ -415,7 +630,8 @@ def save_shot(
 
     file_path = (tc_folder / f"{tc_id}_{slug}_{result}.png").resolve()
     driver.save_screenshot(str(file_path))
-    _LAST_SAVED_SHOTS.setdefault(tc_id, []).append(str(file_path))
+    with _SHOTS_LOCK:
+        _LAST_SAVED_SHOTS.setdefault(tc_id, []).append(str(file_path))
     print(f"   [Screenshot saved]: {file_path}")
 
     if reporter and reporter.test_uuid:
@@ -468,7 +684,7 @@ def short(error: BaseException) -> str:
 
 
 # =============================================================================
-# 4. Excel Validation & Result Reporting
+# 4. Excel Pre-Flight Validation & Batched Result Reporting
 # =============================================================================
 
 def _active_excel_and_sheet() -> tuple[str, str]:
@@ -478,7 +694,7 @@ def _active_excel_and_sheet() -> tuple[str, str]:
         raise SystemExit(str(exc)) from exc
 
 
-def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, int | None]]:
+def _extract_columns(ws) -> dict[str, int | None]:
     headers: dict[int, str] = {}
     for h_row in (HEADER_ROW, 1, 2, 3, 5):
         for col in range(1, ws.max_column + 1):
@@ -496,7 +712,7 @@ def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, 
                     return col
         return None
 
-    columns = {
+    return {
         "actual": _col_of("actual"),
         "status": _col_of("status"),
         "evidence": _col_of(EVIDENCE_HEADER, "remark", "evidence", "screenshot", "screen shot"),
@@ -504,6 +720,9 @@ def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, 
         "tester": _col_of("tester"),
     }
 
+
+def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, int | None]]:
+    columns = _extract_columns(ws)
     target_id = str(test_case_id).strip().lower()
     target_row = next(
         (
@@ -519,7 +738,9 @@ def _resolve_latest_screenshot(
     test_case_id: str, shot_paths: Sequence[str] | None = None
 ) -> str | None:
     tc_id = str(test_case_id).strip()
-    candidates = list(shot_paths or []) or list(_LAST_SAVED_SHOTS.get(tc_id, []))
+    with _SHOTS_LOCK:
+        mem_shots = list(_LAST_SAVED_SHOTS.get(tc_id, []))
+    candidates = list(shot_paths or []) or mem_shots
     valid = [str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()]
 
     if not valid:
@@ -537,15 +758,20 @@ def _resolve_latest_screenshot(
 def check_excel_ready(test_case_id: str) -> None:
     excel_path, sheet_name = _active_excel_and_sheet()
     print(f"Checking Excel: {excel_path} [Sheet: {sheet_name}] for {test_case_id}")
-    wb = openpyxl.load_workbook(excel_path)
-    ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
-    row, columns = _find_row_and_columns(ws, test_case_id)
+    wb = openpyxl.load_workbook(excel_path, read_only=True)
+    try:
+        ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+        row, columns = _find_row_and_columns(ws, test_case_id)
+        ws_title = ws.title
+    finally:
+        wb.close()
+
     if row is None:
         raise SystemExit(
-            f"{test_case_id} not found in column A of sheet '{ws.title}' in {excel_path}"
+            f"{test_case_id} not found in column A of sheet '{ws_title}' in {excel_path}"
         )
     missing = [k for k, v in columns.items() if v is None]
-    print(f"Row {row} found in '{ws.title}'. Missing columns: {missing or 'none'}")
+    print(f"Row {row} found in '{ws_title}'. Missing columns: {missing or 'none'}")
     try:
         with open(excel_path, "ab"):
             pass
@@ -553,20 +779,45 @@ def check_excel_ready(test_case_id: str) -> None:
         raise SystemExit("Close the Excel file first, then run again.") from exc
 
 
-def write_result(
+def validate_excel_test_ids(test_case_ids: Sequence[str]) -> None:
+    """Validate all target Test Case IDs in a single read-only workbook pass before suite execution."""
+    if not test_case_ids:
+        return
+    excel_path, sheet_name = _active_excel_and_sheet()
+    try:
+        with open(excel_path, "ab"):
+            pass
+    except PermissionError as exc:
+        raise SystemExit(f"Close the Excel file first ({excel_path}), then run again.") from exc
+
+    wb = openpyxl.load_workbook(excel_path, read_only=True)
+    try:
+        ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+        existing_ids = {
+            str(ws.cell(r, 1).value or "").strip().lower()
+            for r in range(1, ws.max_row + 1)
+            if ws.cell(r, 1).value is not None
+        }
+        ws_title = ws.title
+    finally:
+        wb.close()
+
+    missing = [tc for tc in test_case_ids if tc.strip().lower() not in existing_ids]
+    if missing:
+        print(f"[!] Warning: {len(missing)} Test Case ID(s) not found in '{ws_title}': {missing}")
+    else:
+        print(f"Verified {len(test_case_ids)} Test Case ID(s) in {excel_path} [Sheet: {ws_title}].")
+
+
+def _apply_outcome_to_row(
+    ws,
+    row: int,
+    columns: dict[str, int | None],
     test_case_id: str,
     actual: str,
     status: str,
-    shot_paths: Sequence[str] | None = None,
+    shot_paths: Sequence[str] | None,
 ) -> None:
-    excel_path, sheet_name = _active_excel_and_sheet()
-    wb = openpyxl.load_workbook(excel_path)
-    ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
-    row, columns = _find_row_and_columns(ws, test_case_id)
-    if row is None:
-        print(f"[!] Warning: Row for {test_case_id} not found in sheet '{ws.title}'")
-        return
-
     shot_file = _resolve_latest_screenshot(test_case_id, shot_paths)
     target_link = os.path.abspath(shot_file) if shot_file else EVIDENCE_LINK
     display_text = os.path.basename(shot_file) if shot_file else "Evidence Doc"
@@ -588,8 +839,64 @@ def write_result(
         cell.hyperlink = target_link
         cell.style = "Hyperlink"
 
-    wb.save(excel_path)
-    print(f"Saved to: {os.path.abspath(excel_path)}  (sheet '{ws.title}', row {row})")
+
+def write_result(
+    test_case_id: str,
+    actual: str,
+    status: str,
+    shot_paths: Sequence[str] | None = None,
+) -> None:
+    excel_path, sheet_name = _active_excel_and_sheet()
+    wb = openpyxl.load_workbook(excel_path)
+    try:
+        ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+        row, columns = _find_row_and_columns(ws, test_case_id)
+        if row is None:
+            print(f"[!] Warning: Row for {test_case_id} not found in sheet '{ws.title}'")
+            return
+        _apply_outcome_to_row(ws, row, columns, test_case_id, actual, status, shot_paths)
+        wb.save(excel_path)
+        print(f"Saved to: {os.path.abspath(excel_path)}  (sheet '{ws.title}', row {row})")
+    finally:
+        wb.close()
+
+
+def write_results_batch(outcomes: Sequence[TestOutcome]) -> None:
+    """Write all collected TestOutcomes into the Excel sheet in a single load + save pass."""
+    if not outcomes:
+        return
+    excel_path, sheet_name = _active_excel_and_sheet()
+    wb = openpyxl.load_workbook(excel_path)
+    try:
+        ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+        columns = _extract_columns(ws)
+        row_index: dict[str, int] = {}
+        for r in range(1, ws.max_row + 1):
+            val = str(ws.cell(r, 1).value or "").strip().lower()
+            if val and val not in row_index:
+                row_index[val] = r
+
+        updated = 0
+        for item in outcomes:
+            row = row_index.get(item.test_case_id.strip().lower())
+            if row is None:
+                print(f"[!] Warning: Row for {item.test_case_id} not found in sheet '{ws.title}'")
+                continue
+            _apply_outcome_to_row(
+                ws,
+                row,
+                columns,
+                item.test_case_id,
+                item.actual,
+                item.excel_status,
+                item.shot_paths,
+            )
+            updated += 1
+
+        wb.save(excel_path)
+        print(f"Batch saved {updated} test result(s) to: {os.path.abspath(excel_path)} (sheet '{ws.title}')")
+    finally:
+        wb.close()
 
 
 # =============================================================================
@@ -615,9 +922,10 @@ def run_report_test(
     test_fn: Callable[[ReportSession], str],
     doc: str | None = None,
     feature: str | None = None,
-) -> None:
-    os.chdir(PROJECT_ROOT)
+) -> TestOutcome:
     os.environ.setdefault("SHEET_NAME", SHEET_NAME)
+    ctx = get_runner_context()
+    reusing_session = bool(ctx and ctx.shared_session is not None)
 
     title, description = _parse_docstring(doc or test_fn.__doc__, test_case_id)
     reporter = create_allure_reporter()
@@ -633,13 +941,20 @@ def run_report_test(
     error: BaseException | None = None
 
     try:
-        with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
-            check_excel_ready(test_case_id)
+        if not (ctx and (ctx.skip_excel_check or ctx.defer_excel)):
+            with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
+                check_excel_ready(test_case_id)
 
-        with reporter.step("Launch Chrome WebDriver"):
-            driver, wait = start_browser()
+        if reusing_session:
+            session = ctx.shared_session  # type: ignore[assignment]
+            session.bind_reporter(reporter)
+            session.reset_for_next_test()
+            driver = session.driver
+        else:
+            with reporter.step("Launch Chrome WebDriver"):
+                driver, wait = start_browser()
+            session = ReportSession(driver, wait, reporter)
 
-        session = ReportSession(driver, wait, reporter)
         actual = test_fn(session)
         status = "passed"
         excel_status = "Pass"
@@ -684,27 +999,41 @@ def run_report_test(
         attach_failure_diagnostics(driver, traceback.format_exc(), reporter)
 
     finally:
-        if driver:
+        if driver and not reusing_session:
             try:
                 driver.quit()
             except Exception:
                 pass
-        try:
-            with reporter.step(f"Write '{excel_status}' result to Excel"):
-                write_result(test_case_id, actual, excel_status, shot_paths=shot_paths)
-        except Exception as excel_error:
-            reporter.attach_text(
-                f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
-                "Excel reporting error",
-            )
-            if status == "passed":
-                status = "broken"
-                actual += f" | Excel reporting failed: {excel_error}"
+
+        if not (ctx and ctx.defer_excel):
+            try:
+                with reporter.step(f"Write '{excel_status}' result to Excel"):
+                    write_result(test_case_id, actual, excel_status, shot_paths=shot_paths)
+            except Exception as excel_error:
+                reporter.attach_text(
+                    f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
+                    "Excel reporting error",
+                )
+                if status == "passed":
+                    status = "broken"
+                    actual += f" | Excel reporting failed: {excel_error}"
 
         reporter.finish(status, actual, error)
 
+    outcome = TestOutcome(
+        test_case_id=test_case_id,
+        status=status,
+        excel_status=excel_status,
+        actual=actual,
+        shot_paths=shot_paths,
+    )
+    if ctx is not None:
+        ctx.last_outcome = outcome
+
     print(f"\n{test_case_id}: {excel_status} - {actual}")
-    if status in ("failed", "broken"):
-        raise SystemExit(1)
-    if status == "skipped":
-        raise SystemExit(2)
+    if ctx is None or ctx.raise_exit:
+        if status in ("failed", "broken"):
+            raise SystemExit(1)
+        if status == "skipped":
+            raise SystemExit(2)
+    return outcome

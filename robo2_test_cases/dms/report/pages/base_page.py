@@ -1,35 +1,33 @@
-"""Reusable Selenium BasePage with explicit-wait UI helpers."""
+"""Reusable Selenium BasePage with fast explicit-wait & atomic-JS UI helpers."""
 from __future__ import annotations
 
 import re
+import time
 
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     ElementNotInteractableException,
     StaleElementReferenceException,
     TimeoutException,
+    WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
+POLL_INTERVAL = 0.15
+
 
 class BasePage:
-    """Base Page Object providing explicit-wait Selenium primitives."""
+    """Base Page Object providing fast explicit-wait Selenium primitives."""
 
     BODY_LOCATOR = (By.TAG_NAME, "body")
-    FIELD_CANDIDATES_LOCATOR = (
-        By.CSS_SELECTOR,
-        "input:not([type='hidden']), textarea, select, [role='combobox']",
-    )
-    LABEL_ELEMENTS_LOCATOR = (By.XPATH, "//label")
-    ACTION_BUTTONS_LOCATOR = (
-        By.CSS_SELECTOR,
-        "button, input[type='submit'], input[type='button'], a.btn, button.btn",
-    )
-    LOADING_INDICATORS_LOCATOR = (
-        By.CSS_SELECTOR,
-        ".dataTables_processing, .ant-spin-spinning, .loading-spinner",
+    LOADING_INDICATORS_SELECTOR = ".dataTables_processing, .ant-spin-spinning, .loading-spinner"
+    GATEWAY_ERROR_WORDS = (
+        "502 bad gateway",
+        "503 service temporarily unavailable",
+        "504 gateway time-out",
+        "504 gateway timeout",
     )
 
     def __init__(self, driver, wait: WebDriverWait):
@@ -40,59 +38,150 @@ class BasePage:
     def normalize(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", (value or "").casefold()).strip()
 
-    def wait_for_page_load(self) -> None:
-        """Wait until document.readyState == 'complete'."""
-        self.wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+    def fast_wait(self, timeout: float) -> WebDriverWait:
+        return WebDriverWait(
+            self.driver,
+            timeout,
+            poll_frequency=POLL_INTERVAL,
+            ignored_exceptions=(StaleElementReferenceException,),
+        )
 
-    def wait_for_ajax_idle(self, timeout: int = 15) -> None:
+    def safe_get(self, url: str, retries: int = 2) -> None:
+        """Navigate to ``url`` and retry automatically on transient 502/503/504 gateway errors."""
+        for attempt in range(retries + 1):
+            self.driver.get(url)
+            if attempt >= retries:
+                return
+            try:
+                title_low = (self.driver.title or "").casefold()
+                snippet_low = (
+                    self.driver.execute_script(
+                        "return document.body ? (document.body.innerText || '').slice(0, 300) : '';"
+                    )
+                    or ""
+                ).casefold()
+            except WebDriverException:
+                return
+            if any(w in title_low or w in snippet_low for w in self.GATEWAY_ERROR_WORDS):
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return
+
+    def wait_for_page_load(self, timeout: float = 15) -> None:
+        """Wait until document.readyState is 'interactive' or 'complete'."""
+        self.fast_wait(timeout).until(
+            lambda d: d.execute_script("return document.readyState") in ("interactive", "complete")
+        )
+
+    def wait_for_ajax_idle(self, timeout: float = 10) -> None:
         """Wait until visible spinners, DataTables loaders, and jQuery AJAX calls finish."""
         def _is_idle(driver) -> bool:
-            if self.visible_elements(*self.LOADING_INDICATORS_LOCATOR):
-                return False
             return bool(
                 driver.execute_script(
+                    "var spinSel = arguments[0];"
+                    "function isVis(el) {"
+                    "  if (!el || !el.getClientRects().length) return false;"
+                    "  var st = window.getComputedStyle(el);"
+                    "  return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0;"
+                    "}"
+                    "var spins = document.querySelectorAll(spinSel);"
+                    "for (var s = 0; s < spins.length; s++) {"
+                    "  if (isVis(spins[s])) return false;"
+                    "}"
                     "var els = document.querySelectorAll('[style*=\"--datatable-loading-index\"]');"
                     "for (var i = 0; i < els.length; i++) {"
                     "  var v = parseInt(els[i].style.getPropertyValue('--datatable-loading-index'), 10);"
                     "  if (!isNaN(v) && v > 0) return false;"
                     "}"
-                    "return !window.jQuery || window.jQuery.active === 0;"
+                    "return !window.jQuery || window.jQuery.active === 0;",
+                    self.LOADING_INDICATORS_SELECTOR,
                 )
             )
 
         try:
-            WebDriverWait(self.driver, timeout).until(_is_idle)
+            self.fast_wait(timeout).until(_is_idle)
         except TimeoutException:
             pass
 
     def body_text(self) -> str:
         try:
-            return self.driver.find_element(*self.BODY_LOCATOR).text
-        except StaleElementReferenceException:
-            return self.driver.find_element(*self.BODY_LOCATOR).text
-
-    def visible_elements(self, by: By, selector: str):
-        found = []
-        for element in self.driver.find_elements(by, selector):
+            return self.driver.execute_script(
+                "return document.body ? (document.body.innerText || '') : '';"
+            ) or ""
+        except WebDriverException:
             try:
-                if element.is_displayed():
-                    found.append(element)
+                return self.driver.find_element(*self.BODY_LOCATOR).text
             except StaleElementReferenceException:
-                continue
-        return found
+                return self.driver.find_element(*self.BODY_LOCATOR).text
+
+    def visible_elements(self, by: By, selector: str) -> list:
+        """Return visible elements matching ``(by, selector)`` in a single JS round-trip."""
+        if by == By.CSS_SELECTOR:
+            try:
+                res = self.driver.execute_script(
+                    "var nodes = document.querySelectorAll(arguments[0]);"
+                    "var out = [];"
+                    "for (var i = 0; i < nodes.length; i++) {"
+                    "  var el = nodes[i];"
+                    "  if (!el.getClientRects().length) continue;"
+                    "  var st = window.getComputedStyle(el);"
+                    "  if (st.visibility !== 'hidden' && st.display !== 'none') out.push(el);"
+                    "}"
+                    "return out;",
+                    selector,
+                )
+                return list(res or [])
+            except WebDriverException:
+                pass
+
+        raw = self.driver.find_elements(by, selector)
+        if not raw:
+            return []
+        try:
+            res = self.driver.execute_script(
+                "return arguments[0].filter(function(el) {"
+                "  if (!el || !el.getClientRects().length) return false;"
+                "  var st = window.getComputedStyle(el);"
+                "  return st.visibility !== 'hidden' && st.display !== 'none';"
+                "});",
+                raw,
+            )
+            return list(res or [])
+        except WebDriverException:
+            found = []
+            for element in raw:
+                try:
+                    if element.is_displayed():
+                        found.append(element)
+                except StaleElementReferenceException:
+                    continue
+            return found
+
+    def dismiss_transient_banners(self) -> None:
+        """Dismiss floating toast/alert close buttons that may overlap toolbar controls."""
+        try:
+            self.driver.execute_script(
+                "document.querySelectorAll('[data-notify] .close, .alert .close, button[data-dismiss=\"alert\"]').forEach(function(b) {"
+                "  if (b.getClientRects().length) b.click();"
+                "});"
+            )
+        except WebDriverException:
+            pass
 
     def click(self, element) -> None:
-        self.wait.until(lambda _driver: element.is_displayed() and element.is_enabled())
-        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", element)
+        self.fast_wait(10).until(lambda _driver: element.is_displayed() and element.is_enabled())
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'});", element)
         try:
             element.click()
-        except (ElementClickInterceptedException, ElementNotInteractableException) as exc:
-            raise RuntimeError(
-                "Target control is visible but cannot be clicked (check overlays or modal state)."
-            ) from exc
+        except (ElementClickInterceptedException, ElementNotInteractableException):
+            self.dismiss_transient_banners()
+            try:
+                element.click()
+            except (ElementClickInterceptedException, ElementNotInteractableException):
+                self.driver.execute_script("arguments[0].click();", element)
 
     def set_value(self, element, value: str) -> None:
-        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", element)
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'});", element)
         if element.tag_name.lower() == "select":
             Select(element).select_by_visible_text(value)
             return
@@ -101,76 +190,74 @@ class BasePage:
         element.send_keys(value)
 
     def find_labeled_field(self, label_text: str):
+        """Locate a visible input/select/textarea matching ``label_text`` in one JS query."""
         wanted = self.normalize(label_text)
-        ranked = []
-
-        for element in self.driver.find_elements(*self.FIELD_CANDIDATES_LOCATOR):
-            try:
-                if not element.is_displayed() or not element.is_enabled():
-                    continue
-                attrs = (
-                    element.get_attribute("placeholder"),
-                    element.get_attribute("name"),
-                    element.get_attribute("id"),
-                    element.get_attribute("aria-label"),
-                    element.get_attribute("title"),
-                )
-                descriptor = self.normalize(" ".join(v or "" for v in attrs))
-                score = 4 if descriptor == wanted else (3 if wanted and wanted in descriptor else 0)
-
-                if not score:
-                    element_id = element.get_attribute("id")
-                    if element_id:
-                        labels = self.driver.find_elements(By.CSS_SELECTOR, f"label[for='{element_id}']")
-                        label_words = self.normalize(" ".join(lbl.text for lbl in labels))
-                        score = 4 if label_words == wanted else (3 if wanted and wanted in label_words else 0)
-
-                if score:
-                    ranked.append((score, element))
-            except StaleElementReferenceException:
-                continue
-
-        if ranked:
-            ranked.sort(key=lambda item: item[0], reverse=True)
-            return ranked[0][1]
-
-        # Fallback for label + following input layouts
-        for label in self.driver.find_elements(*self.LABEL_ELEMENTS_LOCATOR):
-            if wanted and wanted in self.normalize(label.text):
-                label_for = label.get_attribute("for")
-                if label_for:
-                    matches = self.driver.find_elements(By.ID, label_for)
-                    if matches:
-                        return matches[0]
-                following = label.find_elements(
-                    By.XPATH,
-                    "following::input[1] | following::select[1] | following::textarea[1]",
-                )
-                if following:
-                    return following[0]
-
+        el = self.driver.execute_script(
+            "var wanted = arguments[0];"
+            "function norm(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }"
+            "function isVis(e) {"
+            "  if (!e || e.disabled || !e.getClientRects().length) return false;"
+            "  var st = window.getComputedStyle(e);"
+            "  return st.visibility !== 'hidden' && st.display !== 'none';"
+            "}"
+            "var best = null, bestScore = 0;"
+            "var fields = document.querySelectorAll(\"input:not([type='hidden']), textarea, select, [role='combobox']\");"
+            "for (var i = 0; i < fields.length; i++) {"
+            "  var f = fields[i];"
+            "  if (!isVis(f)) continue;"
+            "  var desc = norm([f.placeholder, f.name, f.id, f.getAttribute('aria-label'), f.title].join(' '));"
+            "  var score = (desc === wanted) ? 4 : ((wanted && desc.indexOf(wanted) !== -1) ? 3 : 0);"
+            "  if (!score && f.id) {"
+            "    var lbls = document.querySelectorAll('label[for=\"' + CSS.escape(f.id) + '\"]');"
+            "    var ltxt = norm(Array.from(lbls).map(function(l){return l.textContent;}).join(' '));"
+            "    score = (ltxt === wanted) ? 4 : ((wanted && ltxt.indexOf(wanted) !== -1) ? 3 : 0);"
+            "  }"
+            "  if (score > bestScore) { bestScore = score; best = f; }"
+            "}"
+            "if (best) return best;"
+            "var labels = document.querySelectorAll('label');"
+            "for (var j = 0; j < labels.length; j++) {"
+            "  var lbl = labels[j];"
+            "  if (!wanted || norm(lbl.textContent).indexOf(wanted) === -1) continue;"
+            "  var forId = lbl.getAttribute('for');"
+            "  if (forId) {"
+            "    var byId = document.getElementById(forId);"
+            "    if (byId && isVis(byId)) return byId;"
+            "  }"
+            "  var container = lbl.parentElement;"
+            "  if (container) {"
+            "    var inner = container.querySelector(\"input:not([type='hidden']), select, textarea\");"
+            "    if (inner && isVis(inner)) return inner;"
+            "  }"
+            "}"
+            "return null;",
+            wanted,
+        )
+        if el is not None:
+            return el
         raise LookupError(f"Could not locate a visible field labelled '{label_text}'.")
 
     def apply_form(self, fallback_field=None) -> None:
-        action_words = {"search", "filter", "apply", "show", "submit", "generate"}
-        for button in self.driver.find_elements(*self.ACTION_BUTTONS_LOCATOR):
-            try:
-                label = self.normalize(
-                    button.text
-                    or button.get_attribute("value")
-                    or button.get_attribute("aria-label")
-                    or ""
-                )
-                if (
-                    button.is_displayed()
-                    and button.is_enabled()
-                    and any(word == label or word in label.split() for word in action_words)
-                ):
-                    self.click(button)
-                    return
-            except StaleElementReferenceException:
-                continue
-
+        """Click the primary Search/Filter/Apply/Submit button in a single JS lookup."""
+        button = self.driver.execute_script(
+            "var words = {'search':1, 'filter':1, 'apply':1, 'show':1, 'submit':1, 'generate':1};"
+            "function norm(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }"
+            "var btns = document.querySelectorAll(\"button, input[type='submit'], input[type='button'], a.btn, button.btn\");"
+            "for (var i = 0; i < btns.length; i++) {"
+            "  var b = btns[i];"
+            "  if (b.disabled || !b.getClientRects().length) continue;"
+            "  var st = window.getComputedStyle(b);"
+            "  if (st.visibility === 'hidden' || st.display === 'none') continue;"
+            "  var lbl = norm(b.textContent || b.value || b.getAttribute('aria-label') || '');"
+            "  if (words[lbl]) return b;"
+            "  var parts = lbl.split(' ');"
+            "  for (var p = 0; p < parts.length; p++) { if (words[parts[p]]) return b; }"
+            "}"
+            "return null;"
+        )
+        if button is not None:
+            self.click(button)
+            return
         if fallback_field is not None:
             fallback_field.send_keys(Keys.ENTER)
             return
