@@ -12,7 +12,7 @@ TEST_CASE_ID = "DMS-TC002"
 
 def attach_ext(ext: str):
     def _scenario(session: c.DmsSession) -> tuple[bool, str]:
-        return session.upload.attach_file_check(ext)
+        return session.upload.attach_file_check(ext, reload_page=False)
 
     return _scenario
 

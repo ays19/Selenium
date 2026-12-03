@@ -17,7 +17,8 @@ def download_document(session: c.DmsSession) -> tuple[bool, str]:
     file_name = session.document.download_current()
     if not file_name:
         return False, "no file was downloaded after clicking Download"
-    full_path = os.path.join(c.DOWNLOAD_DIR, file_name)
+    full_path = os.path.join(str(c.cfg.active_download_dir()), file_name)
+    session.upload._local_temp_files.append(full_path)
     size = os.path.getsize(full_path) if os.path.isfile(full_path) else 0
     if size <= 0 or not file_name.lower().endswith(".pdf"):
         return False, f"unexpected downloaded file '{file_name}' ({size} bytes)"

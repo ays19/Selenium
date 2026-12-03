@@ -2368,6 +2368,12 @@ class WorkflowFlowsMixin:
 
         with self.step(f"Turn on Reminder filter in {queue_key} queue"):
             self.cases.filter_by_reminder(True)
+            if self.cases.row_count() == 0 and ensure_reminder_fn is not None:
+                # Existing reminder icons in the table may have already expired; set a fresh future reminder and retry
+                self.open_queue(route, label)
+                ensure_reminder_fn()
+                self.open_queue(route, label)
+                self.cases.filter_by_reminder(True)
             shown_rows = self.cases.assert_all_rows_reminder()
 
         with self.step(f"Turn off Reminder filter in {queue_key} queue"):

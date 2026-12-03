@@ -93,6 +93,55 @@ def is_headless() -> bool:
     return env_bool("DMS_HEADLESS", "HEADLESS", default=False)
 
 
+def page_load_strategy() -> str:
+    raw = env_str("DMS_PAGE_LOAD_STRATEGY", "PAGE_LOAD_STRATEGY", default="normal").lower()
+    return raw if raw in ("normal", "eager", "none") else "normal"
+
+
+def active_download_dir() -> Path:
+    """Resolve the active download directory dynamically (supports isolated parallel workers)."""
+    return resolve_dir("DOWNLOAD_DIR", "downloads", base_dir=DMS_DIR, create=True)
+
+
+def env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Parse an integer env var safely without crashing on empty/invalid values."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return max(minimum, val)
+    except ValueError:
+        return default
+
+
+def maker_checker_roles() -> dict[str, str | bool]:
+    """Unified Maker/Checker role resolution for TC127, TC128, TC130, TC131.
+
+    Default convention:
+      - Maker   = OTHER_USERNAME (general user)
+      - Checker = USERNAME (admin/checker)
+
+    Set MAKER_IS_ADMIN=true in .env if your QA server assigns Admin as Maker
+    and OTHER_USERNAME as Checker. Optional MAKER_NAME / CHECKER_NAME override
+    display names used in filter/select dropdowns.
+    """
+    maker_is_admin = env_bool("MAKER_IS_ADMIN", default=False)
+    if maker_is_admin:
+        maker_user = USERNAME
+        checker_user = OTHER_USERNAME
+    else:
+        maker_user = OTHER_USERNAME
+        checker_user = USERNAME
+    return {
+        "maker_is_admin": maker_is_admin,
+        "maker_user": maker_user,
+        "checker_user": checker_user,
+        "maker_name": env_str("MAKER_NAME", default=maker_user),
+        "checker_name": env_str("CHECKER_NAME", default=checker_user),
+    }
+
+
 def require_env(name: str, hint: str = "") -> str:
     return _require_env(name, hint, env_file=ENV_FILE, error_cls=DmsConfigError)
 

@@ -1,19 +1,22 @@
 """
 Clean POM + Allure + Excel test harness for the Robo2mation DMS test suite.
 
-Architecture (mirrors dms/report/):
-- dms_config.py     -> Loads dms/.env once, routes, directories & config validators
+Architecture (pytest-free, compatible with standalone CLI, run_all.py persistent/parallel
+workers, and app_gui.py --worker-test):
+- dms_config.py      -> Loads dms/.env once, routes, directories & config validators
 - allure_reporter.py -> Allure 2 lifecycle steps, screenshots & failure DOM/tracebacks
-- pages/            -> Pure Selenium Page Object Model classes
-- common.py         -> DmsSession facade, browser factory, Excel reporter & run_dms_test() runner
+- pages/             -> Pure Selenium Page Object Model classes
+- common.py          -> DmsSession facade, browser factory, Excel reporter & run_dms_test() runner
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
 import re
 import sys
+import time
 import traceback
 from typing import Callable, Sequence
 
@@ -26,8 +29,10 @@ from allure_commons.types import AttachmentType  # noqa: E402
 import openpyxl  # noqa: E402
 from selenium import webdriver  # noqa: E402
 from selenium.common.exceptions import (  # noqa: E402
+    NoAlertPresentException,
     NoSuchElementException,
     StaleElementReferenceException,
+    WebDriverException,
 )
 from selenium.webdriver.chrome.options import Options  # noqa: E402
 from selenium.webdriver.remote.webdriver import WebDriver  # noqa: E402
@@ -63,6 +68,44 @@ class BlockedTest(RuntimeError):
     """Raised when required test configuration or accounts are missing."""
 
 
+@dataclass
+class TestOutcome:
+    """Structured result returned by run_dms_test() for persistent/parallel orchestration."""
+
+    test_case_id: str
+    status: str  # passed | failed | broken | skipped
+    excel_status: str  # Pass | Fail | Blocked
+    actual: str
+    shot_paths: list[str] = field(default_factory=list)
+    row_entries: list[tuple[str, str, str | None]] = field(default_factory=list)
+    multi_row: bool = False
+    seconds: float = 0.0
+    driver_broken: bool = False
+
+
+@dataclass
+class RunnerContext:
+    """Active context injected by run_all.py when reusing browser sessions across tests."""
+
+    shared_session: DmsSession | None = None
+    defer_excel: bool = False
+    raise_exit: bool = True
+    last_outcome: TestOutcome | None = None
+
+
+_ACTIVE_RUNNER_CONTEXT: RunnerContext | None = None
+
+
+def set_runner_context(ctx: RunnerContext | None) -> None:
+    """Bind or clear the active runner context used by run_dms_test()."""
+    global _ACTIVE_RUNNER_CONTEXT
+    _ACTIVE_RUNNER_CONTEXT = ctx
+
+
+def get_runner_context() -> RunnerContext | None:
+    return _ACTIVE_RUNNER_CONTEXT
+
+
 # =============================================================================
 # 1. POM + Allure Test Session Facade
 # =============================================================================
@@ -74,6 +117,8 @@ class DmsSession:
         self.driver = driver
         self.wait = wait
         self.reporter = reporter
+        self.current_user_role: str | None = None
+        self.main_tab: str | None = None
         self.login = LoginPage(driver, wait, cfg.BASE_URL, reporter)
         self.upload = UploadPage(driver, wait)
         self.document = DocumentViewPage(driver, wait)
@@ -82,6 +127,57 @@ class DmsSession:
         self.bulk_upload = BulkUploadPage(driver, wait)
         self.master_table = MasterTablePage(driver, wait)
         self.review = ReviewPage(driver, wait)
+
+    def bind_reporter(self, reporter: AllureReporter) -> None:
+        """Attach a fresh AllureReporter to a reused browser session."""
+        self.reporter = reporter
+        self.login.reporter = reporter
+
+    def ensure_logged_in(self, role: str = "primary") -> None:
+        """Log in only when the session is not already authenticated as `role`."""
+        if role not in ("primary", "other"):
+            raise ValueError(f"Unsupported user role: {role!r}")
+
+        if self.current_user_role == role:
+            # Verify browser didn't silently expire back to /login
+            cur_url = (self.driver.current_url or "").lower()
+            if cur_url.startswith(cfg.BASE_URL.lower()) and "/login" not in cur_url:
+                return
+
+        if role == "primary":
+            if self.current_user_role is not None:
+                self.login.logout()
+            self.login.login()
+            self.current_user_role = "primary"
+        else:
+            u2, p2 = require_other_user()
+            if self.current_user_role is not None:
+                self.login.logout()
+            self.login.login_as(u2, p2)
+            self.current_user_role = "other"
+
+        if self.driver.window_handles:
+            self.main_tab = self.driver.window_handles[0]
+
+    def reset_for_next_test(self) -> None:
+        """Close stray tabs and dismiss open alerts so a reused browser starts clean."""
+        try:
+            self.driver.switch_to.alert.dismiss()
+        except (NoAlertPresentException, WebDriverException):
+            pass
+
+        handles = list(self.driver.window_handles)
+        if handles:
+            keep = self.main_tab if self.main_tab in handles else handles[0]
+            self.main_tab = keep
+            self.document.close_extra_tabs(keep)
+
+    def is_driver_alive(self) -> bool:
+        try:
+            _ = self.driver.window_handles
+            return True
+        except Exception:
+            return False
 
     def step(self, title: str):
         return self.reporter.step(title)
@@ -121,11 +217,30 @@ class DmsSession:
 
     def as_other_user(self, fn: Callable):
         """Run `fn()` as OTHER_USERNAME/OTHER_PASSWORD and restore primary user."""
-        return self.login.as_other_user(fn)
+        prev_role = self.current_user_role or "primary"
+        try:
+            self.current_user_role = "other"
+            return self.login.as_other_user(fn)
+        finally:
+            self.current_user_role = prev_role
 
     def review_as_checker(self, name: str, action: str) -> tuple[bool, str]:
         """Approve or reject `name` as the second user (checker)."""
         return self.as_other_user(lambda: self.review.review_document(name, action))
+
+    def run_cleanup(self) -> None:
+        """Best-effort teardown of test artifacts created during a test."""
+        for cleanup_name, cleanup_fn in (
+            ("categorization", self.categorization.cleanup_created_items),
+            ("master_table", self.master_table.cleanup_created_methods),
+            ("watermark", self.upload.cleanup_created_watermarks),
+            ("saved_search", self.explorer.cleanup_created_saved_searches),
+            ("upload_temp_files", self.upload.cleanup_local_temp_files),
+        ):
+            try:
+                cleanup_fn()
+            except Exception as cleanup_exc:
+                print(f"   [Warning] {cleanup_name} cleanup failed: {cleanup_exc}")
 
 
 # =============================================================================
@@ -136,19 +251,43 @@ def create_allure_reporter() -> AllureReporter:
     return AllureReporter(cfg.ALLURE_RESULTS_DIR)
 
 
-def start_browser(timeout: int = 15) -> tuple[WebDriver, WebDriverWait]:
+def start_browser(
+    timeout: int = 15,
+    download_dir: str | Path | None = None,
+) -> tuple[WebDriver, WebDriverWait]:
+    dl_dir = Path(download_dir).resolve() if download_dir else cfg.active_download_dir()
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
     options = Options()
+    options.page_load_strategy = cfg.page_load_strategy()
     options.add_experimental_option(
         "prefs",
         {
-            "download.default_directory": str(cfg.DOWNLOAD_DIR),
+            "download.default_directory": str(dl_dir),
             "download.prompt_for_download": False,
+            "download.directory_upgrade": True,
             "profile.default_content_setting_values.automatic_downloads": 1,
+            "safebrowsing.enabled": False,
+            "credentials_enable_service": False,
+            "profile.password_manager_enabled": False,
+            "profile.password_manager_leak_detection": False,
         },
     )
+    options.add_argument("--disable-extensions")
+    options.add_argument("--disable-background-networking")
+    options.add_argument("--disable-sync")
+    options.add_argument("--disable-default-apps")
+    options.add_argument("--no-first-run")
+    options.add_argument("--disable-notifications")
+    options.add_argument("--disable-popup-blocking")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-background-timer-throttling")
+
     if cfg.is_headless():
         options.add_argument("--headless=new")
         options.add_argument("--window-size=1920,1080")
+        options.add_argument("--disable-gpu")
 
     driver = webdriver.Chrome(options=options)
     if not cfg.is_headless():
@@ -157,6 +296,7 @@ def start_browser(timeout: int = 15) -> tuple[WebDriver, WebDriverWait]:
     wait = WebDriverWait(
         driver,
         timeout,
+        poll_frequency=0.2,
         ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
     )
     return driver, wait
@@ -224,7 +364,7 @@ def short(error: BaseException) -> str:
 
 
 # =============================================================================
-# 3. Excel Validation & Result Reporting
+# 3. Excel Validation & Result Reporting (Single + Safe Batched)
 # =============================================================================
 
 def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, int | None]]:
@@ -287,17 +427,43 @@ def check_excel_ready(test_case_id: str) -> None:
     excel_p, sheet_n = cfg.active_excel_and_sheet()
     print(f"Checking Excel: {excel_p} [Sheet: {sheet_n}] for {test_case_id}")
     wb = openpyxl.load_workbook(excel_p)
-    ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
-    row, columns = _find_row_and_columns(ws, test_case_id)
-    if row is None:
-        raise SetupError(f"{test_case_id} not found in column A of sheet '{ws.title}' in {excel_p}")
-    missing = [k for k, v in columns.items() if v is None]
-    print(f"Row {row} found in '{ws.title}'. Missing columns: {missing or 'none'}")
+    try:
+        ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
+        row, columns = _find_row_and_columns(ws, test_case_id)
+        if row is None:
+            raise SetupError(f"{test_case_id} not found in column A of sheet '{ws.title}' in {excel_p}")
+        missing = [k for k, v in columns.items() if v is None]
+        print(f"Row {row} found in '{ws.title}'. Missing columns: {missing or 'none'}")
+    finally:
+        wb.close()
     try:
         with open(excel_p, "ab"):
             pass
     except PermissionError as exc:
         raise SetupError("Close the Excel file first, then run again.") from exc
+
+
+def validate_excel_writable(test_case_ids: Sequence[str] = ()) -> tuple[str, str]:
+    """Validate Excel workbook lock and (optionally) presence of all target IDs ONCE per run."""
+    excel_p, sheet_n = cfg.active_excel_and_sheet()
+    wb = openpyxl.load_workbook(excel_p)
+    try:
+        ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
+        missing_ids = []
+        for tc_id in test_case_ids:
+            row, _ = _find_row_and_columns(ws, tc_id)
+            if row is None:
+                missing_ids.append(tc_id)
+        if missing_ids:
+            print(f"[!] Warning: TC IDs not found in '{ws.title}': {missing_ids[:10]}")
+    finally:
+        wb.close()
+    try:
+        with open(excel_p, "ab"):
+            pass
+    except PermissionError as exc:
+        raise SetupError("Close the Excel file first, then run again.") from exc
+    return excel_p, sheet_n
 
 
 def _write_row_cells(ws, row: int, columns: dict[str, int | None], actual: str, status: str, shot_file: str | None) -> None:
@@ -321,6 +487,24 @@ def _write_row_cells(ws, row: int, columns: dict[str, int | None], actual: str, 
         cell.style = "Hyperlink"
 
 
+def _write_multi_row_safe(ws, base_row: int, columns: dict[str, int | None], row_entries: Sequence[tuple[str, str, str | None]]) -> int:
+    """Write consecutive Excel sub-rows starting at `base_row`, stopping if another TC ID starts."""
+    written = 0
+    for idx, (status, actual, shot_file) in enumerate(row_entries):
+        target_row = base_row + idx
+        if idx > 0:
+            existing_id = str(ws.cell(target_row, 1).value or "").strip()
+            if existing_id:
+                print(
+                    f"[!] Warning: Stopping multi-row write at row {target_row} "
+                    f"(encountered next Test Case ID '{existing_id}')"
+                )
+                break
+        _write_row_cells(ws, target_row, columns, actual, status, shot_file)
+        written += 1
+    return written
+
+
 def write_result(
     test_case_id: str,
     actual: str,
@@ -329,16 +513,19 @@ def write_result(
 ) -> None:
     excel_p, sheet_n = cfg.active_excel_and_sheet()
     wb = openpyxl.load_workbook(excel_p)
-    ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
-    row, columns = _find_row_and_columns(ws, test_case_id)
-    if row is None:
-        print(f"[!] Warning: Row for {test_case_id} not found in sheet '{ws.title}'")
-        return
+    try:
+        ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
+        row, columns = _find_row_and_columns(ws, test_case_id)
+        if row is None:
+            print(f"[!] Warning: Row for {test_case_id} not found in sheet '{ws.title}'")
+            return
 
-    shot_file = _resolve_latest_screenshot(test_case_id, shot_paths)
-    _write_row_cells(ws, row, columns, actual, status, shot_file)
-    wb.save(excel_p)
-    print(f"Saved to: {os.path.abspath(excel_p)}  (sheet '{ws.title}', row {row})")
+        shot_file = _resolve_latest_screenshot(test_case_id, shot_paths)
+        _write_row_cells(ws, row, columns, actual, status, shot_file)
+        wb.save(excel_p)
+        print(f"Saved to: {os.path.abspath(excel_p)}  (sheet '{ws.title}', row {row})")
+    finally:
+        wb.close()
 
 
 def write_multi_row_results(
@@ -348,17 +535,54 @@ def write_multi_row_results(
     """Write consecutive Excel rows starting at `test_case_id` (used by DMS-TC032)."""
     excel_p, sheet_n = cfg.active_excel_and_sheet()
     wb = openpyxl.load_workbook(excel_p)
-    ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
-    base_row, columns = _find_row_and_columns(ws, test_case_id)
-    if base_row is None:
-        print(f"[!] Warning: Base row for {test_case_id} not found in sheet '{ws.title}'")
-        return
+    try:
+        ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
+        base_row, columns = _find_row_and_columns(ws, test_case_id)
+        if base_row is None:
+            print(f"[!] Warning: Base row for {test_case_id} not found in sheet '{ws.title}'")
+            return
 
-    for idx, (status, actual, shot_file) in enumerate(row_entries):
-        _write_row_cells(ws, base_row + idx, columns, actual, status, shot_file)
+        written = _write_multi_row_safe(ws, base_row, columns, row_entries)
+        wb.save(excel_p)
+        print(f"Saved {written} rows from row {base_row} to: {os.path.abspath(excel_p)}")
+    finally:
+        wb.close()
 
-    wb.save(excel_p)
-    print(f"Saved {len(row_entries)} rows from row {base_row} to: {os.path.abspath(excel_p)}")
+
+def write_results_batch(outcomes: Sequence[TestOutcome]) -> int:
+    """Write multiple TestOutcome records in a single workbook open/save (zero lock clashes)."""
+    if not outcomes:
+        return 0
+    excel_p, sheet_n = cfg.active_excel_and_sheet()
+    wb = openpyxl.load_workbook(excel_p)
+    updated = 0
+    try:
+        ws = wb[sheet_n] if sheet_n in wb.sheetnames else wb.active
+        # Build row lookup map once (O(rows) instead of O(tests * rows))
+        _, columns = _find_row_and_columns(ws, outcomes[0].test_case_id)
+        row_map: dict[str, int] = {}
+        for r in range(1, ws.max_row + 1):
+            val = str(ws.cell(r, 1).value or "").strip().lower()
+            if val and val not in row_map:
+                row_map[val] = r
+
+        for outcome in outcomes:
+            row = row_map.get(outcome.test_case_id.strip().lower())
+            if row is None:
+                print(f"[!] Warning: Row for {outcome.test_case_id} not found in sheet '{ws.title}'")
+                continue
+            if outcome.multi_row and outcome.row_entries:
+                _write_multi_row_safe(ws, row, columns, outcome.row_entries)
+            else:
+                shot_file = _resolve_latest_screenshot(outcome.test_case_id, outcome.shot_paths)
+                _write_row_cells(ws, row, columns, outcome.actual, outcome.excel_status, shot_file)
+            updated += 1
+
+        wb.save(excel_p)
+        print(f"Batch saved {updated} test result(s) to: {os.path.abspath(excel_p)} (sheet '{ws.title}')")
+    finally:
+        wb.close()
+    return updated
 
 
 # =============================================================================
@@ -387,17 +611,32 @@ def run_dms_test(
     need_other_user: bool = False,
     multi_row: bool = False,
     summary_fn: Callable[[list[tuple[str, bool, str]]], str] | None = None,
-) -> None:
+    initial_user: str = "primary",
+    shared_session: DmsSession | None = None,
+    defer_excel: bool = False,
+    raise_exit: bool = True,
+) -> TestOutcome:
     """Execute one or more DMS scenarios with POM, Allure steps/evidence, and Excel reporting."""
+    started_at = time.time()
     os.chdir(DMS_DIR)
     os.environ.setdefault("SHEET_NAME", cfg.SHEET_NAME)
+    _LAST_SAVED_SHOTS.pop(str(test_case_id).strip(), None)
 
+    # Honor active runner context injected by run_all.py (for session reuse / parallel workers)
+    ctx = _ACTIVE_RUNNER_CONTEXT
+    if ctx is not None:
+        if shared_session is None and ctx.shared_session is not None:
+            shared_session = ctx.shared_session
+        defer_excel = defer_excel or ctx.defer_excel
+        raise_exit = raise_exit and ctx.raise_exit
+
+    owns_driver = shared_session is None
     title, description = _parse_docstring(doc, test_case_id)
     reporter = create_allure_reporter()
     reporter.start_test(test_case_id, title, feature or title, description, cfg.BASE_URL)
 
-    driver = None
-    session = None
+    driver = shared_session.driver if shared_session is not None else None
+    session = shared_session
     status = "failed"
     excel_status = "Fail"
     actual = ""
@@ -406,26 +645,33 @@ def run_dms_test(
     results: list[tuple[str, bool, str]] = []
     row_entries: list[tuple[str, str, str | None]] = []
     error: BaseException | None = None
+    driver_broken = False
 
     try:
         # 1. Validate required environment variables BEFORE launching Chrome
-        if need_other_user or required_env:
+        if need_other_user or initial_user == "other" or required_env:
             with reporter.step("Validate required test configuration"):
-                if need_other_user:
+                if need_other_user or initial_user == "other":
                     require_other_user()
                 for var_name, hint in required_env:
                     require_env(var_name, hint)
 
-        # 2. Validate Excel row & file lock BEFORE launching Chrome
-        with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
-            check_excel_ready(test_case_id)
+        # 2. Validate Excel row & file lock BEFORE launching Chrome (unless batched by runner)
+        if not defer_excel:
+            with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
+                check_excel_ready(test_case_id)
 
-        # 3. Launch browser & authenticate
-        with reporter.step("Launch Chrome WebDriver"):
-            driver, wait = start_browser()
+        # 3. Launch or reuse browser & ensure authenticated session
+        if owns_driver:
+            with reporter.step("Launch Chrome WebDriver"):
+                driver, wait = start_browser()
+            session = DmsSession(driver, wait, reporter)
+        else:
+            assert session is not None
+            session.bind_reporter(reporter)
+            session.reset_for_next_test()
 
-        session = DmsSession(driver, wait, reporter)
-        session.login.login()
+        session.ensure_logged_in(initial_user)
 
         # 4. Run each scenario in its own Allure step
         for label, scenario_fn in scenarios:
@@ -467,14 +713,22 @@ def run_dms_test(
             except Exception as exc:
                 error = exc
                 status = "broken"
+                if isinstance(exc, WebDriverException) and not session.is_driver_alive():
+                    driver_broken = True
                 ok, msg = False, short(exc)
-                shown = session.document.popup_text()
-                if shown and shown.lower() not in msg.lower():
-                    msg += f" - page said: {shown}"
-                shot_file = save_shot(driver, test_case_id, slug, "FAIL", reporter)
-                shot_paths.append(shot_file)
-                failed_shots.append(shot_file)
-                attach_failure_diagnostics(driver, test_case_id, slug, traceback.format_exc(), reporter)
+                try:
+                    shown = session.document.popup_text()
+                    if shown and shown.lower() not in msg.lower():
+                        msg += f" - page said: {shown}"
+                except Exception:
+                    pass
+                try:
+                    shot_file = save_shot(driver, test_case_id, slug, "FAIL", reporter)
+                    shot_paths.append(shot_file)
+                    failed_shots.append(shot_file)
+                    attach_failure_diagnostics(driver, test_case_id, slug, traceback.format_exc(), reporter)
+                except Exception:
+                    pass
 
             print(f"{label:28} -> {'PASS' if ok else 'FAIL'} ({msg})")
             results.append((label, ok, msg))
@@ -524,6 +778,8 @@ def run_dms_test(
     except Exception as exc:
         error = exc
         status = "broken"
+        if isinstance(exc, WebDriverException) and session and not session.is_driver_alive():
+            driver_broken = True
         excel_status = "Fail"
         actual = short(exc)
         if driver:
@@ -539,42 +795,57 @@ def run_dms_test(
                 row_entries.append(("Fail", actual, fallback_shot))
 
     finally:
-        if session is not None:
-            for cleanup_name, cleanup_fn in (
-                ("categorization", session.categorization.cleanup_created_items),
-                ("master_table", session.master_table.cleanup_created_methods),
-                ("watermark", session.upload.cleanup_created_watermarks),
-            ):
+        if session is not None and not driver_broken:
+            session.run_cleanup()
+            if not owns_driver:
                 try:
-                    cleanup_fn()
-                except Exception as cleanup_exc:
-                    print(f"   [Warning] {cleanup_name} cleanup failed: {cleanup_exc}")
-        if driver:
+                    session.reset_for_next_test()
+                except Exception:
+                    driver_broken = True
+        if owns_driver and driver:
             try:
                 driver.quit()
             except Exception:
                 pass
-        try:
-            with reporter.step(f"Write '{excel_status}' result to Excel"):
-                if multi_row and row_entries:
-                    write_multi_row_results(test_case_id, row_entries)
-                else:
-                    chosen_shots = failed_shots if failed_shots else shot_paths
-                    write_result(test_case_id, actual, excel_status, shot_paths=chosen_shots)
-        except Exception as excel_error:
-            print(f"[!] Excel update failed: {excel_error}", flush=True)
-            reporter.attach_text(
-                f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
-                "Excel reporting error",
-            )
-            if status == "passed":
-                status = "broken"
-                actual += f" | Excel reporting failed: {excel_error}"
+        if not defer_excel:
+            try:
+                with reporter.step(f"Write '{excel_status}' result to Excel"):
+                    if multi_row and row_entries:
+                        write_multi_row_results(test_case_id, row_entries)
+                    else:
+                        chosen_shots = failed_shots if failed_shots else shot_paths
+                        write_result(test_case_id, actual, excel_status, shot_paths=chosen_shots)
+            except Exception as excel_error:
+                print(f"[!] Excel update failed: {excel_error}", flush=True)
+                reporter.attach_text(
+                    f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
+                    "Excel reporting error",
+                )
+                if status == "passed":
+                    status = "broken"
+                    actual += f" | Excel reporting failed: {excel_error}"
 
         reporter.finish(status, actual, error)
 
+    chosen_shots = failed_shots if failed_shots else shot_paths
+    outcome = TestOutcome(
+        test_case_id=test_case_id,
+        status=status,
+        excel_status=excel_status,
+        actual=actual,
+        shot_paths=chosen_shots,
+        row_entries=row_entries,
+        multi_row=multi_row,
+        seconds=time.time() - started_at,
+        driver_broken=driver_broken,
+    )
+    if ctx is not None:
+        ctx.last_outcome = outcome
+
     print(f"\n{test_case_id}: {excel_status} - {actual}")
-    if status in ("failed", "broken"):
-        raise SystemExit(1)
-    if status == "skipped":
-        raise SystemExit(2)
+    if raise_exit:
+        if status in ("failed", "broken"):
+            raise SystemExit(1)
+        if status == "skipped":
+            raise SystemExit(2)
+    return outcome

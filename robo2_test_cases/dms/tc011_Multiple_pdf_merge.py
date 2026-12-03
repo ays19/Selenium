@@ -8,18 +8,31 @@ Only PDF documents should be merged
 """
 from datetime import datetime
 import os
+import re
 
 import common as c
 
 TEST_CASE_ID = "DMS-TC011"
 
 
+def _count_pdf_pages(path: str) -> int:
+    """Count PDF pages using raw PDF object markers (no third-party PDF library required)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    # Count individual /Type /Page objects (excluding /Type /Pages)
+    return len(re.findall(rb"/Type\s*/Page(?!s)\b", data))
+
+
 def merge_pdfs(session: c.DmsSession) -> tuple[bool, str]:
-    """Scenario 1: Attach and select 2 PDFs together, fill metadata, and upload."""
+    """Scenario 1: Attach and select 2 PDFs together, fill metadata, upload, and verify merged PDF."""
     paths = session.upload.pick_sample_files(["pdf"], 2)
     if not paths:
-        return False, "need 2 PDF files in test_files"
+        sample = session.upload.find_sample_file("pdf")
+        if not sample:
+            return False, "need a PDF file in test_files"
+        paths = [sample[1], sample[1]]
 
+    src_pages = sum(max(1, _count_pdf_pages(p)) for p in paths)
     pending_names = session.upload.attach_and_get_pending_names(paths)
     session.upload.select_pending_files(pending_names)
     if session.upload.selected_count() != 2:
@@ -30,16 +43,34 @@ def merge_pdfs(session: c.DmsSession) -> tuple[bool, str]:
         raise c.SetupError(
             f"Doc type '{session.upload.current_doc_type()}' has Maker-Checker enabled; configure a non-checker DOC_TYPE"
         )
-    merged_name = datetime.now().strftime("AUTO_MERGE_%H%M%S")
+    merged_name = datetime.now().strftime("AUTO_MERGE_%H%M%S%f")[:21]
     session.upload.set_document_name(merged_name)
 
     ok, message = session.upload.click_save_upload()
     if not ok:
         return False, message
-    if not session.explorer.search_finds(merged_name, tries=5):
-        return False, f"Merged upload showed '{message}' but '{merged_name}' was not found in Quick Search"
+
+    main_tab = session.driver.current_window_handle
+    session.explorer.open_document(merged_name)
+    downloaded = session.document.download_current()
+    session.document.close_extra_tabs(main_tab)
+    if not downloaded:
+        return False, f"Merged upload showed '{message}', but merged PDF '{merged_name}' could not be downloaded"
+
+    dl_path = os.path.join(str(c.cfg.active_download_dir()), downloaded)
+    merged_pages = _count_pdf_pages(dl_path) if os.path.isfile(dl_path) else 0
+    try:
+        os.remove(dl_path)
+    except OSError:
+        pass
+
     names = " + ".join(os.path.basename(p) for p in paths)
-    return True, f"{names} uploaded together as '{merged_name}': {message} (found in Quick Search)"
+    if merged_pages < max(2, src_pages):
+        return False, (
+            f"{names} uploaded as '{merged_name}', but downloaded PDF has {merged_pages} page(s) "
+            f"(expected >= {max(2, src_pages)} merged pages)"
+        )
+    return True, f"{names} merged into '{merged_name}' ({merged_pages} pages verified): {message}"
 
 
 def images_not_merged(session: c.DmsSession) -> tuple[bool, str]:
