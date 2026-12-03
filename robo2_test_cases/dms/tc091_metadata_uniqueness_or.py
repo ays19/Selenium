@@ -32,6 +32,12 @@ def unique_or(session: c.DmsSession) -> tuple[bool, str]:
     all_new, msg_new = session.upload.upload_with_values(
         doc_type, {first: f"AUTO_E{run_id}", second: f"AUTO_F{run_id}"}, doc_name=doc2_name
     )
+    if not all_new:
+        return False, (
+            f"Same field1 rejected={not same_first} ({msg_first}); "
+            f"Same field2 rejected={not same_second} ({msg_second}); "
+            f"All new upload FAILED ({msg_new})"
+        )
 
     main_tab = session.driver.current_window_handle
     try:

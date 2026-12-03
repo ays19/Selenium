@@ -9,6 +9,8 @@ Assign Owner Group in Doc-Type
 1. Selected groups (members) should be assigned as owners in document type with confirmation message
 2. Owner group member will get the access of "DMS Owner" roles assigned permission to the selected document type
 """
+import os
+
 import common as c
 
 TEST_CASE_ID = "DMS-TC082"
@@ -16,7 +18,8 @@ TEST_CASE_ID = "DMS-TC082"
 
 def assign(session: c.DmsSession) -> tuple[bool, str]:
     name = session.categorization.new_doc_type()
-    return session.categorization.assign_group(name, kind="owner")
+    preferred = os.getenv("OWNER_GROUP_NAME", "").strip() or None
+    return session.categorization.assign_group(name, kind="owner", preferred_group=preferred)
 
 
 SCENARIOS = [("Assign owner group", assign)]

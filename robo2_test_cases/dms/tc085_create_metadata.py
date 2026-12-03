@@ -25,6 +25,7 @@ def create_metadata(session: c.DmsSession) -> tuple[bool, str]:
         f"AUTO Drop {stamp}",
         data_type="DropDown",
         dropdown_values="Alpha,Beta",
+        already_in_doc_type=True,
     )
     return (ok1 and ok2), f"{msg1} | {msg2}"
 

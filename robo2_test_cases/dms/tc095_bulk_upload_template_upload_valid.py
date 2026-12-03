@@ -35,9 +35,15 @@ def bulk_upload(session: c.DmsSession) -> tuple[bool, str]:
         session.bulk_upload.build_valid_csv_row(header, idx, path, run_id, meta_fields, used_unique, date_fmt)
         for idx, path in enumerate(files)
     ]
-    doc_names = [row[0] for row in rows]
-    csv_path = session.bulk_upload.write_csv(os.path.join(c.DOWNLOAD_DIR, "AUTO_bulk.csv"), header, rows)
-    ok, message = session.bulk_upload.bulk_submit(doc_type, csv_path, files)
+    doc_name_idx = next(
+        (i for i, col in enumerate(header) if col.strip().lower() == "document_name"),
+        0,
+    )
+    doc_names = [row[doc_name_idx] for row in rows]
+    csv_path = os.path.join(str(c.cfg.active_download_dir()), f"AUTO_bulk_{run_id}.csv")
+    session.upload._local_temp_files.append(csv_path)
+    session.bulk_upload.write_csv(csv_path, header, rows)
+    ok, message = session.bulk_upload.bulk_submit(doc_type, csv_path, files, skip_pick=True)
     if not ok:
         return False, message
 

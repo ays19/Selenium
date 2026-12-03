@@ -13,7 +13,7 @@ TEST_CASE_ID = "DMS-TC106"
 
 
 def filter_by_doc_type(session: c.DmsSession) -> tuple[bool, str]:
-    doc_type = (os.getenv("MASTER_FILTER_DOC_TYPE") or os.getenv("MTM_DOC_TYPE") or "/Chelsea/").strip()
+    doc_type = os.getenv("MASTER_FILTER_DOC_TYPE", "").strip()
     name = session.master_table.new_method("single record", doc_type=doc_type)
     return session.master_table.filter_by_doc_type(doc_type, expected_method=name)
 

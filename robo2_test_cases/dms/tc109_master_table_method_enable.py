@@ -33,13 +33,14 @@ def enable(session: c.DmsSession) -> tuple[bool, str]:
     if not (ok_es and ok_em):
         return False, f"Enable failed: single=({ok_es}: {msg_es}), multiple=({ok_em}: {msg_em})"
 
-    s_on_ok, s_on_msg = session.master_table.verify_fetch_in_upload(
-        session.upload, doc_type, "name", "Tonmoy", "salary", "single", "22", expect_present=True
+    (s_on_ok, s_on_msg), (m_on_ok, m_on_msg) = session.master_table.verify_fields_in_upload(
+        session.upload,
+        doc_type,
+        "name",
+        "Tonmoy",
+        [("salary", "single", "22", True), ("month", "multiple", "22", True)],
     )
-    m_on_ok, m_on_msg = session.master_table.verify_fetch_in_upload(
-        session.upload, doc_type, "name", "Tonmoy", "month", "multiple", "22", expect_present=True
-    )
-    return (s_on_ok and m_on_ok), f"Re-enabled {single_name} & {multi_name}: {msg_es} | {s_on_msg} | {m_on_msg}"
+    return (s_on_ok and m_on_ok), f"Re-enabled {single_name} & {multi_name}: {msg_es}; {msg_em} | {s_on_msg} | {m_on_msg}"
 
 
 SCENARIOS = [("Enable method", enable)]

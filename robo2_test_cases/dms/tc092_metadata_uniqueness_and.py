@@ -31,6 +31,11 @@ def unique_and(session: c.DmsSession) -> tuple[bool, str]:
     one_new, msg_new = session.upload.upload_with_values(
         doc_type, {first: a1, second: f"AUTO_C{run_id}"}, doc_name=doc2_name
     )
+    if not one_new:
+        return False, (
+            f"Same all rejected={not same_all} ({msg_all}); "
+            f"One field different upload FAILED ({msg_new})"
+        )
 
     main_tab = session.driver.current_window_handle
     try:

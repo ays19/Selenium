@@ -17,16 +17,17 @@ def notify_off(session: c.DmsSession) -> tuple[bool, str]:
     name = session.categorization.new_doc_type()
 
     try:
-        session.categorization.toggle_notify(name, "on")
+        ok_on, msg_on = session.categorization.toggle_notify(name, "on")
     except Exception as exc:
         raise c.SetupError(f"could not turn notify on ({c.short(exc)})") from exc
-    if not session.categorization.is_notify_on(name):
-        raise c.SetupError("notify did not turn on")
+    if not ok_on or session.categorization.notify_state(name) is not True:
+        raise c.SetupError(f"notify did not turn on ({msg_on})")
 
     ok, message = session.categorization.toggle_notify(name, "off")
-    off = not session.categorization.is_notify_on(name)
+    state = session.categorization.notify_state(name)
+    off = state is False
     passed = bool(ok) and off
-    return passed, f"{message} ({name}). Notify is " + ("off" if off else "STILL on")
+    return passed, f"{message} ({name}). Notify state={state!r}"
 
 
 SCENARIOS = [("Notify off", notify_off)]

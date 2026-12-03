@@ -17,6 +17,10 @@ TEST_CASE_ID = "DMS-TC112"
 def assign(session: c.DmsSession) -> tuple[bool, str]:
     source_doc_type = (os.getenv("MTM_DOC_TYPE") or "/Chelsea/").strip()
     target_doc_type = os.getenv("MASTER_ASSIGN_DOC_TYPE", "").strip()
+    if target_doc_type.strip("/").lower() == source_doc_type.strip("/").lower():
+        raise c.SetupError(
+            f"MASTER_ASSIGN_DOC_TYPE ('{target_doc_type}') must be different from MTM_DOC_TYPE ('{source_doc_type}')"
+        )
 
     single_name = session.master_table.new_method(
         "single record", doc_type=source_doc_type, populate_mt_field="Age", populate_meta_field="salary"
@@ -30,11 +34,12 @@ def assign(session: c.DmsSession) -> tuple[bool, str]:
     if not (ok_as and ok_am):
         return False, f"Assign failed: single=({ok_as}: {msg_as}), multiple=({ok_am}: {msg_am})"
 
-    s_ok, s_msg = session.master_table.verify_fetch_in_upload(
-        session.upload, target_doc_type, "name", "Tonmoy", "salary", "single", "22", expect_present=True
-    )
-    m_ok, m_msg = session.master_table.verify_fetch_in_upload(
-        session.upload, target_doc_type, "name", "Tonmoy", "month", "multiple", "22", expect_present=True
+    (s_ok, s_msg), (m_ok, m_msg) = session.master_table.verify_fields_in_upload(
+        session.upload,
+        target_doc_type,
+        "name",
+        "Tonmoy",
+        [("salary", "single", "22", True), ("month", "multiple", "22", True)],
     )
     return (s_ok and m_ok), f"{msg_as}; {msg_am} | {s_msg} | {m_msg}"
 

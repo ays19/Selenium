@@ -23,18 +23,30 @@ def disable(session: c.DmsSession) -> tuple[bool, str]:
         "multiple record", doc_type=doc_type, populate_mt_field="Age", populate_meta_field="month"
     )
 
+    # Verify both methods work BEFORE disabling so broken seed data cannot false-pass
+    (s_pre_ok, s_pre_msg), (m_pre_ok, m_pre_msg) = session.master_table.verify_fields_in_upload(
+        session.upload,
+        doc_type,
+        "name",
+        "Tonmoy",
+        [("salary", "single", "22", True), ("month", "multiple", "22", True)],
+    )
+    if not (s_pre_ok and m_pre_ok):
+        raise c.SetupError(f"methods did not fetch before disabling ({s_pre_msg}; {m_pre_msg})")
+
     ok_s, msg_s = session.master_table.set_method_disabled(single_name, target_disabled=True)
     ok_m, msg_m = session.master_table.set_method_disabled(multi_name, target_disabled=True)
     if not (ok_s and ok_m):
         return False, f"Disable failed: single=({ok_s}: {msg_s}), multiple=({ok_m}: {msg_m})"
 
-    s_off_ok, s_off_msg = session.master_table.verify_fetch_in_upload(
-        session.upload, doc_type, "name", "Tonmoy", "salary", "single", "22", expect_present=False
+    (s_off_ok, s_off_msg), (m_off_ok, m_off_msg) = session.master_table.verify_fields_in_upload(
+        session.upload,
+        doc_type,
+        "name",
+        "Tonmoy",
+        [("salary", "single", "22", False), ("month", "multiple", "22", False)],
     )
-    m_off_ok, m_off_msg = session.master_table.verify_fetch_in_upload(
-        session.upload, doc_type, "name", "Tonmoy", "month", "multiple", "22", expect_present=False
-    )
-    return (s_off_ok and m_off_ok), f"Disabled {single_name} & {multi_name}: {msg_s} | {s_off_msg} | {m_off_msg}"
+    return (s_off_ok and m_off_ok), f"Disabled {single_name} & {multi_name}: {msg_s}; {msg_m} | {s_off_msg} | {m_off_msg}"
 
 
 SCENARIOS = [("Disable method", disable)]
