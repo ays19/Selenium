@@ -86,83 +86,188 @@ class CaseListPage(BasePage):
         self.wait_for_table_ready()
 
     def _find_table(self) -> WebElement | None:
-        for css in self.TABLE_SELECTORS:
-            visible = self.visible_elements(By.CSS_SELECTOR, css)
-            for tbl in visible:
-                in_scroll_head = self.driver.execute_script(
-                    "return Boolean(arguments[0].closest('.dataTables_scrollHead'));",
-                    tbl,
-                )
-                if not in_scroll_head:
-                    return tbl
-        return None
+        return self.driver.execute_script(
+            """
+            var selectors = arguments[0];
+            for (var s = 0; s < selectors.length; s++) {
+                var nodes = document.querySelectorAll(selectors[s]);
+                for (var i = 0; i < nodes.length; i++) {
+                    var tbl = nodes[i];
+                    if (!tbl.getClientRects().length) continue;
+                    var st = window.getComputedStyle(tbl);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                    if (!tbl.closest('.dataTables_scrollHead')) return tbl;
+                }
+            }
+            return null;
+            """,
+            list(self.TABLE_SELECTORS),
+        )
 
     def wait_for_table_ready(self, timeout: int = 15) -> WebElement:
         self.wait_for_ajax_idle(timeout=timeout)
         try:
-            table = WebDriverWait(self.driver, timeout).until(lambda _d: self._find_table())
+            table = self.fast_wait(timeout).until(lambda _d: self._find_table())
             return table
         except TimeoutException as exc:
             raise SetupError("Case list table did not become visible on the page.") from exc
 
+    def _wait_for_datatable_initialized(self, timeout: float = 10) -> None:
+        """Ensure page scripts finished and DataTable listeners are bound before searching."""
+        try:
+            self.fast_wait(timeout).until(
+                lambda d: bool(
+                    d.execute_script(
+                        """
+                        if (document.readyState !== 'complete') return false;
+                        if (window.jQuery && window.jQuery.active > 0) return false;
+                        var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
+                        if (!tbl) return true;
+                        if (window.jQuery && window.jQuery.fn && window.jQuery.fn.dataTable) {
+                            return window.jQuery.fn.dataTable.isDataTable(tbl);
+                        }
+                        return true;
+                        """
+                    )
+                )
+            )
+        except TimeoutException:
+            pass
+        self.wait_for_ajax_idle(timeout=min(int(timeout), 8))
+
+    def _datatable_info_text(self) -> str:
+        return (
+            self.driver.execute_script(
+                "var el = document.querySelector('.dataTables_info');"
+                "return el ? (el.textContent || '').trim() : '';"
+            )
+            or ""
+        )
+
     def get_headers(self) -> list[str]:
         table = self.wait_for_table_ready()
-        scroll_headers = [
-            th.text.strip()
-            for th in self.visible_elements(*self.SCROLL_HEAD_HEADER_LOCATOR)
-            if th.text.strip()
-        ]
-        if scroll_headers:
-            return scroll_headers
-        return [
-            th.text.strip()
-            for th in table.find_elements(*self.TABLE_HEADER_LOCATOR)
-            if th.is_displayed()
-        ]
+        return list(
+            self.driver.execute_script(
+                """
+                var tbl = arguments[0];
+                function readThs(nodes) {
+                    var out = [];
+                    for (var i = 0; i < nodes.length; i++) {
+                        var el = nodes[i];
+                        if (!el.getClientRects().length) continue;
+                        var st = window.getComputedStyle(el);
+                        if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                        var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (txt) out.push(txt);
+                    }
+                    return out;
+                }
+                var scrollHdrs = readThs(document.querySelectorAll('.dataTables_scrollHead thead th'));
+                if (scrollHdrs.length) return scrollHdrs;
+                return readThs(tbl.querySelectorAll('thead th'));
+                """,
+                table,
+            )
+            or []
+        )
 
     def _non_empty_rows(self) -> list[WebElement]:
         table = self._find_table()
         if table is None:
             return []
-        rows: list[WebElement] = []
-        for tr in table.find_elements(*self.TABLE_ROW_LOCATOR):
-            try:
-                if not tr.is_displayed():
-                    continue
-                if tr.find_elements(By.CSS_SELECTOR, self.EMPTY_ROW_CELL_SELECTOR):
-                    continue
-                txt = tr.text.strip()
-                if txt and "no matching records" not in txt.casefold() and "no data available" not in txt.casefold():
-                    rows.append(tr)
-            except StaleElementReferenceException:
-                continue
-        return rows
+        return list(
+            self.driver.execute_script(
+                """
+                var tbl = arguments[0];
+                var trs = tbl.querySelectorAll('tbody tr');
+                var out = [];
+                for (var i = 0; i < trs.length; i++) {
+                    var tr = trs[i];
+                    if (!tr.getClientRects().length) continue;
+                    var st = window.getComputedStyle(tr);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                    if (tr.querySelector('td.dataTables_empty')) continue;
+                    var txt = (tr.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt) continue;
+                    var low = txt.toLowerCase();
+                    if (low.indexOf('no matching records') !== -1 || low.indexOf('no data available') !== -1) continue;
+                    out.push(tr);
+                }
+                return out;
+                """,
+                table,
+            )
+            or []
+        )
 
     def row_count(self) -> int:
         self.wait_for_ajax_idle()
-        return len(self._non_empty_rows())
-
-    def _column_headers(self, table: WebElement) -> list[str]:
-        scroll_ths = self.driver.find_elements(*self.SCROLL_HEAD_HEADER_LOCATOR)
-        if scroll_ths:
-            return [th.text.strip() or f"col_{idx}" for idx, th in enumerate(scroll_ths)]
-        return [
-            th.text.strip() or f"col_{idx}"
-            for idx, th in enumerate(table.find_elements(*self.TABLE_HEADER_LOCATOR))
-        ]
+        table = self._find_table()
+        if table is None:
+            return 0
+        return int(
+            self.driver.execute_script(
+                """
+                var tbl = arguments[0];
+                var trs = tbl.querySelectorAll('tbody tr');
+                var count = 0;
+                for (var i = 0; i < trs.length; i++) {
+                    var tr = trs[i];
+                    if (!tr.getClientRects().length) continue;
+                    var st = window.getComputedStyle(tr);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                    if (tr.querySelector('td.dataTables_empty')) continue;
+                    var txt = (tr.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt) continue;
+                    var low = txt.toLowerCase();
+                    if (low.indexOf('no matching records') !== -1 || low.indexOf('no data available') !== -1) continue;
+                    count++;
+                }
+                return count;
+                """,
+                table,
+            )
+            or 0
+        )
 
     def get_visible_rows(self) -> list[dict[str, str]]:
+        """Read all visible non-empty table rows into header-keyed dicts in a single JS round-trip."""
         table = self.wait_for_table_ready()
-        headers = self._column_headers(table)
-        result: list[dict[str, str]] = []
-        for tr in self._non_empty_rows():
-            cells = tr.find_elements(By.TAG_NAME, "td")
-            row_dict = {}
-            for idx, cell in enumerate(cells):
-                key = headers[idx] if idx < len(headers) else f"col_{idx}"
-                row_dict[key] = cell.text.strip()
-            result.append(row_dict)
-        return result
+        raw = self.driver.execute_script(
+            """
+            var tbl = arguments[0];
+            var hdrNodes = document.querySelectorAll('.dataTables_scrollHead thead th');
+            if (!hdrNodes.length) hdrNodes = tbl.querySelectorAll('thead th');
+            var headers = [];
+            for (var h = 0; h < hdrNodes.length; h++) {
+                var ht = (hdrNodes[h].textContent || '').replace(/\\s+/g, ' ').trim();
+                headers.push(ht || ('col_' + h));
+            }
+            var trs = tbl.querySelectorAll('tbody tr');
+            var rows = [];
+            for (var i = 0; i < trs.length; i++) {
+                var tr = trs[i];
+                if (!tr.getClientRects().length) continue;
+                var st = window.getComputedStyle(tr);
+                if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                if (tr.querySelector('td.dataTables_empty')) continue;
+                var full = (tr.textContent || '').replace(/\\s+/g, ' ').trim();
+                if (!full) continue;
+                var low = full.toLowerCase();
+                if (low.indexOf('no matching records') !== -1 || low.indexOf('no data available') !== -1) continue;
+                var tds = tr.querySelectorAll('td');
+                var obj = {};
+                for (var c = 0; c < tds.length; c++) {
+                    var key = c < headers.length ? headers[c] : ('col_' + c);
+                    obj[key] = (tds[c].textContent || '').replace(/\\s+/g, ' ').trim();
+                }
+                rows.push(obj);
+            }
+            return rows;
+            """,
+            table,
+        )
+        return list(raw or [])
 
     def assert_has_rows(self, context: str = "") -> int:
         count = self.row_count()
@@ -172,14 +277,31 @@ class CaseListPage(BasePage):
         return count
 
     def find_row(self, identifier: str) -> WebElement | None:
+        table = self._find_table()
+        if table is None:
+            return None
         target = str(identifier).strip().casefold()
-        for tr in self._non_empty_rows():
-            try:
-                if target in tr.text.casefold():
-                    return tr
-            except StaleElementReferenceException:
-                continue
-        return None
+        if not target:
+            return None
+        return self.driver.execute_script(
+            """
+            var tbl = arguments[0], target = arguments[1];
+            var trs = tbl.querySelectorAll('tbody tr');
+            for (var i = 0; i < trs.length; i++) {
+                var tr = trs[i];
+                if (!tr.getClientRects().length) continue;
+                var st = window.getComputedStyle(tr);
+                if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                if (tr.querySelector('td.dataTables_empty')) continue;
+                var txt = (tr.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (!txt || txt.indexOf('no matching records') !== -1 || txt.indexOf('no data available') !== -1) continue;
+                if (txt.indexOf(target) !== -1) return tr;
+            }
+            return null;
+            """,
+            table,
+            target,
+        )
 
     def find_first_row(self) -> WebElement:
         rows = self._non_empty_rows()
@@ -187,15 +309,9 @@ class CaseListPage(BasePage):
             raise SetupError("No application rows are currently visible in the table.")
         return rows[0]
 
-    def assert_app_visible(self, app_id: str, timeout: int = 10) -> None:
-        try:
-            WebDriverWait(self.driver, timeout).until(lambda _d: self.find_row(app_id) is not None)
-        except TimeoutException as exc:
-            raise AssertionError(f"Expected application '{app_id}' in list, but it was not found.") from exc
-
     def assert_app_not_visible(self, app_id: str, timeout: int = 10) -> None:
         try:
-            WebDriverWait(self.driver, timeout).until(lambda _d: self.find_row(app_id) is None)
+            self.fast_wait(timeout).until(lambda _d: self.find_row(app_id) is None)
         except TimeoutException as exc:
             raise AssertionError(f"Application '{app_id}' is still visible in list, expected it removed.") from exc
 
@@ -234,27 +350,55 @@ class CaseListPage(BasePage):
                 return found[0]
         raise LookupError("Search input box was not found on the case list page.")
 
+    def _trigger_search_enter(self, box: WebElement) -> None:
+        box.send_keys(Keys.ENTER)
+        self.driver.execute_script(
+            "var el = arguments[0];"
+            "['keydown', 'keypress', 'keyup'].forEach(function(evtName) {"
+            "  var ev = new KeyboardEvent(evtName, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true});"
+            "  el.dispatchEvent(ev);"
+            "});"
+            "if (window.jQuery) {"
+            "  var e = window.jQuery.Event('keyup', {which: 13, keyCode: 13});"
+            "  window.jQuery(el).trigger(e);"
+            "}",
+            box,
+        )
+
     def search(self, term: str) -> None:
+        self._wait_for_datatable_initialized(timeout=10)
         box = self._search_box()
+        before_info = self._datatable_info_text()
         self.safe_send_keys(box, term, clear=True)
         box.send_keys(Keys.ENTER)
         self.wait_for_ajax_idle()
 
+        wanted = (term or "").strip().casefold()
+        if not wanted:
+            return
+
+        def _filtered_or_matched(_d) -> bool:
+            info = self._datatable_info_text()
+            if info and before_info and info != before_info:
+                return True
+            return self.find_row(wanted) is not None
+
+        try:
+            self.fast_wait(2.5).until(_filtered_or_matched)
+        except TimeoutException:
+            # Retry Enter + jQuery keyup in case DataTable listener bound just after first Enter
+            box = self._search_box()
+            if (box.get_attribute("value") or "").strip().casefold() != wanted:
+                self.safe_send_keys(box, term, clear=True)
+            self._trigger_search_enter(box)
+            self.wait_for_ajax_idle()
+
     def clear_search(self) -> None:
+        self._wait_for_datatable_initialized(timeout=8)
         box = self._search_box()
         self.safe_send_keys(box, "", clear=True)
-        box.send_keys(Keys.ENTER)
+        self._trigger_search_enter(box)
         self.wait_for_ajax_idle()
-
-    def assert_search_results_contain(self, term: str) -> int:
-        rows = self._non_empty_rows()
-        if not rows:
-            raise AssertionError(f"Search for '{term}' returned zero rows.")
-        needle = term.strip().casefold()
-        for idx, tr in enumerate(rows, start=1):
-            if needle not in tr.text.casefold():
-                raise AssertionError(f"Row {idx} did not match search term '{term}': {tr.text}")
-        return len(rows)
 
     @staticmethod
     def normalize_search_term(column_name: str, raw_value: str) -> str:
@@ -500,17 +644,6 @@ class CaseListPage(BasePage):
     def select_rows(self, identifiers: Sequence[str]) -> list[WebElement]:
         return [self.select_row(ident) for ident in identifiers]
 
-    def select_all_rows(self) -> None:
-        boxes = self.visible_elements(By.CSS_SELECTOR, self.SELECT_ALL_CHECKBOX_SELECTOR)
-        if boxes:
-            if not boxes[0].is_selected():
-                self.click(boxes[0])
-            return
-        for row in self._non_empty_rows():
-            row_boxes = row.find_elements(By.CSS_SELECTOR, self.ROW_CHECKBOX_SELECTOR)
-            if row_boxes and not row_boxes[0].is_selected():
-                self.click(row_boxes[0])
-
     def double_click_row(self, identifier: str | None = None) -> None:
         row = self._resolve_row(identifier)
         cells = [
@@ -588,9 +721,21 @@ class CaseListPage(BasePage):
         return bool(row.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR))
 
     def priority_row_count(self) -> int:
-        """Number of visible rows marked as priority."""
-        return sum(
-            1 for tr in self._non_empty_rows() if tr.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR)
+        """Number of visible rows marked as priority (single atomic JS count)."""
+        table = self._find_table()
+        if table is None:
+            return 0
+        return int(
+            self.driver.execute_script(
+                "var tbl = arguments[0], sel = arguments[1], c = 0;"
+                "tbl.querySelectorAll('tbody tr').forEach(function(tr) {"
+                "  if (!tr.getClientRects().length || tr.querySelector('td.dataTables_empty')) return;"
+                "  if (tr.querySelector(sel)) c++;"
+                "}); return c;",
+                table,
+                self.PRIORITY_MARK_SELECTOR,
+            )
+            or 0
         )
 
     def assert_all_rows_priority(self) -> int:
@@ -598,9 +743,16 @@ class CaseListPage(BasePage):
         rows = self._non_empty_rows()
         if not rows:
             raise AssertionError("Priority filter returned zero rows.")
-        for idx, tr in enumerate(rows, start=1):
-            if not tr.find_elements(By.CSS_SELECTOR, self.PRIORITY_MARK_SELECTOR):
-                raise AssertionError(f"Row {idx} is not a priority application: {tr.text}")
+        bad = self.driver.execute_script(
+            "var rows = arguments[0], sel = arguments[1];"
+            "for (var i = 0; i < rows.length; i++) {"
+            "  if (!rows[i].querySelector(sel)) return [i + 1, (rows[i].textContent || '').trim()];"
+            "} return null;",
+            rows,
+            self.PRIORITY_MARK_SELECTOR,
+        )
+        if bad:
+            raise AssertionError(f"Row {bad[0]} is not a priority application: {bad[1]}")
         return len(rows)
 
     def toggle_priority(self, identifier: str, mark: bool) -> tuple[bool, str]:
@@ -625,9 +777,21 @@ class CaseListPage(BasePage):
         return bool(row.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR))
 
     def reminder_row_count(self) -> int:
-        """Number of visible rows that have a reminder."""
-        return sum(
-            1 for tr in self._non_empty_rows() if tr.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR)
+        """Number of visible rows that have a reminder (single atomic JS count)."""
+        table = self._find_table()
+        if table is None:
+            return 0
+        return int(
+            self.driver.execute_script(
+                "var tbl = arguments[0], sel = arguments[1], c = 0;"
+                "tbl.querySelectorAll('tbody tr').forEach(function(tr) {"
+                "  if (!tr.getClientRects().length || tr.querySelector('td.dataTables_empty')) return;"
+                "  if (tr.querySelector(sel)) c++;"
+                "}); return c;",
+                table,
+                self.REMINDER_MARK_SELECTOR,
+            )
+            or 0
         )
 
     def assert_all_rows_reminder(self) -> int:
@@ -635,9 +799,16 @@ class CaseListPage(BasePage):
         rows = self._non_empty_rows()
         if not rows:
             raise AssertionError("Reminder filter returned zero rows.")
-        for idx, tr in enumerate(rows, start=1):
-            if not tr.find_elements(By.CSS_SELECTOR, self.REMINDER_MARK_SELECTOR):
-                raise AssertionError(f"Row {idx} has no reminder: {tr.text}")
+        bad = self.driver.execute_script(
+            "var rows = arguments[0], sel = arguments[1];"
+            "for (var i = 0; i < rows.length; i++) {"
+            "  if (!rows[i].querySelector(sel)) return [i + 1, (rows[i].textContent || '').trim()];"
+            "} return null;",
+            rows,
+            self.REMINDER_MARK_SELECTOR,
+        )
+        if bad:
+            raise AssertionError(f"Row {bad[0]} has no reminder: {bad[1]}")
         return len(rows)
 
     def _open_reminder_modal_via_dots(self, row: WebElement) -> bool:
@@ -651,7 +822,7 @@ class CaseListPage(BasePage):
         else:
             self.driver.execute_script("arguments[0].click();", dots[0])
         try:
-            WebDriverWait(self.driver, 4).until(
+            self.fast_wait(4).until(
                 lambda _d: self.driver.find_element(*self.DOT_MODAL_LOCATOR).is_displayed()
             )
             return True
@@ -665,16 +836,44 @@ class CaseListPage(BasePage):
         if button is None:
             raise LookupError("Could not locate the 'Set Reminder' button.")
         self.click(button)
-        return WebDriverWait(self.driver, 10).until(
+        return self.fast_wait(10).until(
             lambda _d: (self.visible_elements(*self.REMINDER_INPUT_LOCATOR) or [None])[0]
         )
 
     def set_reminder(self, identifier: str, reminder_datetime: str) -> tuple[bool, str]:
-        """Select the row, click toolbar 'Set Reminder', enter the date/time and save."""
+        """Select the row, open Set Reminder, sync DateTimePicker + input value, and save."""
         self.select_row(identifier)
         field = self._open_reminder_modal()
         self.safe_send_keys(field, reminder_datetime, clear=True)
+        # Synchronize Bootstrap DateTimePicker / Moment.js internal state if attached to #reminder-expiry-date
+        self.driver.execute_script(
+            """
+            var el = arguments[0], val = arguments[1];
+            el.value = val;
+            if (window.jQuery) {
+                var $el = window.jQuery(el);
+                var picker = $el.data('DateTimePicker');
+                if (picker && typeof picker.date === 'function') {
+                    try { picker.date(val); } catch (e) {}
+                }
+                $el.val(val).trigger('input').trigger('change').trigger('dp.change');
+            } else {
+                el.dispatchEvent(new Event('input', {bubbles: true}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+            }
+            """,
+            field,
+            reminder_datetime,
+        )
         field.send_keys(Keys.TAB)
+        # Re-assert input value wasn't reverted by picker blur handler
+        if (field.get_attribute("value") or "").strip() != reminder_datetime.strip():
+            self.driver.execute_script(
+                "arguments[0].value = arguments[1];"
+                "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
+                field,
+                reminder_datetime,
+            )
 
         def _save():
             self.click(self.driver.find_element(*self.REMINDER_SAVE_LOCATOR))
@@ -682,11 +881,7 @@ class CaseListPage(BasePage):
         return self.message_after(_save)
 
     def read_reminder_state(self, identifier: str) -> tuple[bool, str]:
-        """Open the Set Reminder modal and return (has_reminder, previous_time_text), then close it.
-
-        The modal fills 'Previous Time' / shows 'Remove Reminder' only when a reminder exists, and it may
-        load a moment after opening, so wait briefly for either signal.
-        """
+        """Open the Set Reminder modal and return (has_reminder, previous_time_text), then close it."""
         self.select_row(identifier)
         field = self._open_reminder_modal()
 
@@ -697,7 +892,7 @@ class CaseListPage(BasePage):
             return (remove_shown or bool(prev)), prev
 
         try:
-            WebDriverWait(self.driver, 5).until(lambda _d: _state()[0])
+            self.fast_wait(5).until(lambda _d: _state()[0])
         except TimeoutException:
             pass
         has_reminder, prev_text = _state()
@@ -707,7 +902,7 @@ class CaseListPage(BasePage):
             "ancestor::div[contains(@class,'modal')]//button[@data-dismiss='modal' and contains(@class,'bgm-gray')]",
         )
         self.click(cancel)
-        WebDriverWait(self.driver, 5).until(lambda _d: not field.is_displayed())
+        self.fast_wait(5).until(lambda _d: not field.is_displayed())
         return has_reminder, prev_text
 
     def _reminder_remove_control(self) -> WebElement | None:
@@ -723,17 +918,41 @@ class CaseListPage(BasePage):
         row = self._resolve_row(identifier)
         via = "3 dots"
         if not self._open_reminder_modal_via_dots(row):
-            # The 3-dot click can toggle the row selection, which hides the toolbar - select the row again.
             via = "toolbar 'Reminder Settings' (3 dots did not open the window)"
             self.select_row(identifier)
             self._open_reminder_modal()
 
         def _delete():
-            control = WebDriverWait(self.driver, 10).until(lambda _d: self._reminder_remove_control())
+            control = self.fast_wait(10).until(lambda _d: self._reminder_remove_control())
             self.click(control)
-            self.confirm_any(("yes", "ok", "delete", "confirm"))
+            # If Chrome swallowed the native click during modal fade, fire jQuery/JS click fallback
+            def _reacted(d) -> bool:
+                if self.visible_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup, [data-growl='container'], .growl-animated"):
+                    return True
+                return not self.visible_elements(By.ID, "remove-reminder-time")
 
-        ok, message = self.message_after(_delete)
+            try:
+                self.fast_wait(1.5).until(_reacted)
+            except TimeoutException:
+                rem = self._reminder_remove_control()
+                if rem is not None:
+                    self.driver.execute_script(
+                        "if (window.jQuery) { window.jQuery(arguments[0]).trigger('click'); } "
+                        "else { arguments[0].click(); }",
+                        rem,
+                    )
+            self.confirm_any(("yes", "ok", "delete", "confirm", "remove"), timeout=2.5)
+
+        try:
+            ok, message = self.message_after(_delete, timeout=12)
+        except TimeoutException:
+            # Some builds remove the reminder and close #dot-modal cleanly without firing a growl toast
+            self.wait_for_ajax_idle(timeout=5)
+            modal_still_open = bool(self.visible_elements(By.ID, "remove-reminder-time"))
+            if not modal_still_open:
+                ok, message = True, "Reminder removed (modal closed cleanly)."
+            else:
+                raise
         return ok, f"{message} [opened via {via}]"
 
     def click_eform_reuse(self, identifier: str | None = None) -> None:

@@ -6,7 +6,6 @@ import re
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webelement import WebElement
-from selenium.webdriver.support.ui import WebDriverWait
 
 from .base_page import BasePage, SetupError
 
@@ -37,7 +36,7 @@ class DelegationPage(BasePage):
         path = route if route.startswith("/") else f"/{route}"
         self.open_url(f"{base}{path}")
         self.assert_accessible()
-        WebDriverWait(self.driver, 12).until(
+        self.fast_wait(12).until(
             lambda _d: bool(
                 self.visible_elements(*self.TABLE_LOCATOR)
                 or any(self.visible_elements(By.CSS_SELECTOR, sel) for sel in self.ADD_BTN_SELECTORS)
@@ -54,7 +53,7 @@ class DelegationPage(BasePage):
         path = route if route.startswith("/") else f"/{route}"
         self.open_url(f"{base}{path}")
         self.assert_accessible()
-        WebDriverWait(self.driver, 12).until(
+        self.fast_wait(12).until(
             lambda _d: bool(
                 self.visible_elements(*self.MANAGE_TABLE_LOCATOR)
                 or any(self.visible_elements(By.CSS_SELECTOR, sel) for sel in self.ADD_BTN_SELECTORS)
@@ -89,7 +88,7 @@ class DelegationPage(BasePage):
             return False
 
         try:
-            WebDriverWait(self.driver, timeout).until(_ready)
+            self.fast_wait(timeout).until(_ready)
         except TimeoutException:
             pass
 
@@ -150,7 +149,7 @@ class DelegationPage(BasePage):
                 target_tag,
             )
 
-        option_val = WebDriverWait(self.driver, timeout).until(_option_value)
+        option_val = self.fast_wait(timeout).until(_option_value)
         selected_val = self.driver.execute_script(
             """
             var val = arguments[0];
@@ -165,7 +164,7 @@ class DelegationPage(BasePage):
                 f"Failed to select delegatee '{delegatee_username}' (expected value '{option_val}', got '{selected_val}')."
             )
 
-        WebDriverWait(self.driver, 5).until(
+        self.fast_wait(5).until(
             lambda _d: any(
                 (el.get_attribute("value") or "").strip()
                 for el in self.driver.find_elements(*self.DURATION_INPUT_LOCATOR)
@@ -180,7 +179,7 @@ class DelegationPage(BasePage):
 
         ok, message = self.message_after(_act, timeout=timeout)
         try:
-            WebDriverWait(self.driver, 6).until(
+            self.fast_wait(6).until(
                 lambda _d: not self.visible_elements(*self.ADD_MODAL_LOCATOR)
             )
         except TimeoutException:
@@ -251,14 +250,14 @@ class DelegationPage(BasePage):
             return True, "No active delegation to revoke."
 
         def _act() -> None:
-            active_row = WebDriverWait(self.driver, 5).until(
+            active_row = self.fast_wait(5).until(
                 lambda _d: self.find_active_row(delegatee_username)
                 or (self.find_active_row("") if delegatee_username else None)
             )
             if active_row is None:
                 raise AssertionError("Active delegation row disappeared before revoke.")
             self.click(active_row)
-            refreshed_row = WebDriverWait(self.driver, 5).until(
+            refreshed_row = self.fast_wait(5).until(
                 lambda _d: self.find_active_row(delegatee_username)
                 or (self.find_active_row("") if delegatee_username else None)
             )
@@ -392,7 +391,7 @@ class DelegationPage(BasePage):
             return (str(pair[0]), str(pair[1])) if pair else None
 
         try:
-            from_val, to_val = WebDriverWait(self.driver, timeout).until(_both_option_values)
+            from_val, to_val = self.fast_wait(timeout).until(_both_option_values)
         except TimeoutException as exc:
             raise SetupError(
                 f"Could not find delegator '{delegator_username}' and delegatee '{delegatee_username}' "
@@ -420,7 +419,7 @@ class DelegationPage(BasePage):
                 f"expected {[from_val, to_val]}, got {selected}."
             )
 
-        WebDriverWait(self.driver, 5).until(
+        self.fast_wait(5).until(
             lambda _d: any(
                 (el.get_attribute("value") or "").strip()
                 for el in self.driver.find_elements(*self.DURATION_INPUT_LOCATOR)
@@ -435,7 +434,7 @@ class DelegationPage(BasePage):
 
         ok, message = self.message_after(_act, timeout=timeout)
         try:
-            WebDriverWait(self.driver, 6).until(
+            self.fast_wait(6).until(
                 lambda _d: not self.visible_elements(*self.ADD_MODAL_LOCATOR)
             )
         except TimeoutException:

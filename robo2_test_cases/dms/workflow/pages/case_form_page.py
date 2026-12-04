@@ -1,7 +1,6 @@
 """Page Object for initiating new Workflow cases and interacting with opened eForms."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
@@ -69,7 +68,7 @@ class CaseFormPage(BasePage):
         process_tables = self.visible_elements(*self.PROCESS_LIST_TABLE_LOCATOR)
         if process_tables:
             try:
-                WebDriverWait(self.driver, 10).until(
+                self.fast_wait(10).until(
                     lambda _d: len(self.visible_elements(*self.PROCESS_LIST_ROWS_LOCATOR)) > 0
                 )
             except TimeoutException as exc:
@@ -217,19 +216,6 @@ class CaseFormPage(BasePage):
                 )
         return opened_app_id or expected_app_id
 
-    def get_sla_info(self) -> str:
-        parts = []
-        for el in self.visible_elements(*self.SLA_BADGE_LOCATORS):
-            txt = el.text.strip()
-            if txt:
-                parts.append(txt)
-        if parts:
-            return " | ".join(parts)
-        for line in self.body_text().splitlines():
-            if "sla" in line.casefold() or "due" in line.casefold() or "validity" in line.casefold():
-                parts.append(line.strip())
-        return " | ".join(parts[:3])
-
     # ------------------------------------------------------------------
     # eForm Field Operations
     # ------------------------------------------------------------------
@@ -333,30 +319,29 @@ class CaseFormPage(BasePage):
         raise SetupError("No editable text field was found on the eForm.")
 
     def read_eform_field_values(self) -> dict[str, str]:
-        values: dict[str, str] = {}
-        for elem in self.driver.find_elements(By.CSS_SELECTOR, "input:not([type='hidden']), textarea, select"):
-            try:
-                if not elem.is_displayed():
-                    continue
-                key = (
-                    elem.get_attribute("name")
-                    or elem.get_attribute("id")
-                    or elem.get_attribute("placeholder")
-                    or ""
-                ).strip()
-                if not key:
-                    continue
-                if elem.tag_name.lower() == "select":
-                    values[key] = Select(elem).first_selected_option.text.strip()
-                else:
-                    values[key] = (elem.get_attribute("value") or "").strip()
-            except StaleElementReferenceException:
-                continue
-        return values
-
-    def upload_attachment(self, file_path: str | Path) -> None:
-        self.attach_file(file_path)
-        self.wait_for_ajax_idle()
+        """Read all visible eForm field values in a single atomic JS round-trip."""
+        raw = self.driver.execute_script(
+            """
+            var out = {};
+            var nodes = document.querySelectorAll("input:not([type='hidden']), textarea, select");
+            for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                if (!el.getClientRects().length) continue;
+                var st = window.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                var key = (el.getAttribute('name') || el.getAttribute('id') || el.getAttribute('placeholder') || '').trim();
+                if (!key) continue;
+                if (el.tagName.toLowerCase() === 'select') {
+                    var opt = el.options[el.selectedIndex];
+                    out[key] = opt ? (opt.textContent || '').trim() : '';
+                } else {
+                    out[key] = (el.value || '').trim();
+                }
+            }
+            return out;
+            """
+        )
+        return dict(raw or {})
 
     # ------------------------------------------------------------------
     # Case Lifecycle Actions
@@ -572,7 +557,7 @@ class CaseFormPage(BasePage):
         self.click_label("Query")
         self.wait_for_ajax_idle()
         try:
-            return WebDriverWait(self.driver, 6).until(
+            return self.fast_wait(6).until(
                 lambda _d: (self.visible_elements(*self.QUERY_MODAL_LOCATOR) or [None])[0]
             )
         except TimeoutException:
@@ -590,7 +575,7 @@ class CaseFormPage(BasePage):
             return [text for val, text in opts if val.strip() and text]
 
         try:
-            available = WebDriverWait(self.driver, 10).until(_loaded_users)
+            available = self.fast_wait(10).until(_loaded_users)
         except TimeoutException as exc:
             raise SetupError("Query To user dropdown (#query_user_to) did not load any users.") from exc
 
@@ -668,7 +653,7 @@ class CaseFormPage(BasePage):
     def _answer_inline_query(self, answer_text: str) -> tuple[bool, str]:
         ta = self.visible_elements(*self.ANSWER_TEXTAREA_LOCATOR)[0]
         self.safe_send_keys(ta, answer_text, clear=True)
-        btn = WebDriverWait(self.driver, 8).until(
+        btn = self.fast_wait(8).until(
             EC.element_to_be_clickable(self.ANSWER_SUBMIT_BTN_LOCATOR)
         )
 

@@ -39,7 +39,7 @@ class ReassignPage(BasePage):
         path = route if route.startswith("/") else f"/{route}"
         self.open_url(f"{base}{path}")
         self.assert_accessible()
-        WebDriverWait(self.driver, 15).until(
+        self.fast_wait(15).until(
             lambda _d: bool(self.visible_elements(*self.TABLE_LOCATOR))
         )
         self._wait_table_loaded()
@@ -151,7 +151,7 @@ class ReassignPage(BasePage):
 
         self._select_row(app_id)
 
-        reassign_btn = WebDriverWait(self.driver, timeout).until(
+        reassign_btn = self.fast_wait(timeout).until(
             EC.element_to_be_clickable(self.REASSIGN_BTN_LOCATOR)
         )
         self.click(reassign_btn)
@@ -175,7 +175,7 @@ class ReassignPage(BasePage):
             )
             return [(str(v), str(t)) for v, t in raw] if raw else None
 
-        options = WebDriverWait(self.driver, timeout).until(_loaded_options)
+        options = self.fast_wait(timeout).until(_loaded_options)
 
         matched_val = ""
         matched_text = ""
@@ -218,14 +218,14 @@ class ReassignPage(BasePage):
             )
 
         def _act() -> None:
-            btn = WebDriverWait(self.driver, timeout).until(
+            btn = self.fast_wait(timeout).until(
                 EC.element_to_be_clickable(self.SUBMIT_BTN_LOCATOR)
             )
             self.click(btn)
 
         ok, message = self.message_after(_act, timeout=timeout)
         try:
-            WebDriverWait(self.driver, 6).until(
+            self.fast_wait(6).until(
                 lambda _d: not self.visible_elements(*self.MODAL_LOCATOR)
             )
         except TimeoutException:

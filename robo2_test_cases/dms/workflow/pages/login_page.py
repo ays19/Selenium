@@ -45,7 +45,7 @@ class LoginPage(BasePage):
 
     def is_login_page_displayed(self, timeout: int = 5) -> bool:
         try:
-            WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(
+            self.fast_wait(timeout).until(
                 EC.visibility_of_element_located(self.USERNAME_INPUT)
             )
             return True
@@ -187,7 +187,7 @@ class LoginPage(BasePage):
                     self.wait_for_page_load()
 
             try:
-                WebDriverWait(self.driver, 5, poll_frequency=0.2).until(
+                self.fast_wait(5).until(
                     EC.invisibility_of_element_located(self.PRELOADER)
                 )
             except TimeoutException:

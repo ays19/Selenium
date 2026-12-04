@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from selenium.common.exceptions import (
     ElementNotInteractableException,
-    StaleElementReferenceException,
     TimeoutException,
 )
 from selenium.webdriver.common.by import By
@@ -139,11 +138,7 @@ class GlobalSearchPage(BasePage):
             return None
 
         try:
-            return WebDriverWait(
-                self.driver,
-                timeout,
-                ignored_exceptions=(StaleElementReferenceException,),
-            ).until(_collect) or []
+            return self.fast_wait(timeout).until(_collect) or []
         except TimeoutException:
             return []
 

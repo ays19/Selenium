@@ -12,7 +12,7 @@ import subprocess
 import time
 from typing import Sequence
 
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -85,41 +85,50 @@ class NotificationPage(BasePage):
             pass
 
     def snapshot_notification_ids(self) -> set[str]:
-        """Return currently present notification data-id values so subsequent checks only match new alerts."""
-        ids: set[str] = set()
-        for el in self.driver.find_elements(*self.PRIMARY_ITEMS_LOCATOR):
-            try:
-                nid = (el.get_attribute("data-id") or "").strip()
-                if nid:
-                    ids.add(nid)
-            except StaleElementReferenceException:
-                continue
-        return ids
+        """Return currently present notification data-id values in 1 atomic JS call."""
+        ids = self.driver.execute_script(
+            "var out = [];"
+            "document.querySelectorAll(arguments[0]).forEach(function(el) {"
+            "  var id = (el.getAttribute('data-id') || '').trim();"
+            "  if (id) out.push(id);"
+            "}); return out;",
+            self.PRIMARY_ITEMS_LOCATOR[1],
+        )
+        return set(ids or [])
 
     def get_notification_texts(
         self,
         limit: int = 20,
         ignore_ids: set[str] | None = None,
     ) -> list[str]:
+        """Open notification bell and extract up to `limit` visible notification texts in 1 JS call."""
         self.open_notifications()
-        items: list[str] = []
         selector_chain = [self.PRIMARY_ITEMS_LOCATOR[1], *self.FALLBACK_ITEM_SELECTORS]
-        for css in selector_chain:
-            for el in self.driver.find_elements(By.CSS_SELECTOR, css):
-                try:
-                    if not el.is_displayed():
-                        continue
-                    nid = (el.get_attribute("data-id") or "").strip()
-                    if ignore_ids and nid and nid in ignore_ids:
-                        continue
-                    txt = " ".join(el.text.split())
-                    if txt:
-                        items.append(txt)
-                except StaleElementReferenceException:
-                    continue
-            if items:
-                break
-        return items[:limit]
+        raw = self.driver.execute_script(
+            """
+            var selectors = arguments[0], ignored = arguments[1], limit = arguments[2];
+            for (var s = 0; s < selectors.length; s++) {
+                var nodes = document.querySelectorAll(selectors[s]);
+                var out = [];
+                for (var i = 0; i < nodes.length && out.length < limit; i++) {
+                    var el = nodes[i];
+                    if (!el.getClientRects().length) continue;
+                    var st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+                    var nid = (el.getAttribute('data-id') || '').trim();
+                    if (nid && ignored[nid]) continue;
+                    var txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (txt) out.push(txt);
+                }
+                if (out.length) return out;
+            }
+            return [];
+            """,
+            selector_chain,
+            {str(x): True for x in (ignore_ids or ())},
+            int(limit),
+        )
+        return list(raw or [])
 
     def wait_for_notification(
         self,
@@ -225,6 +234,51 @@ class NotificationPage(BasePage):
             title = " ".join(title.split())
             if title and self._matches_keywords(title, req, any_of):
                 return title
+        return None
+
+    def find_matching_app_id_in_history(
+        self,
+        candidate_app_ids: Sequence[str],
+        any_keywords: Sequence[str] = (),
+        max_pages: int = 10,
+    ) -> tuple[str, str] | None:
+        """Scan up to `max_pages` of notification history and return the first `(app_id, title)` matching `any_keywords`."""
+        candidates = [(aid.strip(), aid.strip().casefold()) for aid in candidate_app_ids if aid and aid.strip()]
+        any_of = [k.strip().casefold() for k in any_keywords if k and k.strip()]
+        if not candidates:
+            return None
+
+        items = self.driver.execute_async_script(
+            r"""
+            var maxPages = arguments[0] || 10;
+            var cb = arguments[arguments.length - 1];
+            var pages = [];
+            for (var p = 1; p <= maxPages; p++) pages.push(p);
+            Promise.all(pages.map(function(pageNum) {
+                return new Promise(function(resolve) {
+                    if (!window.jQuery) { resolve([]); return; }
+                    jQuery.getJSON('/api/v1/announcement/get-notification-page-wise/?page=' + pageNum, function(d) {
+                        resolve((d && d.results) || []);
+                    }).fail(function() { resolve([]); });
+                });
+            })).then(function(lists) {
+                var merged = [].concat.apply([], lists);
+                cb(merged.map(function(item) { return String((item && item.title) || ''); }));
+            }).catch(function() { cb([]); });
+            """,
+            int(max_pages),
+        ) or []
+
+        for raw_title in items:
+            title = " ".join(re.sub(r"<[^>]+>", " ", str(raw_title or "")).split())
+            if not title:
+                continue
+            low = title.casefold()
+            if any_of and not any(kw in low for kw in any_of):
+                continue
+            for orig_id, low_id in candidates:
+                if low_id in low:
+                    return orig_id, title
         return None
 
     def wait_for_notification_with_markers(

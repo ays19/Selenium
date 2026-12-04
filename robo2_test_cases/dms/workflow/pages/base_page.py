@@ -13,6 +13,7 @@ from selenium.common.exceptions import (
     NoSuchElementException,
     StaleElementReferenceException,
     TimeoutException,
+    WebDriverException,
 )
 from selenium.webdriver import ActionChains
 from selenium.webdriver.common.by import By
@@ -21,6 +22,8 @@ from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import Select, WebDriverWait
+
+POLL_INTERVAL = 0.15
 
 
 class SetupError(RuntimeError):
@@ -119,6 +122,13 @@ class BasePage:
         "access denied",
     )
 
+    GATEWAY_ERROR_WORDS = (
+        "502 bad gateway",
+        "503 service temporarily unavailable",
+        "504 gateway time-out",
+        "504 gateway timeout",
+    )
+
     def __init__(self, driver: WebDriver, wait: WebDriverWait):
         self.driver = driver
         self.wait = wait
@@ -126,6 +136,14 @@ class BasePage:
     # ------------------------------------------------------------------
     # Text, Normalization & Page Wait Primitives
     # ------------------------------------------------------------------
+
+    def fast_wait(self, timeout: float = 10) -> WebDriverWait:
+        return WebDriverWait(
+            self.driver,
+            timeout,
+            poll_frequency=POLL_INTERVAL,
+            ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
+        )
 
     @staticmethod
     def normalize(value: str | None) -> str:
@@ -146,12 +164,33 @@ class BasePage:
         parts = text.split("'")
         return "concat(" + ", \"'\", ".join(f"'{part}'" for part in parts) + ")"
 
-    def open_url(self, url: str) -> None:
-        self.driver.get(url)
-        self.wait_for_page_load()
+    def open_url(self, url: str, retries: int = 2) -> None:
+        """Navigate to `url` with automatic retry on transient 502/503/504 gateway errors."""
+        for attempt in range(retries + 1):
+            self.driver.get(url)
+            self.wait_for_page_load()
+            if attempt >= retries:
+                return
+            try:
+                title_low = (self.driver.title or "").casefold()
+                snippet = (
+                    self.driver.execute_script(
+                        "return document.body ? (document.body.innerText || '').slice(0, 300) : '';"
+                    )
+                    or ""
+                ).casefold()
+            except WebDriverException:
+                return
+            if any(w in title_low or w in snippet for w in self.GATEWAY_ERROR_WORDS):
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            return
 
-    def wait_for_page_load(self) -> None:
-        self.wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
+    def wait_for_page_load(self, timeout: float = 15, complete_only: bool = False) -> None:
+        valid = ("complete",) if complete_only else ("interactive", "complete")
+        self.fast_wait(timeout).until(
+            lambda d: d.execute_script("return document.readyState") in valid
+        )
 
     def wait_for_ajax_idle(self, timeout: int = 8) -> None:
         """Wait until visible spinners, DataTables loaders, and jQuery AJAX calls finish."""
@@ -164,7 +203,7 @@ class BasePage:
                         for (var i = 0; i < loaders.length; i++) {
                             var st = window.getComputedStyle(loaders[i]);
                             if (st && st.display !== 'none' && st.visibility !== 'hidden'
-                                && (loaders[i].offsetWidth > 0 || loaders[i].offsetHeight > 0)) {
+                                && loaders[i].getClientRects().length > 0) {
                                 return false;
                             }
                         }
@@ -182,38 +221,88 @@ class BasePage:
                 return True
 
         try:
-            WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(_is_idle)
+            self.fast_wait(timeout).until(_is_idle)
         except TimeoutException:
             print(f"   [Debug] wait_for_ajax_idle timed out after {timeout}s on {self.driver.current_url}")
 
     def body_text(self) -> str:
         for _ in range(3):
             try:
-                return self.driver.find_element(*self.BODY_LOCATOR).text
-            except StaleElementReferenceException:
-                continue
+                txt = self.driver.execute_script(
+                    "return document.body ? (document.body.innerText || '') : '';"
+                )
+                if txt is not None:
+                    return str(txt)
+            except (StaleElementReferenceException, WebDriverException):
+                try:
+                    return self.driver.find_element(*self.BODY_LOCATOR).text
+                except (StaleElementReferenceException, WebDriverException):
+                    continue
         return ""
 
     def visible_elements(self, by: str, selector: str, root: WebElement | None = None) -> list[WebElement]:
-        scope = root if root is not None else self.driver
-        found: list[WebElement] = []
-        for elem in scope.find_elements(by, selector):
+        """Return visible elements matching `(by, selector)` using a single atomic JS query when possible."""
+        if by == By.CSS_SELECTOR:
             try:
-                if elem.is_displayed():
-                    found.append(elem)
-            except StaleElementReferenceException:
-                continue
-        return found
+                res = self.driver.execute_script(
+                    """
+                    var root = arguments[0] || document;
+                    var nodes = root.querySelectorAll(arguments[1]);
+                    var out = [];
+                    for (var i = 0; i < nodes.length; i++) {
+                        var el = nodes[i];
+                        if (!el.getClientRects().length) continue;
+                        var st = window.getComputedStyle(el);
+                        if (st && st.visibility !== 'hidden' && st.display !== 'none') out.push(el);
+                    }
+                    return out;
+                    """,
+                    root,
+                    selector,
+                )
+                return list(res or [])
+            except WebDriverException:
+                pass
+        elif by == By.ID and root is None:
+            try:
+                res = self.driver.execute_script(
+                    """
+                    var el = document.getElementById(arguments[0]);
+                    if (!el || !el.getClientRects().length) return [];
+                    var st = window.getComputedStyle(el);
+                    return (st && st.visibility !== 'hidden' && st.display !== 'none') ? [el] : [];
+                    """,
+                    selector,
+                )
+                return list(res or [])
+            except WebDriverException:
+                pass
 
-    def wait_for_text(self, text: str, timeout: int = 10) -> bool:
-        target = text.casefold()
+        scope = root if root is not None else self.driver
+        raw = scope.find_elements(by, selector)
+        if not raw:
+            return []
         try:
-            WebDriverWait(self.driver, timeout).until(
-                lambda _d: target in self.body_text().casefold()
+            res = self.driver.execute_script(
+                """
+                return arguments[0].filter(function(el) {
+                    if (!el || !el.getClientRects().length) return false;
+                    var st = window.getComputedStyle(el);
+                    return st && st.visibility !== 'hidden' && st.display !== 'none';
+                });
+                """,
+                raw,
             )
-            return True
-        except TimeoutException:
-            return False
+            return list(res or [])
+        except WebDriverException:
+            found: list[WebElement] = []
+            for elem in raw:
+                try:
+                    if elem.is_displayed():
+                        found.append(elem)
+                except StaleElementReferenceException:
+                    continue
+            return found
 
     def assert_accessible(self) -> None:
         self.wait_for_page_load()
@@ -224,12 +313,6 @@ class BasePage:
         for word in self.ACCESS_DENIED_WORDS:
             if word in low:
                 raise AssertionError(f"Unexpected access denied message ('{word}').")
-
-    def assert_denied(self) -> None:
-        self.wait_for_page_load()
-        low = self.body_text().casefold()
-        if not any(word in low for word in self.ACCESS_DENIED_WORDS):
-            raise AssertionError("Expected an access denied / permission error message, but none appeared.")
 
     # ------------------------------------------------------------------
     # Click, Double-Click & Label Lookup
@@ -300,11 +383,7 @@ class BasePage:
     def _retry_lookup(self, lookup_fn, action_fn, timeout: int = 10):
         for attempt in range(3):
             try:
-                element = WebDriverWait(
-                    self.driver,
-                    timeout,
-                    ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
-                ).until(lookup_fn)
+                element = self.fast_wait(timeout).until(lookup_fn)
                 return action_fn(element)
             except StaleElementReferenceException:
                 if attempt == 2:
@@ -409,11 +488,7 @@ class BasePage:
                 if not ok_btns:
                     continue
                 self.click(ok_btns[0])
-                WebDriverWait(
-                    self.driver,
-                    4,
-                    ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
-                ).until(
+                self.fast_wait(4).until(
                     lambda d: not any(
                         m.is_displayed() and not self._is_swal_prompt(m)
                         for m in d.find_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup")
@@ -497,7 +572,7 @@ class BasePage:
     def message_after(self, action, timeout: int = 20) -> tuple[bool, str]:
         """Run `action()` and wait for a confirmation/error toast, alert, or SweetAlert message."""
         try:
-            WebDriverWait(self.driver, 1.5, poll_frequency=0.2).until(
+            self.fast_wait(1.5).until(
                 lambda _d: not self.visible_elements(By.CSS_SELECTOR, self.TRANSIENT_TOAST_SELECTOR)
             )
         except TimeoutException:
@@ -507,12 +582,9 @@ class BasePage:
         boxes_before = {txt for _, _, txt in self._visible_message_boxes()}
         action()
 
-        ok, message = WebDriverWait(
-            self.driver,
-            timeout,
-            poll_frequency=0.25,
-            ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
-        ).until(lambda d: self._poll_visible_or_hooked_message(d, boxes_before))
+        ok, message = self.fast_wait(timeout).until(
+            lambda d: self._poll_visible_or_hooked_message(d, boxes_before)
+        )
 
         self._clear_notify_hook()
         self.dismiss_result_swal()
@@ -606,7 +678,7 @@ class BasePage:
 
     def accept_browser_alert(self, timeout: int = 3) -> str:
         try:
-            alert = WebDriverWait(self.driver, timeout).until(EC.alert_is_present())
+            alert = self.fast_wait(timeout).until(EC.alert_is_present())
             text = alert.text or ""
             alert.accept()
             return text.strip()
@@ -654,14 +726,8 @@ class BasePage:
                         continue
         return None
 
-    def fill_field(self, label_text: str, value: str, root: WebElement | None = None) -> None:
-        field = WebDriverWait(self.driver, 10).until(
-            lambda _d: self.find_field(label_text, root=root)
-        )
-        self.safe_send_keys(field, value, clear=True)
-
     def pick_bootstrap_select(self, data_id: str, option_text: str, timeout: int = 10) -> str:
-        toggle = WebDriverWait(self.driver, timeout).until(
+        toggle = self.fast_wait(timeout).until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, f"button[data-id='{data_id}']"))
         )
         self.click(toggle)
@@ -670,44 +736,15 @@ class BasePage:
             f"//span[@class='text'][contains(translate(normalize-space(.), "
             f"'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), {self.xpath_text(option_text.lower())})]"
         )
-        option = WebDriverWait(self.driver, timeout).until(
+        option = self.fast_wait(timeout).until(
             EC.element_to_be_clickable((By.XPATH, opt_xpath))
         )
         chosen = option.text.strip()
         self.click(option)
         return chosen
 
-    def pick_select2(self, container_css: str, search_text: str, timeout: int = 10) -> str:
-        box = WebDriverWait(self.driver, timeout).until(
-            EC.element_to_be_clickable((By.CSS_SELECTOR, container_css))
-        )
-        self.click(box)
-        search_inputs = self.visible_elements(
-            By.CSS_SELECTOR, ".select2-container--open input.select2-search__field"
-        )
-        if search_inputs:
-            search_inputs[0].clear()
-            search_inputs[0].send_keys(search_text)
-        self.wait_for_ajax_idle(timeout=5)
-
-        def _find_opt(d: WebDriver):
-            skip = ("please enter", "searching", "no result", "loading")
-            opts = [
-                o for o in d.find_elements(By.CSS_SELECTOR, ".select2-results__option")
-                if o.is_displayed() and o.text.strip() and not any(w in o.text.lower() for w in skip)
-            ]
-            for opt in opts:
-                if search_text.casefold() in opt.text.casefold():
-                    return opt
-            return opts[0] if opts and not search_text else None
-
-        target = WebDriverWait(self.driver, timeout).until(_find_opt)
-        chosen = target.text.strip()
-        self.click(target)
-        return chosen
-
     def select_option(self, label_text: str, option_text: str, root: WebElement | None = None) -> str:
-        field = WebDriverWait(self.driver, 10).until(
+        field = self.fast_wait(10).until(
             lambda _d: self.find_field(label_text, root=root)
         )
         if field.tag_name.lower() == "select" and field.is_displayed():
@@ -732,7 +769,7 @@ class BasePage:
             self.wait_for_ajax_idle(timeout=5)
 
         menu_css = ".dropdown-menu.open li:not(.disabled) a, .dropdown-menu.show li:not(.disabled) a, .select2-results__option"
-        options = WebDriverWait(self.driver, 6).until(
+        options = self.fast_wait(6).until(
             lambda _d: [o for o in self.visible_elements(By.CSS_SELECTOR, menu_css) if o.text.strip()]
         )
         matched = [o for o in options if option_text.casefold() in o.text.casefold()]
@@ -765,7 +802,7 @@ class BasePage:
 
     def switch_to_new_tab(self, old_handles: list[str], timeout: int = 10) -> bool:
         try:
-            WebDriverWait(self.driver, timeout).until(
+            self.fast_wait(timeout).until(
                 lambda d: len(d.window_handles) > len(old_handles)
             )
         except TimeoutException:
@@ -792,12 +829,16 @@ class BasePage:
     ) -> Path | None:
         """Wait for a new non-empty downloaded file in `download_dir`."""
         expected_ext = ext.lower()
+        seen_sizes: dict[str, int] = {}
 
         def _ready(_d: WebDriver) -> Path | bool:
+            if any(
+                name.endswith((".crdownload", ".tmp", ".part"))
+                for name in os.listdir(download_dir)
+            ):
+                return False
             candidates = []
             for name in os.listdir(download_dir):
-                if name.endswith((".crdownload", ".tmp", ".part")):
-                    continue
                 if expected_ext and not name.lower().endswith(expected_ext):
                     continue
                 if name in before:
@@ -808,14 +849,15 @@ class BasePage:
             if not candidates:
                 return False
             latest = max(candidates, key=lambda p: p.stat().st_mtime)
-            size1 = latest.stat().st_size
-            time.sleep(0.2)
-            if latest.is_file() and latest.stat().st_size == size1 and size1 > 0:
+            size_now = latest.stat().st_size
+            prev = seen_sizes.get(latest.name)
+            seen_sizes[latest.name] = size_now
+            if prev is not None and prev == size_now and size_now > 0:
                 return latest
             return False
 
         try:
-            result = WebDriverWait(self.driver, timeout, poll_frequency=0.5).until(_ready)
+            result = self.fast_wait(timeout).until(_ready)
             return result if isinstance(result, Path) else None
         except TimeoutException:
             return None
