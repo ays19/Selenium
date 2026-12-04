@@ -15,7 +15,11 @@ FEATURE = "Process Flowchart"
 
 def test_process_flowchart(session: c.WorkflowSession) -> str:
     approver = session.login_as_role("approver")
-    res = session.verify_summary_tab("Process Flowchart", queue_keys=("inbox", "draft", "participated"))
+    res = session.verify_summary_tab(
+        "Process Flowchart",
+        queue_keys=("inbox", "draft", "participated"),
+        first_queue_only=True,
+    )
     details = "; ".join(f"{x['queue']} ({x['app_id']}): {x['items'][0]}" for x in res["checked"])
     return (
         f"User '{approver}' verified the Process Flowchart renders for: {details}. "

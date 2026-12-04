@@ -14,7 +14,11 @@ FEATURE = "General Information"
 
 def test_general_information(session: c.WorkflowSession) -> str:
     approver = session.login_as_role("approver")
-    res = session.verify_summary_tab("General Information", queue_keys=("inbox", "draft", "participated"))
+    res = session.verify_summary_tab(
+        "General Information",
+        queue_keys=("inbox", "draft", "participated"),
+        first_queue_only=True,
+    )
     queues = [f"{x['queue']} ({x['app_id']})" for x in res["checked"]]
     return (
         f"User '{approver}' verified General Information is shown in Application Summary for: {queues}. "

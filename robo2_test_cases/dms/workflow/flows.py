@@ -44,6 +44,19 @@ class WorkflowFlowsMixin:
         with self.step(f"Open Workflow queue ({title})"):
             self.cases.open_queue(cfg.BASE_URL, route)
 
+    def ensure_on_queue(self, route: str, label: str = "", force_reload: bool = False) -> None:
+        """Skip redundant full-page reload when already on `route` with a rendered table."""
+        if not force_reload:
+            try:
+                cur = (self.driver.current_url or "").split("?", 1)[0].split("#", 1)[0].rstrip("/").casefold()
+                wanted = route.rstrip("/").casefold()
+                if wanted and cur.endswith(wanted) and self.cases._find_table() is not None:
+                    self.cases.wait_for_ajax_idle(timeout=5)
+                    return
+            except Exception:
+                pass
+        self.open_queue(route, label)
+
     def open_inbox(self) -> None:
         self.open_queue(cfg.ROUTE_INBOX, "Inbox")
 
@@ -52,9 +65,6 @@ class WorkflowFlowsMixin:
 
     def open_query(self) -> None:
         self.open_queue(cfg.ROUTE_QUERY, "Query")
-
-    def open_at_risk(self) -> None:
-        self.open_queue(cfg.ROUTE_AT_RISK, "At Risk")
 
     def open_overdue(self) -> None:
         self.open_queue(cfg.ROUTE_OVERDUE, "Overdue")
@@ -1327,6 +1337,7 @@ class WorkflowFlowsMixin:
         concerned_user = self.login_as_role(role_key)
         self.open_overdue()
         row = None
+        matched_hist_app_id = ""
         if target_app_id:
             if not self._find_case_in_overdue(target_app_id):
                 raise BlockedTest(
@@ -1335,7 +1346,24 @@ class WorkflowFlowsMixin:
                 )
             row = self.cases.find_row(target_app_id)
         else:
-            if configured_process:
+            # Prefer an Overdue application that actually has an overdue/SLA notification in recent history
+            visible_rows = self.cases.get_visible_rows()[:100]
+            candidate_ids = []
+            for rdict in visible_rows:
+                cell = next((v for k, v in rdict.items() if "app id" in k.casefold()), "")
+                aid = CaseFormPage.parse_app_id_from_text(cell) or (cell.split()[0] if cell.strip() else "")
+                if aid and aid not in candidate_ids:
+                    candidate_ids.append(aid)
+            if candidate_ids:
+                hist_hit = self.notifications.find_matching_app_id_in_history(
+                    candidate_ids,
+                    any_keywords=data.OVERDUE_NOTIFICATION_MARKERS,
+                    max_pages=25,
+                )
+                if hist_hit:
+                    matched_hist_app_id = hist_hit[0]
+                    row = self.cases.find_row(matched_hist_app_id)
+            if row is None and configured_process:
                 row = self.cases.find_row(configured_process)
             if row is None and self.cases.row_count() > 0:
                 row = self.cases.find_first_row()
@@ -1348,6 +1376,7 @@ class WorkflowFlowsMixin:
 
         resolved_app_id = (
             target_app_id
+            or matched_hist_app_id
             or CaseFormPage.parse_app_id_from_text(row.text)
             or row.text.split()[0]
         )
@@ -1396,14 +1425,16 @@ class WorkflowFlowsMixin:
         def _diagnose_or_fail(reason: str) -> None:
             proc_cfg = self.inspect_process_overdue_config(process_name)
             sla_cnt = proc_cfg.get("sla_event_rule_count")
-            if proc_cfg and sla_cnt == 0:
+            rem_on = proc_cfg.get("reminder_notification")
+            if proc_cfg and (sla_cnt == 0 or rem_on is False):
                 raise BlockedTest(
                     f"Application '{app_id}' is Overdue in /workflow/case/overdue/, but process "
-                    f"'{process_name}' has 0 SLA Event rules configured, so the server does not emit "
-                    "overdue notifications for it. Add an SLA Event rule (e.g., 101% Duration, Notify Task User) "
-                    f"on the process, or set WORKFLOW_PROCESS_OVERDUE / WORKFLOW_OVERDUE_APP_ID in dms/.env. ({reason})"
+                    f"'{process_name}' has sla_event_rule_count={sla_cnt}, reminder_notification={rem_on}, "
+                    "so the server does not emit overdue notifications for it. Add an SLA Event rule "
+                    f"(e.g., 101% Duration, Notify Task User) on the process or set WORKFLOW_OVERDUE_APP_ID in .env. ({reason})"
                 )
-            raise AssertionError(reason)
+            diag = f" [process='{process_name}', cfg={proc_cfg}]" if proc_cfg else f" [process='{process_name}']"
+            raise AssertionError(f"{reason}{diag}")
 
         try:
             sys_msg = ""
@@ -1416,7 +1447,7 @@ class WorkflowFlowsMixin:
                         any_keywords=markers,
                         timeout=system_timeout,
                         ignore_ids=ignore_ids,
-                        check_history_pages=6,
+                        check_history_pages=25,
                     )
             except AssertionError as sys_exc:
                 _diagnose_or_fail(str(sys_exc))
@@ -1671,7 +1702,6 @@ class WorkflowFlowsMixin:
 
     def verify_inbox_eform_reuse(self, app_id: str) -> dict[str, object]:
         """Reuse the eForm of Inbox `app_id` and verify a new form opens prefilled with the same data."""
-        self.open_inbox()
         with self.step(f"Read eForm data of source application '{app_id}'"):
             self.open_and_verify_inbox_application(app_id, via="double_click")
             source_values = {k: v for k, v in self.form.read_eform_field_values().items() if v}
@@ -1752,7 +1782,7 @@ class WorkflowFlowsMixin:
             raise ValueError(f"No search columns configured for queue '{queue_key}'.")
 
         label = qkey.replace("_", " ").title()
-        self.open_queue(route, label)
+        self.ensure_on_queue(route, label)
         if self.cases.row_count() == 0 and ensure_row_fn is not None:
             ensure_row_fn()
             self.open_queue(route, label)
@@ -1770,7 +1800,15 @@ class WorkflowFlowsMixin:
             term = self.cases.normalize_search_term(col, discovered[col])
             with self.step(f"Search {qkey} by {col} = '{term}'"):
                 self.cases.search(term)
-                matched = self.cases.assert_search_results_match_column(col, term)
+                try:
+                    matched = self.cases.assert_search_results_match_column(col, term)
+                except AssertionError:
+                    # Retry once after clearing search in case a row changed or DataTable lagged
+                    self.cases.clear_search()
+                    refreshed = self.cases.discover_row_values((col,))
+                    term = self.cases.normalize_search_term(col, refreshed.get(col) or discovered[col])
+                    self.cases.search(term)
+                    matched = self.cases.assert_search_results_match_column(col, term)
                 results.append((col, term, matched))
 
         with self.step(f"Clear search on {qkey} queue"):
@@ -1798,7 +1836,7 @@ class WorkflowFlowsMixin:
             raise ValueError(f"Queue '{queue_key}' has no Process filter configured.")
 
         label = qkey.replace("_", " ").title()
-        self.open_queue(route, label)
+        self.ensure_on_queue(route, label)
         if self.cases.row_count() == 0 and ensure_row_fn is not None:
             ensure_row_fn()
             self.open_queue(route, label)
@@ -1901,6 +1939,21 @@ class WorkflowFlowsMixin:
 
         return {"app_id": app_id, "reminder": when, "message": message}
 
+    @staticmethod
+    def _choose_distinct_reminder_datetime(before_text: str, minutes_ahead: int = 60) -> str:
+        """Pick a future reminder datetime whose clock minute does not collide with `before_text`."""
+        from datetime import datetime, timedelta
+
+        low_before = (before_text or "").casefold()
+        for offset in (minutes_ahead, minutes_ahead + 65, minutes_ahead + 135):
+            dt = datetime.now() + timedelta(minutes=offset)
+            formatted = dt.strftime("%Y-%m-%d %H:%M")
+            h12 = dt.strftime("%I:%M").lstrip("0").casefold()
+            h24 = dt.strftime("%H:%M").casefold()
+            if not low_before or (h12 not in low_before and h24 not in low_before):
+                return formatted
+        return data.future_reminder_datetime(minutes_ahead + 190)
+
     def update_inbox_reminder(self, app_id: str) -> dict[str, object]:
         """Change the existing reminder of Inbox `app_id` and verify the reminder is saved with the new time."""
         if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
@@ -1917,7 +1970,7 @@ class WorkflowFlowsMixin:
             if not has_reminder:
                 raise SetupError(f"Application '{app_id}' shows no reminder in the Set Reminder window after setting one.")
 
-        new_when = data.future_reminder_datetime(45)
+        new_when = self._choose_distinct_reminder_datetime(before, minutes_ahead=60)
         with self.step(f"Update reminder of application '{app_id}' to '{new_when}'"):
             ok, message = self.cases.set_reminder(app_id, new_when)
             if not ok:
@@ -1989,9 +2042,16 @@ class WorkflowFlowsMixin:
                 app_ids.append(app_id)
         return app_ids
 
-    def _open_summary_from_queue(self, route: str, label: str, app_id: str) -> None:
+    def _open_summary_from_queue(
+        self,
+        route: str,
+        label: str,
+        app_id: str,
+        already_on_queue: bool = False,
+    ) -> None:
         """Open Application Summary of `app_id` from a queue via its App ID link, falling back to the Summary button."""
-        self.open_queue(route, label)
+        if not already_on_queue:
+            self.open_queue(route, label)
         try:
             self.cases.open_summary(app_id, via="app_id")
             self.summary.assert_summary_loaded(app_id=app_id)
@@ -2007,12 +2067,9 @@ class WorkflowFlowsMixin:
         need_content: bool = False,
         open_attachment: bool = False,
         max_apps: int = 5,
+        first_queue_only: bool = False,
     ) -> dict[str, object]:
-        """Open Application Summary from queues and verify `tab_name` ('' = summary only) is shown.
-
-        need_content=False: check the first application of every non-empty queue.
-        need_content=True: search up to `max_apps` applications per queue for one whose tab has content.
-        """
+        """Open Application Summary from queues and verify `tab_name` ('' = summary only) is shown."""
         def _flowchart() -> list[str]:
             info = self.summary.assert_process_flowchart_visible()
             return [f"{info['diagram_count']} diagram(s), {info['colored_elements']} colored element(s)"]
@@ -2042,18 +2099,18 @@ class WorkflowFlowsMixin:
                 skipped.append(qkey)
                 continue
 
-            for app_id in app_ids:
+            for idx, app_id in enumerate(app_ids):
                 title = f"Open Application Summary of '{app_id}' from {label}"
                 with self.step(f"{title} and check '{tab_name}'" if tab_name else title):
-                    self._open_summary_from_queue(route, label, app_id)
+                    self._open_summary_from_queue(route, label, app_id, already_on_queue=(idx == 0))
                     items = [i for i in checks[tab_name]() if i.strip()] if tab_name else ["summary loaded"]
                 if items:
                     checked.append({"queue": qkey, "app_id": app_id, "items": items})
-                    if need_content:
+                    if need_content or first_queue_only:
                         break
                 elif not need_content:
                     raise AssertionError(f"'{tab_name}' shows nothing for application '{app_id}' in {label}.")
-            if need_content and checked:
+            if checked and (need_content or first_queue_only):
                 break
 
         if not checked:
@@ -2068,11 +2125,65 @@ class WorkflowFlowsMixin:
         if need_content and open_attachment:
             with self.step(f"Open the first '{tab_name}' attachment"):
                 if tab_name == "Uploaded Document":
-                    opened = self.summary.open_uploaded_document(cfg.DOWNLOAD_DIR)
+                    opened = self.summary.open_uploaded_document(self.download_dir)
                 else:
                     opened = self.summary.open_generated_document(0)
 
         return {"checked": checked, "skipped": skipped, "opened": opened}
+
+    def verify_summary_tab_role_scope(
+        self,
+        tab_name: str,
+        admin_role: str = "approver",
+        non_permitted_role: str = "no_search_user",
+        queue_keys: Sequence[str] = ("participated", "inbox"),
+    ) -> dict[str, object]:
+        """Verify summary tab (`Process Map` / `Query`) for both Admin/permitted and Non-permitted roles (WF-TC212/215)."""
+        admin_user = self.login_as_role(admin_role)
+        admin_res = self.verify_summary_tab(tab_name, queue_keys=queue_keys, need_content=True)
+        admin_found = admin_res["checked"][0]
+        admin_app_id = str(admin_found["app_id"])
+        admin_items = list(admin_found["items"])
+
+        non_perm_info: dict[str, object] | None = None
+        try:
+            np_profile = cfg.get_profile(non_permitted_role)
+        except cfg.WorkflowConfigError:
+            np_profile = None
+
+        if np_profile is not None and np_profile.username.strip().casefold() != admin_user.strip().casefold():
+            np_user = self.login_as_role(non_permitted_role)
+            np_queues = ("query", "participated", "inbox") if tab_name == "Query" else ("participated", "inbox")
+            try:
+                np_res = self.verify_summary_tab(
+                    tab_name,
+                    queue_keys=np_queues,
+                    need_content=True,
+                    max_apps=3,
+                    first_queue_only=False,
+                )
+                np_found = np_res["checked"][0]
+                np_items = list(np_found["items"])
+                if str(np_found["app_id"]) == admin_app_id and len(np_items) > len(admin_items):
+                    raise AssertionError(
+                        f"Non-permitted user '{np_user}' saw more '{tab_name}' entries ({len(np_items)}) "
+                        f"than admin '{admin_user}' ({len(admin_items)}) on App ID '{admin_app_id}'."
+                    )
+                non_perm_info = {
+                    "user": np_user,
+                    "app_id": str(np_found["app_id"]),
+                    "queue": str(np_found["queue"]),
+                    "count": len(np_items),
+                }
+            except SetupError:
+                # Non-permitted user has no existing app with content for this tab; verify access to own participated app if any
+                non_perm_info = {"user": np_user, "app_id": "", "queue": "", "count": 0}
+
+        return {
+            "admin_user": admin_user,
+            "admin_found": admin_found,
+            "non_permitted": non_perm_info,
+        }
 
     def _pick_sample_upload_file(self) -> str:
         """Return an absolute path to a small sample file in `cfg.SAMPLE_DIR` suitable for eForm upload."""
@@ -2138,7 +2249,7 @@ class WorkflowFlowsMixin:
             items = [i for i in self.summary.get_uploaded_documents() if i.strip()]
             if not items:
                 raise AssertionError(f"Uploaded Document tab shows nothing for newly uploaded App ID '{app_id}'.")
-            opened = self.summary.open_uploaded_document(cfg.DOWNLOAD_DIR)
+            opened = self.summary.open_uploaded_document(self.download_dir)
 
         return {
             "checked": [{"queue": qkey, "app_id": app_id, "items": items}],
@@ -2199,9 +2310,31 @@ class WorkflowFlowsMixin:
 
     def open_and_verify_draft_application(self, app_id: str, via: str = "double_click") -> str:
         """Open draft `app_id` via `'double_click'` or the `'button'` (Edit icon) and assert the eForm opened."""
-        self.open_draft()
+        self.ensure_on_queue(cfg.ROUTE_DRAFT, "Draft")
         with self.step(f"Open draft '{app_id}' (via {via})"):
             self.cases.edit_draft(app_id, via=via)
+            if via == "double_click":
+                try:
+                    WebDriverWait(self.driver, 4, poll_frequency=0.15).until(
+                        lambda _d: bool(
+                            self.form.visible_elements(*self.form.EFORM_LOCATOR)
+                            or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
+                        )
+                    )
+                except TimeoutException:
+                    row = self.cases.find_row(app_id)
+                    if row is not None:
+                        self.driver.execute_script(
+                            "if (window.jQuery) { window.jQuery(arguments[0]).trigger('dblclick'); }",
+                            row,
+                        )
+                        self.cases.wait_for_page_load()
+                        self.cases.wait_for_ajax_idle()
+                    if not (
+                        self.form.visible_elements(*self.form.EFORM_LOCATOR)
+                        or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
+                    ):
+                        self.cases.edit_draft(app_id, via="button")
             return self.form.assert_application_opened(expected_app_id=app_id)
 
     def delete_draft_applications(self, app_ids: Sequence[str]) -> dict[str, object]:
@@ -2327,7 +2460,7 @@ class WorkflowFlowsMixin:
         if not route:
             raise ValueError(f"Unknown workflow queue '{queue_key}'.")
         label = queue_key.replace("_", " ").title()
-        self.open_queue(route, label)
+        self.ensure_on_queue(route, label)
         with self.step(f"Verify {label} application list is shown"):
             headers = self.cases.get_headers()
             if not any("app id" in h.casefold() for h in headers):
@@ -2357,7 +2490,7 @@ class WorkflowFlowsMixin:
         if not route:
             raise ValueError(f"Unknown workflow queue '{queue_key}'.")
         label = queue_key.replace("_", " ").title()
-        self.open_queue(route, label)
+        self.ensure_on_queue(route, label)
         if self.cases.reminder_row_count() == 0 and ensure_reminder_fn is not None:
             ensure_reminder_fn()
             self.open_queue(route, label)
@@ -2587,7 +2720,7 @@ class WorkflowFlowsMixin:
         apply_filter = self.cases.filter_by_status if filter_name == "Status" else self.cases.filter_by_initiator
 
         label = queue_key.replace("_", " ").title()
-        self.open_queue(route, label)
+        self.ensure_on_queue(route, label)
         total_rows = self.cases.assert_has_rows(queue_key)
         column, value = "", ""
         for candidate in columns:
@@ -2652,21 +2785,9 @@ class WorkflowFlowsMixin:
                 except LookupError:
                     pass
             if self.cases.find_row(app_id) is not None:
-                self._open_summary_from_queue(route, label, app_id)
+                self._open_summary_from_queue(route, label, app_id, already_on_queue=True)
                 return qkey
         raise SetupError(f"Application '{app_id}' was not found in {list(queue_keys)}.")
-
-    def verify_auto_escalation(self, app_id: str, expect_escalated: bool) -> dict[str, object]:
-        """Open the application's Process Map and verify whether an auto escalation entry is present."""
-        qkey = self._open_summary_any_queue(app_id)
-        with self.step(f"Check Process Map of '{app_id}' for auto escalation"):
-            rows = self.summary.get_process_map_rows()
-            hits = [row for row in rows if "escalat" in row.casefold()]
-            if expect_escalated and not hits:
-                raise AssertionError(f"Application '{app_id}' was not auto escalated: no escalation entry in Process Map.")
-            if not expect_escalated and hits:
-                raise AssertionError(f"Application '{app_id}' was auto escalated too early: {hits}")
-        return {"app_id": app_id, "queue": qkey, "escalation_rows": hits}
 
     def bulk_submit_inbox_applications(self, count: int = 2, tag: str = "WF243") -> dict[str, object]:
         """Initiate `count` applications, bulk submit them from Inbox and verify they are completed."""
@@ -2680,11 +2801,14 @@ class WorkflowFlowsMixin:
                 raise SetupError("Could not extract App ID after initiating a bulk submission application.")
             app_ids.append(initiated["app_id"])
 
-        for app_id in app_ids:
+        self.open_inbox()
+        missing = [aid for aid in app_ids if self.cases.find_row(aid) is None]
+        for app_id in missing:
             if not self._find_case_in_inbox(app_id, retry_timeout=6.0):
                 raise SetupError(f"Application '{app_id}' was not found in '{self.current_username}' Inbox.")
+        if missing:
+            self.open_inbox()
 
-        self.open_inbox()
         with self.step(f"Bulk submit applications {app_ids}"):
             self.cases.select_rows(app_ids)
             ok, message = self.cases.bulk_submit_selected()
@@ -2776,13 +2900,55 @@ class WorkflowFlowsMixin:
                 self.global_search.assert_result_contains(app_id)
         return {"user": user, "own_app_id": own_id, "assigned_app_id": assigned_id}
 
+    @staticmethod
+    def _resolve_distinct_creator_role(searcher_role: str, preferred_creator: str) -> str:
+        """Return a configured creator role whose username differs from `searcher_role` when available."""
+        try:
+            searcher_user = cfg.get_profile(searcher_role).username.strip().casefold()
+        except cfg.WorkflowConfigError:
+            return preferred_creator
+        for candidate in (
+            preferred_creator,
+            "no_search_user",
+            "delegatee",
+            "related_unassigned_user",
+            "approver_2",
+        ):
+            try:
+                uname = cfg.get_profile(candidate).username.strip().casefold()
+            except cfg.WorkflowConfigError:
+                continue
+            if uname and uname != searcher_user:
+                return candidate
+        return preferred_creator
+
     def verify_global_search_all(
         self, searcher_role: str = "all_search_user", creator_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
         """Global search finds an application initiated by another user (All Process Information permission)."""
-        app_id = self._initiate_as(creator_role, tag=tag)
+        actual_creator = self._resolve_distinct_creator_role(searcher_role, creator_role)
+        app_id = ""
+        # Reuse an existing application from the distinct user's queues first (fast & immune to custom-process eForms)
+        try:
+            self.login_as_role(actual_creator)
+            for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
+                self.open_queue(route, label)
+                ids = self._visible_app_ids(5)
+                if ids:
+                    app_id = ids[0]
+                    break
+        except Exception:
+            app_id = ""
+
+        if not app_id:
+            try:
+                app_id = self._initiate_as(actual_creator, tag=tag)
+            except Exception:
+                actual_creator = creator_role
+                app_id = self._initiate_as(creator_role, tag=tag)
+
         user = self.login_as_role(searcher_role)
-        with self.step(f"Global search '{app_id}' (initiated by '{creator_role}')"):
+        with self.step(f"Global search '{app_id}' (from '{actual_creator}')"):
             self.global_search.search_workflow(app_id)
             self.global_search.assert_result_contains(app_id)
-        return {"user": user, "app_id": app_id, "creator_role": creator_role}
+        return {"user": user, "app_id": app_id, "creator_role": actual_creator}

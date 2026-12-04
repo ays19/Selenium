@@ -1,11 +1,11 @@
-"""Allure 2 reporter adapter for the custom Selenium Workflow suite (no pytest)."""
+"""Thread-safe Allure 2 reporter adapter for the custom Selenium Workflow suite (no pytest)."""
 from __future__ import annotations
 
 from contextlib import contextmanager
-import json
 from pathlib import Path
+import threading
 import traceback
-from typing import Any, Iterator
+from typing import Iterator
 
 from allure_commons import plugin_manager
 from allure_commons.lifecycle import AllureLifecycle
@@ -16,18 +16,20 @@ from allure_commons.utils import now, uuid4
 
 
 _LOGGERS: dict[str, AllureFileLogger] = {}
+_ALLURE_LOCK = threading.Lock()
 
 
 def _logger_for(results_dir: Path) -> AllureFileLogger:
     key = str(results_dir.resolve())
-    if key not in _LOGGERS:
-        results_dir.mkdir(parents=True, exist_ok=True)
-        logger = AllureFileLogger(str(results_dir), clean=False)
-        plugin_name = f"workflow-allure-file-logger-{abs(hash(key))}"
-        if plugin_manager.get_plugin(plugin_name) is None:
-            plugin_manager.register(logger, name=plugin_name)
-        _LOGGERS[key] = logger
-    return _LOGGERS[key]
+    with _ALLURE_LOCK:
+        if key not in _LOGGERS:
+            results_dir.mkdir(parents=True, exist_ok=True)
+            logger = AllureFileLogger(str(results_dir), clean=False)
+            plugin_name = f"workflow-allure-file-logger-{abs(hash(key))}"
+            if plugin_manager.get_plugin(plugin_name) is None:
+                plugin_manager.register(logger, name=plugin_name)
+            _LOGGERS[key] = logger
+        return _LOGGERS[key]
 
 
 class AllureReporter:
@@ -106,46 +108,38 @@ class AllureReporter:
     def attach_file(self, path: Path, name: str, attachment_type: AttachmentType) -> None:
         parent_uuid = self._active_parent_uuid()
         if parent_uuid and path.is_file():
-            self.lifecycle.attach_file(
-                uuid4(),
-                str(path),
-                name=name,
-                attachment_type=attachment_type,
-                parent_uuid=parent_uuid,
-            )
+            with _ALLURE_LOCK:
+                self.lifecycle.attach_file(
+                    uuid4(),
+                    str(path),
+                    name=name,
+                    attachment_type=attachment_type,
+                    parent_uuid=parent_uuid,
+                )
 
     def attach_text(self, body: str, name: str) -> None:
         parent_uuid = self._active_parent_uuid()
         if parent_uuid:
-            self.lifecycle.attach_data(
-                uuid4(),
-                body,
-                name=name,
-                attachment_type=AttachmentType.TEXT,
-                parent_uuid=parent_uuid,
-            )
+            with _ALLURE_LOCK:
+                self.lifecycle.attach_data(
+                    uuid4(),
+                    body,
+                    name=name,
+                    attachment_type=AttachmentType.TEXT,
+                    parent_uuid=parent_uuid,
+                )
 
     def attach_html(self, html: str, name: str) -> None:
         parent_uuid = self._active_parent_uuid()
         if parent_uuid:
-            self.lifecycle.attach_data(
-                uuid4(),
-                html,
-                name=name,
-                attachment_type=AttachmentType.HTML,
-                parent_uuid=parent_uuid,
-            )
-
-    def attach_json(self, payload: dict[str, Any] | list[Any], name: str) -> None:
-        parent_uuid = self._active_parent_uuid()
-        if parent_uuid:
-            self.lifecycle.attach_data(
-                uuid4(),
-                json.dumps(payload, indent=2, default=str),
-                name=name,
-                attachment_type=AttachmentType.JSON,
-                parent_uuid=parent_uuid,
-            )
+            with _ALLURE_LOCK:
+                self.lifecycle.attach_data(
+                    uuid4(),
+                    html,
+                    name=name,
+                    attachment_type=AttachmentType.HTML,
+                    parent_uuid=parent_uuid,
+                )
 
     def finish(self, status: str, message: str = "", error: BaseException | None = None) -> None:
         if not self.test_uuid:
@@ -162,6 +156,7 @@ class AllureReporter:
                         else None
                     ),
                 )
-        self.lifecycle.write_test_case(self.test_uuid)
+        with _ALLURE_LOCK:
+            self.lifecycle.write_test_case(self.test_uuid)
         self._step_stack.clear()
         self.test_uuid = None

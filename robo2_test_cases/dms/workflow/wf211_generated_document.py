@@ -24,7 +24,16 @@ def test_generated_document(session: c.WorkflowSession) -> str:
         open_attachment=True,
     )
     found = res["checked"][0]
-    opened = res["opened"]
+    opened = res["opened"] or {}
+    if not opened.get("opened_tab"):
+        raise AssertionError(
+            f"Generated document '{opened.get('name') or found['items'][0]}' on App ID '{found['app_id']}' "
+            "did not open in a new tab."
+        )
+    if opened.get("href") and not opened.get("http_ok"):
+        raise AssertionError(
+            f"Generated document '{opened.get('name')}' returned HTTP {opened.get('http_status')}."
+        )
     return (
         f"User '{approver}' opened Generated Document of App ID '{found['app_id']}' ({found['queue']}): "
         f"{found['items']}. Opened '{opened['name']}' in a new tab "

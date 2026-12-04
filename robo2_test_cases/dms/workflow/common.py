@@ -1,38 +1,41 @@
 """
 Core POM + Data-Driven + Allure + Excel test harness for the Workflow test suite (WF-TC185 to WF-TC247).
 
-Architecture (mirrors dms/common.py and dms/report/common.py):
-- workflow_config.py -> Loads dms/.env (+ optional .env.workflow), routes, roles, & directories
-- workflow_data.py   -> Process defaults, queue metadata, notification specs, & unique tag helpers
-- allure_reporter.py -> Allure 2 nested step logging, screenshots, & failure DOM/tracebacks (no pytest)
-- pages/             -> Pure Selenium Page Object Model classes
-- flows.py           -> Reusable multi-step Workflow business flows (WorkflowFlowsMixin)
-- common.py          -> WorkflowSession facade, browser factory, Excel reporter, & run_workflow_test()
+Supports both:
+- Standalone single-script runs (`python wf185_...py` / `app_gui.py`)
+- High-speed in-process persistent browser worker pools (`run_all.py`) that preserve
+  Chrome + `LoginPage._cookie_cache` across tests and batch Excel I/O into 1 read + 1 write.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 import traceback
 from typing import Callable, Iterator, Sequence
 
-# Ensure `dms/` (parent package root) is on sys.path so `workflow.*` imports never double-load modules
 WORKFLOW_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WORKFLOW_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+if str(WORKFLOW_DIR) in sys.path:
+    sys.path.remove(str(WORKFLOW_DIR))
+sys.path.insert(0, str(WORKFLOW_DIR))
 
 from allure_commons.types import AttachmentType  # noqa: E402
 import openpyxl  # noqa: E402
 from selenium import webdriver  # noqa: E402
 from selenium.common.exceptions import (  # noqa: E402
+    NoAlertPresentException,
     NoSuchElementException,
     StaleElementReferenceException,
+    WebDriverException,
 )
 from selenium.webdriver.chrome.options import Options  # noqa: E402
 from selenium.webdriver.remote.webdriver import WebDriver  # noqa: E402
@@ -61,11 +64,9 @@ from workflow.workflow_config import (  # noqa: E402
     DOWNLOAD_DIR as _DOWNLOAD_DIR_PATH,
     EVIDENCE_HEADER,
     EVIDENCE_LINK,
-    EXCEL_PATH,
     HEADER_ROW,
     SAMPLE_DIR as _SAMPLE_DIR_PATH,
     SCREENSHOT_DIR as _SCREENSHOT_DIR_PATH,
-    SHEET_NAME,
     TESTER_NAME,
     WorkflowConfigError,
     active_excel_and_sheet as _config_active_excel_and_sheet,
@@ -80,20 +81,65 @@ SCREENSHOT_DIR: str = str(_SCREENSHOT_DIR_PATH)
 DOWNLOAD_DIR: str = str(_DOWNLOAD_DIR_PATH)
 SAMPLE_DIR: str = str(_SAMPLE_DIR_PATH)
 
+POLL_INTERVAL = 0.15
+
 _LAST_SAVED_SHOTS: dict[str, list[str]] = {}
+_SHOT_LOCK = threading.Lock()
+_RUNNER_LOCAL = threading.local()
 
 
 # =============================================================================
-# 1. High-Level POM + Allure Session Facade
+# 1. Runner Context & Outcome Models (In-Process Persistent Pool Support)
+# =============================================================================
+
+@dataclass
+class TestOutcome:
+    test_case_id: str
+    status: str          # passed | failed | broken | skipped
+    excel_status: str    # Pass | Fail | Blocked
+    actual: str
+    shot_paths: list[str] = field(default_factory=list)
+    duration_s: float = 0.0
+
+
+@dataclass
+class RunnerContext:
+    """Thread-local execution context bound by run_all.py for persistent browser & batched Excel."""
+
+    session: WorkflowSession | None = None
+    skip_excel_check: bool = False
+    defer_excel_write: bool = False
+    raise_on_exit: bool = False
+    download_dir: Path | None = None
+    last_outcome: TestOutcome | None = None
+
+
+def set_runner_context(ctx: RunnerContext | None) -> None:
+    _RUNNER_LOCAL.ctx = ctx
+
+
+def get_runner_context() -> RunnerContext | None:
+    return getattr(_RUNNER_LOCAL, "ctx", None)
+
+
+# =============================================================================
+# 2. High-Level POM + Allure Session Facade
 # =============================================================================
 
 class WorkflowSession(WorkflowFlowsMixin):
     """High-level facade combining Workflow Page Objects, multi-user switching, flows, and Allure steps."""
 
-    def __init__(self, driver: WebDriver, wait: WebDriverWait, reporter: AllureReporter):
+    def __init__(
+        self,
+        driver: WebDriver,
+        wait: WebDriverWait,
+        reporter: AllureReporter,
+        download_dir: Path | None = None,
+    ):
         self.driver = driver
         self.wait = wait
         self.reporter = reporter
+        self.download_dir: Path = Path(download_dir).resolve() if download_dir else cfg.active_download_dir()
         self.login = LoginPage(driver, wait, BASE_URL, reporter)
         self.cases = CaseListPage(driver, wait)
         self.form = CaseFormPage(driver, wait)
@@ -109,12 +155,48 @@ class WorkflowSession(WorkflowFlowsMixin):
         self.current_username = ""
         self._cleanups: list[tuple[str, Callable[[], None]]] = []
         self._active_email_watches: list[PendingEmailWatch] = []
+        self.main_tab: str = driver.window_handles[0] if driver.window_handles else ""
+
+    def bind_reporter(self, reporter: AllureReporter) -> None:
+        """Attach a fresh AllureReporter for the next test executed on this persistent session."""
+        self.reporter = reporter
+        self.login.reporter = reporter
+
+    def is_driver_alive(self) -> bool:
+        try:
+            _ = self.driver.window_handles
+            return True
+        except Exception:
+            return False
+
+    def reset_for_next_test(self) -> None:
+        """Dismiss stray alerts and close extra tabs before reusing this persistent Chrome session."""
+        self.close_email_watches()
+        self._cleanups.clear()
+        try:
+            self.driver.switch_to.alert.dismiss()
+        except (NoAlertPresentException, WebDriverException):
+            pass
+        try:
+            handles = list(self.driver.window_handles)
+            if len(handles) > 1:
+                keep = self.main_tab if self.main_tab in handles else handles[0]
+                for h in handles:
+                    if h != keep:
+                        self.driver.switch_to.window(h)
+                        self.driver.close()
+                self.driver.switch_to.window(keep)
+                self.main_tab = keep
+            elif handles:
+                self.main_tab = handles[0]
+        except WebDriverException:
+            pass
 
     def step(self, title: str):
         return self.reporter.step(title)
 
     def register_cleanup(self, name: str, fn: Callable[[], None]) -> None:
-        """Register a LIFO cleanup callback executed in `finally` before browser quit."""
+        """Register a LIFO cleanup callback executed in `finally` before test exit."""
         self._cleanups.append((name, fn))
 
     def close_email_watches(self) -> None:
@@ -141,8 +223,23 @@ class WorkflowSession(WorkflowFlowsMixin):
                 self.current_username.strip().casefold()
                 == profile.username.strip().casefold()
             ):
+                cur_url = ""
+                try:
+                    cur_url = (self.driver.current_url or "").casefold()
+                except WebDriverException:
+                    cur_url = ""
+                on_login = "/login" in cur_url and "report" not in cur_url
+                if not on_login:
+                    self.current_role = role_key
+                    return profile.username
+                # Session expired back to /login — re-authenticate cleanly
+                self._logged_in = False
+                self.login.login_as(profile.username, profile.password)
+                self._logged_in = True
                 self.current_role = role_key
+                self.current_username = profile.username
                 return profile.username
+
             self.login.switch_user(
                 profile.username,
                 profile.password,
@@ -153,6 +250,8 @@ class WorkflowSession(WorkflowFlowsMixin):
             self._logged_in = True
         self.current_role = role_key
         self.current_username = profile.username
+        if self.driver.window_handles:
+            self.main_tab = self.driver.window_handles[0]
         return profile.username
 
     def as_role(self, role_key: str, fn: Callable[[], object]):
@@ -174,43 +273,59 @@ class WorkflowSession(WorkflowFlowsMixin):
 
 
 # =============================================================================
-# 2. Browser, Screenshot & Allure Diagnostics
+# 3. Browser, Screenshot & Allure Diagnostics
 # =============================================================================
 
 def create_allure_reporter() -> AllureReporter:
     return AllureReporter(ALLURE_RESULTS_DIR)
 
 
-def start_browser(timeout: int = cfg.DEFAULT_TIMEOUT) -> tuple[WebDriver, WebDriverWait]:
+def start_browser(
+    timeout: int = cfg.DEFAULT_TIMEOUT,
+    download_dir: Path | None = None,
+) -> tuple[WebDriver, WebDriverWait]:
+    dl_dir = Path(download_dir).resolve() if download_dir else cfg.active_download_dir()
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
     options = Options()
+    options.page_load_strategy = cfg.page_load_strategy()
     options.add_argument("--disable-notifications")
     options.add_argument("--disable-extensions")
+    options.add_argument("--disable-background-networking")
+    options.add_argument("--disable-sync")
+    options.add_argument("--disable-default-apps")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
     options.add_argument("--disable-popup-blocking")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-background-timer-throttling")
     options.add_experimental_option("excludeSwitches", ["enable-logging"])
     options.add_experimental_option(
         "prefs",
         {
-            "download.default_directory": os.path.abspath(DOWNLOAD_DIR),
+            "download.default_directory": str(dl_dir),
             "download.prompt_for_download": False,
+            "download.directory_upgrade": True,
             "profile.default_content_setting_values.automatic_downloads": 1,
-            "safebrowsing.enabled": True,
+            "safebrowsing.enabled": False,
+            "credentials_enable_service": False,
+            "profile.password_manager_enabled": False,
+            "profile.password_manager_leak_detection": False,
         },
     )
     if is_headless():
         options.add_argument("--headless=new")
         options.add_argument("--window-size=1920,1080")
         options.add_argument("--disable-gpu")
+    else:
+        options.add_argument("--start-maximized")
 
     driver = webdriver.Chrome(options=options)
-    if not is_headless():
-        driver.maximize_window()
-
     wait = WebDriverWait(
         driver,
         timeout,
-        poll_frequency=0.25,
+        poll_frequency=POLL_INTERVAL,
         ignored_exceptions=(NoSuchElementException, StaleElementReferenceException),
     )
     return driver, wait
@@ -229,7 +344,8 @@ def save_shot(
 
     file_path = (tc_folder / f"{tc_id}_{slug}_{result}.png").resolve()
     driver.save_screenshot(str(file_path))
-    _LAST_SAVED_SHOTS.setdefault(tc_id, []).append(str(file_path))
+    with _SHOT_LOCK:
+        _LAST_SAVED_SHOTS.setdefault(tc_id, []).append(str(file_path))
     print(f"   [Screenshot saved]: {file_path}")
 
     if reporter and reporter.test_uuid:
@@ -277,12 +393,12 @@ def short(error: BaseException) -> str:
 
 
 # =============================================================================
-# 3. Excel Validation & Process-Safe Result Reporting
+# 4. Excel Validation & Single-Pass Batched Result Reporting
 # =============================================================================
 
 @contextmanager
 def _excel_file_lock(excel_path: str, timeout: float = 30.0) -> Iterator[None]:
-    """Cross-process atomic lockfile so parallel workflow runs never corrupt the Excel workbook."""
+    """Cross-process atomic lockfile so parallel runs never corrupt the Excel workbook."""
     lock_path = Path(f"{excel_path}.wf.lock")
     deadline = time.monotonic() + timeout
     fd: int | None = None
@@ -294,7 +410,6 @@ def _excel_file_lock(excel_path: str, timeout: float = 30.0) -> Iterator[None]:
             fd = None
             break
         except FileExistsError:
-            # Reclaim stale lock left behind by a killed process (>120s old)
             try:
                 if lock_path.is_file() and (time.time() - lock_path.stat().st_mtime) > 120:
                     lock_path.unlink(missing_ok=True)
@@ -303,7 +418,7 @@ def _excel_file_lock(excel_path: str, timeout: float = 30.0) -> Iterator[None]:
                 pass
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for Excel lock: {lock_path}")
-            time.sleep(0.2)
+            time.sleep(0.15)
     try:
         yield
     finally:
@@ -325,7 +440,7 @@ def _active_excel_and_sheet() -> tuple[str, str]:
         raise SetupError(str(exc)) from exc
 
 
-def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, int | None]]:
+def _extract_columns(ws) -> dict[str, int | None]:
     headers: dict[int, str] = {}
     for h_row in (HEADER_ROW, 1, 2, 3, 5):
         for col in range(1, ws.max_column + 1):
@@ -345,7 +460,7 @@ def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, 
                     return col
         return None
 
-    columns = {
+    return {
         "actual": _col_of("actual"),
         "status": _col_of("status"),
         "evidence": _col_of(EVIDENCE_HEADER, "remark", "evidence", "screenshot", "screen shot"),
@@ -353,6 +468,9 @@ def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, 
         "tester": _col_of("tester"),
     }
 
+
+def _find_row_and_columns(ws, test_case_id: str) -> tuple[int | None, dict[str, int | None]]:
+    columns = _extract_columns(ws)
     target_id = str(test_case_id).strip().casefold()
     target_row = next(
         (
@@ -373,7 +491,8 @@ def _resolve_latest_screenshot(
     if shot_paths is not None:
         candidates = list(shot_paths)
     else:
-        candidates = list(_LAST_SAVED_SHOTS.get(tc_id, []))
+        with _SHOT_LOCK:
+            candidates = list(_LAST_SAVED_SHOTS.get(tc_id, []))
 
     valid = [str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()]
     if not valid and shot_paths is None:
@@ -412,6 +531,69 @@ def check_excel_ready(test_case_id: str) -> None:
             raise SetupError("Close the Excel file first, then run again.") from exc
 
 
+def validate_excel_test_ids(test_case_ids: Sequence[str]) -> list[str]:
+    """Validate Excel writability and verify every requested Test Case ID exists in one read-only pass."""
+    excel_path, sheet_name = _active_excel_and_sheet()
+    wanted = {str(t).strip().casefold(): str(t).strip() for t in test_case_ids if t}
+    with _excel_file_lock(excel_path):
+        wb = openpyxl.load_workbook(excel_path, read_only=True)
+        try:
+            ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+            title = ws.title
+            present = {
+                str(row[0]).strip().casefold()
+                for row in ws.iter_rows(min_col=1, max_col=1, values_only=True)
+                if row and row[0] is not None
+            }
+        finally:
+            wb.close()
+        try:
+            with open(excel_path, "ab"):
+                pass
+        except PermissionError as exc:
+            raise SetupError("Close the Excel file first, then run again.") from exc
+
+    missing = [orig for low, orig in wanted.items() if low not in present]
+    print(
+        f"Verified {len(wanted) - len(missing)}/{len(wanted)} Test Case ID(s) in "
+        f"{excel_path} [Sheet: {title}]."
+    )
+    if missing:
+        print(f"[!] Missing from sheet '{title}': {missing}")
+    return missing
+
+
+def _apply_row_update(
+    ws,
+    row: int,
+    columns: dict[str, int | None],
+    test_case_id: str,
+    actual: str,
+    status: str,
+    shot_paths: Sequence[str] | None,
+) -> None:
+    shot_file = _resolve_latest_screenshot(test_case_id, shot_paths)
+    target_link = os.path.abspath(shot_file) if shot_file else EVIDENCE_LINK
+    display_text = os.path.basename(shot_file) if shot_file else "Evidence Doc"
+
+    values = {
+        "actual": actual,
+        "status": status,
+        "evidence": display_text,
+        "date": datetime.now().strftime("%d-%b-%Y"),
+        "tester": os.getenv("TESTER_NAME") or TESTER_NAME,
+    }
+    for key, col in columns.items():
+        if col:
+            ws.cell(row, col).value = values[key]
+
+    if columns["evidence"] and target_link:
+        cell = ws.cell(row, columns["evidence"])
+        cell.value = display_text
+        cell.hyperlink = target_link
+        cell.style = "Hyperlink"
+
+
 def write_result(
     test_case_id: str,
     actual: str,
@@ -427,36 +609,53 @@ def write_result(
             if row is None:
                 print(f"[!] Warning: Row for {test_case_id} not found in sheet '{ws.title}'")
                 return
-
-            shot_file = _resolve_latest_screenshot(test_case_id, shot_paths)
-            target_link = os.path.abspath(shot_file) if shot_file else EVIDENCE_LINK
-            display_text = os.path.basename(shot_file) if shot_file else "Evidence Doc"
-
-            values = {
-                "actual": actual,
-                "status": status,
-                "evidence": display_text,
-                "date": datetime.now().strftime("%d-%b-%Y"),
-                "tester": os.getenv("TESTER_NAME") or TESTER_NAME,
-            }
-            for key, col in columns.items():
-                if col:
-                    ws.cell(row, col).value = values[key]
-
-            if columns["evidence"] and target_link:
-                cell = ws.cell(row, columns["evidence"])
-                cell.value = display_text
-                cell.hyperlink = target_link
-                cell.style = "Hyperlink"
-
+            _apply_row_update(ws, row, columns, test_case_id, actual, status, shot_paths)
             wb.save(excel_path)
             print(f"Saved to: {os.path.abspath(excel_path)}  (sheet '{ws.title}', row {row})")
         finally:
             wb.close()
 
 
+def write_results_batch(outcomes: Sequence[TestOutcome]) -> int:
+    """Write all collected TestOutcome objects to Excel in a single workbook load + save."""
+    if not outcomes:
+        return 0
+    excel_path, sheet_name = _active_excel_and_sheet()
+    saved = 0
+    with _excel_file_lock(excel_path):
+        wb = openpyxl.load_workbook(excel_path)
+        try:
+            ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+            columns = _extract_columns(ws)
+            row_map = {
+                str(ws.cell(r, 1).value or "").strip().casefold(): r
+                for r in range(1, ws.max_row + 1)
+                if ws.cell(r, 1).value is not None
+            }
+            for item in outcomes:
+                row = row_map.get(item.test_case_id.strip().casefold())
+                if row is None:
+                    print(f"[!] Warning: Row for {item.test_case_id} not found in sheet '{ws.title}'")
+                    continue
+                _apply_row_update(
+                    ws,
+                    row,
+                    columns,
+                    item.test_case_id,
+                    item.actual,
+                    item.excel_status,
+                    item.shot_paths,
+                )
+                saved += 1
+            wb.save(excel_path)
+            print(f"Batch saved {saved} test result(s) to: {os.path.abspath(excel_path)} (sheet '{ws.title}')")
+        finally:
+            wb.close()
+    return saved
+
+
 # =============================================================================
-# 4. Unified Test Runner (called by every wfXXX_*.py script)
+# 5. Unified Test Runner (called by every wfXXX_*.py script)
 # =============================================================================
 
 def _parse_docstring(doc: str | None, fallback_title: str) -> tuple[str, str]:
@@ -562,11 +761,13 @@ def run_workflow_test(
     required_roles: Sequence[str] = (),
     required_process_key: str | None = None,
     auto_login_role: str | None = None,
-) -> None:
-    """Execute a Workflow test (single callable or multi-scenario list) with POM, Allure, and Excel reporting."""
-    os.chdir(WORKFLOW_DIR)
-    os.environ.setdefault("SHEET_NAME", SHEET_NAME)
-    _LAST_SAVED_SHOTS.pop(str(test_case_id).strip(), None)
+) -> TestOutcome:
+    """Execute a Workflow test with POM, Allure, optional persistent session reuse, and Excel reporting."""
+    started = time.monotonic()
+    runner_ctx = get_runner_context()
+    owns_browser = runner_ctx is None or runner_ctx.session is None
+    with _SHOT_LOCK:
+        _LAST_SAVED_SHOTS.pop(str(test_case_id).strip(), None)
 
     fallback_doc = test_fn.__doc__ if callable(test_fn) else None
     title, description = _parse_docstring(doc or fallback_doc, test_case_id)
@@ -597,14 +798,22 @@ def run_workflow_test(
                 for var_name, hint in required_env:
                     require_env(var_name, hint)
 
-        with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
-            check_excel_ready(test_case_id)
+        if not (runner_ctx and runner_ctx.skip_excel_check):
+            with reporter.step(f"Validate Excel worksheet row for {test_case_id}"):
+                check_excel_ready(test_case_id)
 
-        # 2. Launch browser
-        with reporter.step("Launch Chrome WebDriver"):
-            driver, wait = start_browser()
+        # 2. Reuse persistent worker session or launch fresh browser
+        if runner_ctx and runner_ctx.session is not None:
+            session = runner_ctx.session
+            driver = session.driver
+            session.bind_reporter(reporter)
+            session.reset_for_next_test()
+        else:
+            dl_dir = runner_ctx.download_dir if runner_ctx else None
+            with reporter.step("Launch Chrome WebDriver"):
+                driver, wait = start_browser(download_dir=dl_dir)
+            session = WorkflowSession(driver, wait, reporter, download_dir=dl_dir)
 
-        session = WorkflowSession(driver, wait, reporter)
         if auto_login_role:
             session.login_as_role(auto_login_role)
 
@@ -624,7 +833,7 @@ def run_workflow_test(
         error = exc
         status = "skipped"
         excel_status = "Blocked"
-        actual = f"Blocked - {exc}"
+        actual = str(exc)
         if driver:
             try:
                 shot_paths.append(save_shot(driver, test_case_id, "workflow", "BLOCKED", reporter))
@@ -661,29 +870,45 @@ def run_workflow_test(
     finally:
         if session is not None:
             session.run_cleanups()
-        if driver:
+        if owns_browser and driver is not None:
             try:
                 driver.quit()
             except Exception:
                 pass
-        try:
-            with reporter.step(f"Write '{excel_status}' result to Excel"):
-                chosen_shots = failed_shots if failed_shots else shot_paths
-                write_result(test_case_id, actual, excel_status, shot_paths=chosen_shots)
-        except Exception as excel_error:
-            print(f"[!] Excel update failed: {excel_error}", flush=True)
-            reporter.attach_text(
-                f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
-                "Excel reporting error",
-            )
-            if status == "passed":
-                status = "broken"
-                actual += f" | Excel reporting failed: {excel_error}"
+
+        chosen_shots = failed_shots if failed_shots else shot_paths
+        if not (runner_ctx and runner_ctx.defer_excel_write):
+            try:
+                with reporter.step(f"Write '{excel_status}' result to Excel"):
+                    write_result(test_case_id, actual, excel_status, shot_paths=chosen_shots)
+            except Exception as excel_error:
+                print(f"[!] Excel update failed: {excel_error}", flush=True)
+                reporter.attach_text(
+                    f"Excel update failed: {excel_error}\n{traceback.format_exc()}",
+                    "Excel reporting error",
+                )
+                if status == "passed":
+                    status = "broken"
+                    excel_status = "Fail"
+                    actual += f" | Excel reporting failed: {excel_error}"
 
         reporter.finish(status, actual, error)
 
+    outcome = TestOutcome(
+        test_case_id=test_case_id,
+        status=status,
+        excel_status=excel_status,
+        actual=actual,
+        shot_paths=list(failed_shots if failed_shots else shot_paths),
+        duration_s=time.monotonic() - started,
+    )
+    if runner_ctx is not None:
+        runner_ctx.last_outcome = outcome
+
     print(f"\n{test_case_id}: {excel_status} - {actual}")
-    if status in ("failed", "broken"):
-        raise SystemExit(1)
-    if status == "skipped":
-        raise SystemExit(2)
+    if runner_ctx is None or runner_ctx.raise_on_exit:
+        if status in ("failed", "broken"):
+            raise SystemExit(1)
+        if status == "skipped":
+            raise SystemExit(2)
+    return outcome

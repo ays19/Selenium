@@ -19,8 +19,12 @@ def test_uploaded_document(session: c.WorkflowSession) -> str:
     approver = session.login_as_role("approver")
     res = session.verify_uploaded_document()
     found = res["checked"][0]
-    opened = res["opened"]
-    how = "opened in a new tab" if opened["opened_tab"] else f"downloaded as '{opened['downloaded_file']}'"
+    opened = res["opened"] or {}
+    if not opened.get("opened_tab") and not opened.get("downloaded_file"):
+        raise AssertionError(
+            f"Clicking uploaded attachment on App ID '{found['app_id']}' neither opened a new tab nor downloaded a file."
+        )
+    how = "opened in a new tab" if opened.get("opened_tab") else f"downloaded as '{opened.get('downloaded_file')}'"
     return (
         f"User '{approver}' opened Uploaded Document of App ID '{found['app_id']}' ({found['queue']}): "
         f"{len(found['items'])} document(s) shown; first attachment {how}."

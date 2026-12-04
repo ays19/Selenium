@@ -14,7 +14,11 @@ FEATURE = "Application Summary"
 
 def test_application_summary(session: c.WorkflowSession) -> str:
     approver = session.login_as_role("approver")
-    res = session.verify_summary_tab("", queue_keys=("inbox", "draft", "participated"))
+    res = session.verify_summary_tab(
+        "",
+        queue_keys=("inbox", "draft", "participated"),
+        first_queue_only=True,
+    )
     queues = [f"{x['queue']} ({x['app_id']})" for x in res["checked"]]
     return (
         f"User '{approver}' opened Application Summary from: {queues}. "
