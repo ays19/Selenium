@@ -1,7 +1,6 @@
 """Configuration & credential loader for the Robo2mation Workflow test suite."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import sys
 
@@ -9,6 +8,10 @@ WORKFLOW_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WORKFLOW_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+# Keep WORKFLOW_DIR ahead of PROJECT_ROOT so `import common` resolves to workflow/common.py
+if str(WORKFLOW_DIR) in sys.path:
+    sys.path.remove(str(WORKFLOW_DIR))
+sys.path.insert(0, str(WORKFLOW_DIR))
 
 from env_config import (  # noqa: E402
     SHARED_ENV_FILE,
@@ -137,6 +140,20 @@ def route_url(route: str) -> str:
     return f"{BASE_URL}{raw}"
 
 
+def page_load_strategy() -> str:
+    """Return Chrome pageLoadStrategy ('eager' by default for faster page transitions)."""
+    val = env_str("WORKFLOW_PAGE_LOAD_STRATEGY", default="eager").strip().lower()
+    return val if val in ("normal", "eager", "none") else "eager"
+
+
+def active_download_dir(worker_tag: str = "") -> Path:
+    """Return an isolated download directory for the current worker or standalone run."""
+    base = DOWNLOAD_DIR.resolve()
+    target = (base / f"wf_{worker_tag}") if worker_tag else base
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def admin_credentials() -> tuple[str, str]:
     """Resolve primary admin/approver credentials from env."""
     return shared_admin_credentials(
@@ -253,10 +270,6 @@ def allow_approver_reassign() -> bool:
 def reuse_inbox_case() -> bool:
     """Whether action tests may reuse an existing Inbox case instead of initiating a fresh one."""
     return env_bool("WORKFLOW_REUSE_INBOX_CASE", default=False)
-
-
-def clean_allure_on_run_all() -> bool:
-    return env_bool("WORKFLOW_CLEAN_ALLURE", default=False)
 
 
 def require_env(name: str, hint: str = "") -> str:
