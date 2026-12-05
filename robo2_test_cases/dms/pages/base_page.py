@@ -98,16 +98,41 @@ class BasePage:
             if attempt < retries - 1:
                 time.sleep(2.0)
 
+    _AJAX_IDLE_JS = (
+        "const sel = arguments[0];"
+        "if (window.jQuery && window.jQuery.active > 0) return false;"
+        "const els = document.querySelectorAll(sel);"
+        "for (let i = 0; i < els.length; i++) {"
+        "  const el = els[i];"
+        "  const st = window.getComputedStyle(el);"
+        "  if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || st.opacity === '0') continue;"
+        "  if (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0) return false;"
+        "}"
+        "return true;"
+    )
+
+    _VISIBLE_CSS_JS = (
+        "const els = document.querySelectorAll(arguments[0]);"
+        "const out = [];"
+        "for (let i = 0; i < els.length; i++) {"
+        "  const el = els[i];"
+        "  const st = window.getComputedStyle(el);"
+        "  if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') continue;"
+        "  if (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0) out.push(el);"
+        "}"
+        "return out;"
+    )
+
     def wait_for_page_load(self) -> None:
         self.wait.until(lambda d: d.execute_script("return document.readyState") == "complete")
 
     def wait_for_ajax_idle(self, timeout: int = 10) -> None:
-        """Wait for visible spinners and active jQuery AJAX calls to settle."""
+        """Wait for visible spinners and active jQuery AJAX calls to settle (single atomic JS check)."""
+        sel = self.LOADING_INDICATORS[1]
+
         def _is_idle(d) -> bool:
-            if self.visible(self.LOADING_INDICATORS[1]):
-                return False
             try:
-                return bool(d.execute_script("return !window.jQuery || window.jQuery.active === 0;"))
+                return bool(d.execute_script(self._AJAX_IDLE_JS, sel))
             except Exception:
                 return True
 
@@ -117,26 +142,42 @@ class BasePage:
             pass
 
     def body_text(self) -> str:
-        for _ in range(3):
-            try:
-                return self.driver.find_element(*self.BODY_LOCATOR).text.lower()
-            except StaleElementReferenceException:
-                time.sleep(0.15)
-        return ""
+        """Return visible lowercase page text in a single atomic JS call."""
+        try:
+            return (
+                self.driver.execute_script(
+                    "return (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();"
+                )
+                or ""
+            )
+        except Exception:
+            for _ in range(2):
+                try:
+                    return self.driver.find_element(*self.BODY_LOCATOR).text.lower()
+                except StaleElementReferenceException:
+                    time.sleep(0.15)
+            return ""
 
     def visible(self, css: str) -> list:
-        result = []
-        for elem in self.driver.find_elements(By.CSS_SELECTOR, css):
-            try:
-                if elem.is_displayed():
-                    result.append(elem)
-            except StaleElementReferenceException:
-                continue
-        return result
+        """Return all visible WebElements matching `css` in a single atomic JS round-trip."""
+        try:
+            return self.driver.execute_script(self._VISIBLE_CSS_JS, css) or []
+        except Exception:
+            result = []
+            for elem in self.driver.find_elements(By.CSS_SELECTOR, css):
+                try:
+                    if elem.is_displayed():
+                        result.append(elem)
+                except StaleElementReferenceException:
+                    continue
+            return result
 
     def wait_text(self, text: str, seconds: int = 8) -> bool:
+        target = text.lower()
         try:
-            WebDriverWait(self.driver, seconds).until(lambda _d: text.lower() in self.body_text())
+            WebDriverWait(self.driver, seconds, poll_frequency=0.15).until(
+                lambda _d: target in self.body_text()
+            )
             return True
         except TimeoutException:
             return False
