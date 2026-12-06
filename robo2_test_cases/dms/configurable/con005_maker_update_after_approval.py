@@ -10,16 +10,16 @@ import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC005"
-ROUTE = cfg.route("USERS", "/admin/user/list")
-ACTIVITY_ROUTE = cfg.route("ACTIVITY_REPORT", "/report/activity-report/")
+ROUTE = cfg.USERS_ROUTE
+ACTIVITY_ROUTE = cfg.ACTIVITY_ROUTE
 
 
 def test_maker_update_request_after_approval(session: c.ConfigurableSession) -> str:
-    session.login_as_role("user_maker")
+    maker_username = session.login_as_role("user_maker")
     session.open_route(ROUTE)
 
-    # Optionally target a specific approved username from .env.configurable; otherwise pick the first row
-    target_user = cfg.env_value("APPROVED_USER_USERNAME", "")
+    # Prefer APPROVED_USER_USERNAME or UPDATE_FLOW_USERNAME so we never mutate a random admin row
+    target_user = cfg.env_value("APPROVED_USER_USERNAME", "") or cfg.env_value("UPDATE_FLOW_USERNAME", "")
 
     with session.step(
         f"Select approved user ('{target_user or 'first visible row'}') in Users list"
@@ -32,16 +32,11 @@ def test_maker_update_request_after_approval(session: c.ConfigurableSession) -> 
         confirmation_msg = session.user_page.edit_selected_user_and_submit()
 
     with session.step("Verify update request is recorded in Core Activity Report"):
-        maker_username = cfg.get_profile("user_maker").username
+        keywords = [k for k in (target_user, maker_username, "update", "user") if k]
         matched_kw = session.user_page.assert_activity_logged(
             session.base_url,
             ACTIVITY_ROUTE,
-            expected_keywords=[
-                target_user,
-                maker_username,
-                "update",
-                "user",
-            ],
+            expected_keywords=keywords,
         )
 
     return (

@@ -1,14 +1,14 @@
 """
-CON-TC016: User Checker - User Approval Requests Row Options & Mandatory Reject Comment
+CON-TC016: User Checker - User Approval Requests Row Options & Optional Reject Comment
 Expected:
 i) By selecting user 4 options should be available: "Approve User", "Reject User", "View Changes" & "User Summary".
-Notes: While rejecting a user a comment is optional.
+Notes: While rejecting a user a comment is optional on ECM V6.
 """
 import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC016"
-ROUTE = cfg.route("APPROVAL", "/admin/user/user-creation-requests/")
+ROUTE = cfg.APPROVAL_ROUTE
 EXPECTED_ACTIONS = ["Approve User", "Reject User", "View Changes", "User Summary"]
 
 
@@ -16,8 +16,23 @@ def test_checker_approval_row_options(session: c.ConfigurableSession) -> str:
     session.login_as_role("user_checker")
     session.open_route(ROUTE)
 
-    with session.step("Select pending request and verify 4 Checker options"):
-        session.user_page.select_pending_update_request(session.base_url, ROUTE)
+    with session.step("Select or create a pending update request and verify 4 Checker options"):
+        try:
+            session.user_page.select_pending_row_for("", require_update=True)
+        except LookupError:
+            # Create a Pending Update request via user_maker (pure Checker cannot edit Users list)
+            target_user = cfg.env_value("UPDATE_FLOW_USERNAME", "")
+            session.login_as_role("user_maker")
+            session.open_route(cfg.USERS_ROUTE)
+            if target_user:
+                session.user_page.search_table(target_user)
+            session.user_page.select_row_by_text(target_user)
+            session.user_page.edit_selected_user_and_submit()
+
+            session.login_as_role("user_checker")
+            session.open_route(ROUTE)
+            session.user_page.select_pending_row_for(target_user, require_update=True)
+
         found = session.user_page.assert_row_actions_present(EXPECTED_ACTIONS)
 
     with session.step("Verify Reject User action with optional comment"):

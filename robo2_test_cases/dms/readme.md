@@ -53,7 +53,7 @@ The GUI spawns [gui_worker.py](gui_worker.py) once per selected module (`--worke
 ```powershell
 # Local Windows Web Runner
 pip install -r requirements-web.txt
-uvicorn web_runner.web_app:app --host 0.0.0.0 --port 8000
+uvicorn web_runner.web_app:app --host localhost --port 8000
 
 # Docker Compose (FastAPI + Selenium Standalone Chromium + Nginx/noVNC)
 docker compose up --build

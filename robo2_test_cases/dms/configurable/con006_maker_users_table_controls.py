@@ -6,7 +6,7 @@ import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC006"
-ROUTE = cfg.route("USERS", "/admin/user/list")
+ROUTE = cfg.USERS_ROUTE
 
 
 def test_maker_users_table_controls(session: c.ConfigurableSession) -> str:
@@ -16,10 +16,10 @@ def test_maker_users_table_controls(session: c.ConfigurableSession) -> str:
         session.user_page.search_table("admin")
         sorted_col = session.user_page.sort_first_sortable_column()
         session.user_page.test_column_toggle()
-        session.user_page.download_export("Copy", cfg.download_dir())
-        downloaded = session.user_page.download_export("CSV", cfg.download_dir())
+        session.user_page.download_export("Copy", session.download_dir)
+        exported = session.user_page.download_export("CSV", session.download_dir)
 
-    return f"Users table Sort ('{sorted_col}'), Search, Toggle, and Download ({downloaded.name if downloaded else 'Copy'}) verified."
+    return f"Users table Sort ('{sorted_col}'), Search, Toggle, and Download ({exported}) verified."
 
 
 if __name__ == "__main__":

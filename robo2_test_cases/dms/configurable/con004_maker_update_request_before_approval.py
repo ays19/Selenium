@@ -6,39 +6,45 @@ CON-TC004: User Maker - Send User Update Request Before Approval
 4. Verify confirmation message and Activity Report entry
 Expected: Should be able to send user update request before approval, with proper confirmation message & activity report.
 """
+from datetime import datetime
+
 import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC004"
-ROUTE = cfg.route("APPROVAL", "/admin/user/user-creation-requests/")
-ACTIVITY_ROUTE = cfg.route("ACTIVITY_REPORT", "/report/activity-report/")
+ROUTE = cfg.APPROVAL_ROUTE
+ACTIVITY_ROUTE = cfg.ACTIVITY_ROUTE
 
 
 def test_maker_update_request_before_approval(session: c.ConfigurableSession) -> str:
-    session.login_as_role("user_maker")
+    maker_username = session.login_as_role("user_maker")
     session.open_route(ROUTE)
 
-    # Optionally target a specific pending username from .env.configurable; otherwise pick the first "Pending" row
-    target_pending = cfg.env_str("PENDING_REQUEST_USERNAME", default="Pending")
-
-    with session.step(f"Select pending user request ('{target_pending}') in User Approval Requests"):
-        if target_pending.casefold() != "pending":
+    target_pending = cfg.env_str("PENDING_REQUEST_USERNAME", default="")
+    with session.step(f"Select or create pending user request ('{target_pending or 'Pending'}')"):
+        try:
+            if target_pending:
+                session.user_page.search_table(target_pending)
+            session.user_page.select_pending_row_for(target_pending)
+        except LookupError:
+            ts = datetime.now().strftime("%m%d%H%M%S")
+            target_pending = f"con004_{ts}"
+            session.user_page.create_user_request(
+                target_pending, "QaTest@1234", f"{target_pending}@example.com", first_name="Con004", last_name=f"Pre{ts}"
+            )
+            if "user-creation-requests" not in session.driver.current_url.casefold():
+                session.open_route(ROUTE)
             session.user_page.search_table(target_pending)
-        session.user_page.select_row_by_text(target_pending)
+            session.user_page.select_pending_row_for(target_pending)
 
     with session.step("Edit pending user details and submit update request"):
         confirmation_msg = session.user_page.edit_selected_user_and_submit()
 
     with session.step("Verify update request is recorded in Core Activity Report"):
-        maker_username = cfg.get_profile("user_maker").username
         matched_kw = session.user_page.assert_activity_logged(
             session.base_url,
             ACTIVITY_ROUTE,
-            expected_keywords=[
-                maker_username,
-                "update",
-                "user",
-            ],
+            expected_keywords=[maker_username, "update", "user"],
         )
 
     return (

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     ElementNotInteractableException,
@@ -12,7 +13,6 @@ from selenium.common.exceptions import (
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
 
 from report.pages.base_page import BasePage
 
@@ -26,76 +26,110 @@ class LoginPage(BasePage):
         By.XPATH,
         "//input[contains(@placeholder, 'Password') or @name='password' or @id='password']",
     )
-    LOGIN_BUTTON = (By.CSS_SELECTOR, "button[type='submit'], button.btn-login, input[type='submit']")
-    ERROR_CONTAINER = (
-        By.CSS_SELECTOR,
+    ERROR_CONTAINER_SELECTOR = (
         ".alert-danger, .alert-warning, .alert, [data-growl='container'], .growl-animated, "
-        ".errorlist, .toast-error, .sweet-alert, .swal2-popup, .help-block, .text-danger, .login-error",
+        ".errorlist, .toast-error, .sweet-alert, .swal2-popup, .help-block, .text-danger, .login-error"
     )
     MICROSOFT_LOGIN_BTN = (
         By.XPATH,
         "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'microsoft')] "
         "| //button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'microsoft')]",
     )
-    LOGOUT_LINK = (By.CSS_SELECTOR, "a[href*='logout']")
+
+    def __init__(self, driver, wait):
+        super().__init__(driver, wait)
+        self.active_username: str = ""
+
+    def _has_username_box(self) -> bool:
+        return bool(self.visible_elements(*self.USERNAME_INPUT))
 
     def clear_session(self) -> None:
+        self.active_username = ""
         try:
             self.driver.delete_all_cookies()
+        except Exception:
+            pass
+        try:
             self.driver.execute_script(
                 "window.localStorage.clear(); window.sessionStorage.clear();"
             )
         except Exception:
             pass
 
-    def is_login_page_displayed(self, timeout: int = 5) -> bool:
-        try:
-            WebDriverWait(self.driver, timeout).until(
-                EC.visibility_of_element_located(self.USERNAME_INPUT)
-            )
-            return True
-        except TimeoutException:
-            return False
-
     def open_login(self, base_url: str) -> None:
         base = base_url.rstrip("/")
-        self.driver.get(base)
-        self.wait_for_page_load()
-        if not self.is_login_page_displayed(timeout=4):
+        if self.active_username:
             self.clear_session()
-            self.driver.get(f"{base}/login/")
-            self.wait_for_page_load()
+            self.safe_get(f"{base}/login/")
+            self.wait_for_page_load(timeout=12)
+            return
+        self.active_username = ""
+        if self._has_username_box():
+            return
+        self.safe_get(base)
+        self.wait_for_page_load(timeout=12)
+        if not self._has_username_box():
+            try:
+                self.fast_wait(1.2).until(lambda _d: self._has_username_box())
+            except TimeoutException:
+                self.clear_session()
+                self.safe_get(f"{base}/login/")
+                self.wait_for_page_load(timeout=12)
 
     def logout_if_needed(self, base_url: str) -> None:
+        self.active_username = ""
         base = base_url.rstrip("/")
-        self.driver.get(f"{base}/login/logout/")
-        self.wait_for_page_load()
-        if not self.is_login_page_displayed(timeout=4):
-            self.clear_session()
+        self.safe_get(f"{base}/login/logout/")
+        self.wait_for_page_load(timeout=10)
+        if not self._has_username_box():
+            try:
+                self.fast_wait(1.2).until(lambda _d: self._has_username_box())
+            except TimeoutException:
+                self.clear_session()
 
     def submit_credentials(self, username: str, password: str) -> None:
-        user_el = self.wait.until(EC.visibility_of_element_located(self.USERNAME_INPUT))
+        user_el = self.fast_wait(12).until(EC.visibility_of_element_located(self.USERNAME_INPUT))
         user_el.clear()
         user_el.send_keys(username)
 
-        pass_el = self.wait.until(EC.visibility_of_element_located(self.PASSWORD_INPUT))
+        pass_el = self.fast_wait(12).until(EC.visibility_of_element_located(self.PASSWORD_INPUT))
         pass_el.clear()
         pass_el.send_keys(password, Keys.ENTER)
-        self.wait_for_page_load()
-        time.sleep(0.5)
+        self.wait_for_page_load(timeout=12)
 
     def login_expect_success(self, base_url: str, username: str, password: str) -> None:
         self.open_login(base_url)
         self.submit_credentials(username, password)
         try:
-            WebDriverWait(self.driver, 15).until(
-                EC.invisibility_of_element_located(self.USERNAME_INPUT)
-            )
+            self.fast_wait(15).until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
+            self.active_username = username
         except TimeoutException as exc:
+            self.active_username = ""
             raise AssertionError(
                 f"Login as '{username}' failed (still on login page: {self.driver.current_url}). "
                 f"Page message: {self.read_error_text()[:250]}"
             ) from exc
+
+    def _visible_error_text(self) -> str:
+        return (
+            self.driver.execute_script(
+                "var parts = [];"
+                "document.querySelectorAll(arguments[0]).forEach(function(el) {"
+                "  if (!el.getClientRects().length) return;"
+                "  var st = window.getComputedStyle(el);"
+                "  if (st.visibility === 'hidden' || st.display === 'none') return;"
+                "  var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+                "  if (txt) parts.push(txt);"
+                "});"
+                "return parts.join(' | ');",
+                self.ERROR_CONTAINER_SELECTOR,
+            )
+            or ""
+        )
+
+    def read_error_text(self) -> str:
+        err = self._visible_error_text()
+        return err if err else self.body_text()
 
     def login_expect_error(
         self,
@@ -111,24 +145,24 @@ class LoginPage(BasePage):
         )
         self.open_login(base_url)
         self.submit_credentials(username, password)
-        last_error = ""
-        deadline = time.time() + 12
-        while time.time() < deadline:
-            texts = [
-                " ".join(el.text.split())
-                for el in self.visible_elements(*self.ERROR_CONTAINER)
-                if el.text.strip()
-            ]
-            combined = " | ".join(texts)
+
+        last_error = [""]
+
+        def _matched(_driver):
+            combined = self._visible_error_text()
             if combined:
-                if len(combined) >= len(last_error):
-                    last_error = combined
+                if len(combined) >= len(last_error[0]):
+                    last_error[0] = combined
                 if any(exp.casefold() in combined.casefold() for exp in expected_list):
                     return combined
-            time.sleep(0.25)
+            return False
 
-        error_text = last_error or self.read_error_text()
-        if not any(exp.casefold() in error_text.casefold() for exp in expected_list):
+        try:
+            return str(self.fast_wait(10).until(_matched))
+        except TimeoutException:
+            error_text = last_error[0] or self.read_error_text()
+            if any(exp.casefold() in error_text.casefold() for exp in expected_list):
+                return error_text
             expected_desc = (
                 f"'{expected_list[0]}'"
                 if len(expected_list) == 1
@@ -138,22 +172,23 @@ class LoginPage(BasePage):
                 f"Expected login error containing {expected_desc}, "
                 f"but got: '{error_text[:300]}' (URL: {self.driver.current_url})"
             )
-        return error_text
-
-    def read_error_text(self) -> str:
-        texts = [
-            el.text.strip()
-            for el in self.visible_elements(*self.ERROR_CONTAINER)
-            if el.text.strip()
-        ]
-        return " | ".join(texts) if texts else self.body_text()
 
     def trigger_lockout(self, base_url: str, username: str, attempts: int = 5) -> str:
+        """Submit wrong passwords up to ``attempts`` times on /login/, exiting early once locked."""
+        self.open_login(base_url)
         last_msg = ""
         for i in range(1, attempts + 1):
-            self.open_login(base_url)
+            if not self._has_username_box():
+                self.open_login(base_url)
             self.submit_credentials(username, f"WrongPass!{i}99")
-            last_msg = self.read_error_text()
+            try:
+                last_msg = str(
+                    self.fast_wait(6).until(lambda _d: self._visible_error_text() or False)
+                )
+            except TimeoutException:
+                last_msg = self.read_error_text()
+            if "locked due to unsuccessful login attempts" in last_msg.casefold():
+                return last_msg
         return last_msg
 
     def login_with_microsoft(
@@ -163,21 +198,24 @@ class LoginPage(BasePage):
         password: str = "",
         timeout: int = 90,
     ) -> None:
+        self.active_username = ""
         base = base_url.rstrip("/")
         # Log out of Robo2mation only (preserve Microsoft SSO cookies in Chrome profile)
-        self.driver.get(f"{base}/login/logout/")
-        self.wait_for_page_load()
-        if not self.is_login_page_displayed(timeout=4):
-            self.driver.get(f"{base}/login/")
-            self.wait_for_page_load()
+        self.safe_get(f"{base}/login/logout/")
+        self.wait_for_page_load(timeout=10)
+        if not self._has_username_box():
+            self.safe_get(f"{base}/login/")
+            self.wait_for_page_load(timeout=10)
 
-        ms_btn = self.wait.until(EC.element_to_be_clickable(self.MICROSOFT_LOGIN_BTN))
+        ms_btn = self.fast_wait(12).until(EC.element_to_be_clickable(self.MICROSOFT_LOGIN_BTN))
         self.click(ms_btn)
 
         email_submitted = False
         password_submitted = False
         kmsi_submitted = False
         tile_clicked = False
+        fido_notified = False
+        switched_to_password = False
         deadline = time.time() + timeout
 
         while time.time() < deadline:
@@ -185,25 +223,36 @@ class LoginPage(BasePage):
             if "dashboard" in current_url:
                 return
 
-            if "login.microsoftonline.com" in current_url:
+            if "login.microsoft.com" in current_url and "fido" in current_url:
+                if not fido_notified:
+                    print(
+                        "   [MS SSO] Microsoft requested Windows Hello / Passkey verification — "
+                        "complete the security prompt in the browser window (session will be cached in .chrome_ms_sso_profile)."
+                    )
+                    fido_notified = True
+                time.sleep(0.4)
+                continue
+
+            if "login.microsoftonline.com" in current_url or "login.microsoft.com" in current_url:
                 try:
-                    # 1. Account picker tile (passwordless 1-click re-login)
                     if email and not tile_clicked:
                         tiles = self.visible_elements(
                             By.CSS_SELECTOR,
                             f"[data-test-id='{email}'], .tile-container .table[role='button'], .tile .table[role='button']",
                         )
                         matched_tile = next(
-                            (t for t in tiles if email.casefold() in (t.text or t.get_attribute("data-test-id") or "").casefold()),
+                            (
+                                t for t in tiles
+                                if email.casefold() in (t.text or t.get_attribute("data-test-id") or "").casefold()
+                            ),
                             None,
                         )
                         if matched_tile is not None:
                             self.click(matched_tile)
                             tile_clicked = True
-                            time.sleep(0.5)
+                            time.sleep(0.3)
                             continue
 
-                    # 2. Email prompt
                     email_inputs = self.visible_elements(By.NAME, "loginfmt")
                     if email and email_inputs and not email_submitted:
                         self.set_value(email_inputs[0], email)
@@ -211,10 +260,21 @@ class LoginPage(BasePage):
                         if next_btns:
                             self.click(next_btns[0])
                             email_submitted = True
-                            time.sleep(0.5)
+                            time.sleep(0.3)
                             continue
 
-                    # 3. Password prompt (only auto-filled if password is provided)
+                    # If password is provided in .env and Microsoft offers password switch before FIDO/MFA, click it
+                    if password and not password_submitted and not switched_to_password:
+                        pwd_switch = self.visible_elements(
+                            By.CSS_SELECTOR,
+                            "#idA_PWD_SwitchToPassword, #signInAnotherWay, a[id*='SwitchToPassword']",
+                        )
+                        if pwd_switch and not self.visible_elements(By.NAME, "passwd"):
+                            self.click(pwd_switch[0])
+                            switched_to_password = True
+                            time.sleep(0.3)
+                            continue
+
                     pwd_inputs = self.visible_elements(By.NAME, "passwd")
                     if password and pwd_inputs and not password_submitted:
                         self.set_value(pwd_inputs[0], password)
@@ -222,10 +282,9 @@ class LoginPage(BasePage):
                         if sign_btns:
                             self.click(sign_btns[0])
                             password_submitted = True
-                            time.sleep(0.5)
+                            time.sleep(0.3)
                             continue
 
-                    # 4. "Stay signed in?" prompt
                     if not email_inputs and not pwd_inputs and not kmsi_submitted:
                         body_low = self.body_text().casefold()
                         kmsi_box = self.visible_elements(By.ID, "KmsiCheckboxField")
@@ -233,7 +292,7 @@ class LoginPage(BasePage):
                         if yes_btns and (kmsi_box or "stay signed in" in body_low):
                             self.click(yes_btns[0])
                             kmsi_submitted = True
-                            time.sleep(0.5)
+                            time.sleep(0.3)
                             continue
                 except (
                     NoSuchElementException,
@@ -243,7 +302,7 @@ class LoginPage(BasePage):
                 ):
                     pass
 
-            time.sleep(0.5)
+            time.sleep(0.25)
 
         raise AssertionError(
             f"Microsoft SSO login did not redirect to dashboard within {timeout}s "

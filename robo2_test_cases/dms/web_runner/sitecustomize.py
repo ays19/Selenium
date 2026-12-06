@@ -49,7 +49,8 @@ if _REMOTE_URL:
                 prefs["download.default_directory"] = shared_dl
                 prefs.setdefault("download.prompt_for_download", False)
                 prefs.setdefault("download.directory_upgrade", True)
-                prefs.setdefault("safebrowsing.enabled", True)
+                prefs["profile.default_content_setting_values.automatic_downloads"] = 1
+                prefs["safebrowsing.enabled"] = False
                 opts.add_experimental_option("prefs", prefs)
 
                 super().__init__(

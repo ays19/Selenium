@@ -3,11 +3,12 @@ CON-TC023: User with both "Maker & Checker" Permissions
 Expected: Should be able to send User Approval Requests & approve/reject request.
 """
 import time
+
 import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC023"
-ROUTE = cfg.route("APPROVAL", "/admin/user/approval-requests/")
+ROUTE = cfg.APPROVAL_ROUTE
 
 
 def test_maker_and_checker_permissions(session: c.ConfigurableSession) -> str:
@@ -23,9 +24,9 @@ def test_maker_and_checker_permissions(session: c.ConfigurableSession) -> str:
         )
 
     session.open_route(ROUTE)
-    with session.step(f"Reject (or approve) request '{temp_user}' using same Maker & Checker account"):
+    with session.step(f"Reject request '{temp_user}' using same Maker & Checker account"):
         session.user_page.search_table(temp_user)
-        session.user_page.select_row_by_text(temp_user)
+        session.user_page.select_pending_row_for(temp_user)
         action_msg = session.user_page.reject_selected_request("Maker+Checker self-verification (CON-TC023)")
 
     return f"Maker & Checker user created ('{create_msg}') and processed ('{action_msg}') request '{temp_user}'."

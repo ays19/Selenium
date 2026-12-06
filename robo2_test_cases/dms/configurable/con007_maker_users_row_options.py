@@ -8,7 +8,7 @@ import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC007"
-ROUTE = cfg.route("USERS", "/admin/user/list")
+ROUTE = cfg.USERS_ROUTE
 STANDARD_ACTIONS = ["Edit User", "Block User", "User Summary", "Delete User"]
 
 
@@ -19,14 +19,16 @@ def test_maker_users_row_options(session: c.ConfigurableSession) -> str:
         session.user_page.select_row_by_text()
         found_std = session.user_page.assert_row_actions_present(STANDARD_ACTIONS)
 
-    locked_username = cfg.env_value("CONFIG_LOCKED_USERNAME")
+    locked_username = cfg.locked_username()
+    unlock_note = "skipped (no locked user configured in .env)"
     if locked_username:
         with session.step(f"Search locked user '{locked_username}' and verify 'Unlock' option"):
             session.user_page.search_table(locked_username)
             session.user_page.select_row_by_text(locked_username)
             session.user_page.assert_row_actions_present(["Unlock"])
+            unlock_note = f"verified 'Unlock' for '{locked_username}'"
 
-    return f"Verified standard row options ({found_std}) and Unlock option for locked user."
+    return f"Verified standard row options ({found_std}); Locked user Unlock: {unlock_note}."
 
 
 if __name__ == "__main__":

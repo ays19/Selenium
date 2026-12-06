@@ -1,15 +1,16 @@
-"""Page Object for User Management: Users & User Approval Requests panels."""
+"""Page Object for User Management: Users & User Approval Requests panels (fast atomic-JS POM)."""
 from __future__ import annotations
 
-import time
 from pathlib import Path
+import time
+
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from report.pages.base_page import BasePage
+from report.pages.base_page import POLL_INTERVAL, BasePage
 
 
 class UserManagementPage(BasePage):
@@ -26,7 +27,7 @@ class UserManagementPage(BasePage):
 
     # DataTable v1 controls (matches Robo2mation v6 DOM)
     TABLE_BODY_ROWS = (By.CSS_SELECTOR, "table.dataTable tbody tr")
-    TABLE_HEADERS = (By.CSS_SELECTOR, ".dataTables_scrollHead thead th, table.dataTable thead th")
+    TABLE_HEADERS_SELECTOR = ".dataTables_scrollHead thead th, table.dataTable thead th"
     TABLE_SEARCH_INPUT = (
         By.CSS_SELECTOR,
         "input.search_in_table, input[placeholder*='Type and press enter' i]",
@@ -49,17 +50,22 @@ class UserManagementPage(BasePage):
         "#add_user_request_button, i[title='Add User Request'], "
         "a[title*='Add User' i], button[title*='Add User' i], #add_user_btn, a[href*='create']",
     )
-    ACTION_BUTTONS_LOCATOR = (
-        By.CSS_SELECTOR,
+    ACTION_BUTTONS_SELECTOR = (
         ".datatable-top-items ul.actions a, .datatable-top-items ul.actions button, "
         ".activity-icons a, .activity-icons button, .dropdown-menu a, .dropdown-menu button, "
         ".action-bar a, .action-bar button, .selected-actions a, .selected-actions button, "
-        "a[id$='_button'], button[id$='_button']",
+        "a[id$='_button'], button[id$='_button']"
     )
-    TOAST_OR_ALERT = (
-        By.CSS_SELECTOR,
+    TOAST_OR_ALERT_SELECTOR = (
         ".toast-message, .alert-success, .alert-info, .alert[data-notify='container'], "
-        "[data-growl='container'], .growl-animated, .sweet-alert, .swal2-popup, .notify-msg",
+        "[data-growl='container'], .growl-animated, .sweet-alert, .swal2-popup, .notify-msg"
+    )
+    QUEUED_NOTICE_WORDS = (
+        "requested_downloads",
+        "requested downloads",
+        "requested download",
+        "download link",
+        "generating",
     )
 
     # Add User / User Approval Request form controls
@@ -82,9 +88,23 @@ class UserManagementPage(BasePage):
     USER_ACTION_CONFIRM_BTN = (By.ID, "userActionConfirmBtn")
 
     def open(self, base_url: str, route: str) -> None:
-        self.driver.get(f"{base_url.rstrip('/')}/{route.lstrip('/')}")
+        self.safe_get(f"{base_url.rstrip('/')}/{route.lstrip('/')}")
         self.wait_for_page_load()
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=10)
+        route_low = route.casefold()
+        if "user-creation-requests" in route_low or "approval" in route_low:
+            body_low = self.body_text().casefold()
+            has_table_or_header = bool(
+                self.visible_elements(*self.PAGE_HEADER)
+                or self.visible_elements(*self.TABLE_SEARCH_INPUT)
+                or self.visible_elements(*self.ADD_USER_BTN)
+            )
+            if not has_table_or_header and "please select your desired menu" in body_low:
+                raise AssertionError(
+                    f"User Approval Requests feature is disabled on the server "
+                    f"(route '{route}' rendered 'Please select your desired menu'). "
+                    f"Enable User Maker-Checker / User Approval in ECM V6 server settings."
+                )
 
     def assert_panels_visible(self) -> None:
         users_links = self.visible_elements(*self.USERS_PANEL_LINK)
@@ -95,20 +115,20 @@ class UserManagementPage(BasePage):
                 f"Found visible users={len(users_links)}, approval={len(approval_links)}."
             )
 
-    def page_header_text(self, timeout: int = 10) -> str:
+    def page_header_text(self, timeout: float = 10) -> str:
         def _visible_header(_d):
             for el in self.visible_elements(*self.PAGE_HEADER):
-                text = el.text.strip()
+                text = (el.text or "").strip()
                 if text:
                     return text
             return False
 
         try:
-            return WebDriverWait(self.driver, timeout).until(_visible_header)
+            return str(self.fast_wait(timeout).until(_visible_header))
         except TimeoutException:
             return ""
 
-    def assert_page_header_contains(self, expected: str, timeout: int = 10) -> str:
+    def assert_page_header_contains(self, expected: str, timeout: float = 10) -> str:
         header = self.page_header_text(timeout=timeout)
         if expected.casefold() not in header.casefold():
             raise AssertionError(
@@ -123,15 +143,25 @@ class UserManagementPage(BasePage):
             raise AssertionError("Visible 'User Approval Requests' panel link not found.")
         self.click(links[0])
         self.wait_for_page_load()
-        WebDriverWait(self.driver, 15).until(
+        self.fast_wait(12).until(
             lambda _d: any(
-                "user approval request" in el.text.strip().casefold()
+                "user approval request" in (el.text or "").strip().casefold()
                 for el in self.visible_elements(*self.PAGE_HEADER)
             )
         )
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=10)
 
-    def assert_table_has_rows(self, panel_name: str, timeout: int = 15) -> list:
+    def visible_rows(self, timeout: float = 10) -> list:
+        def _has_rows(_d):
+            rows = self.visible_elements(*self.TABLE_BODY_ROWS)
+            return rows if rows else False
+
+        try:
+            return self.fast_wait(timeout).until(_has_rows)
+        except TimeoutException:
+            return []
+
+    def assert_table_has_rows(self, panel_name: str, timeout: float = 12) -> list:
         rows = self.visible_rows(timeout=timeout)
         if not rows:
             raise AssertionError(
@@ -140,110 +170,246 @@ class UserManagementPage(BasePage):
             )
         return rows
 
-    def visible_rows(self, timeout: int = 12):
-        def _has_rows(_d):
-            rows = self.visible_elements(*self.TABLE_BODY_ROWS)
-            return rows if rows else False
-
-        try:
-            return WebDriverWait(
-                self.driver,
-                timeout,
-                ignored_exceptions=(StaleElementReferenceException,),
-            ).until(_has_rows)
-        except TimeoutException:
-            return []
+    def read_visible_rows_text(self, limit: int = 50) -> list[str]:
+        """Return text of up to ``limit`` non-empty table body rows in one JS round-trip."""
+        return (
+            self.driver.execute_script(
+                "var limit = arguments[0], out = [];"
+                "var trs = document.querySelectorAll('table.dataTable tbody tr');"
+                "for (var i = 0; i < trs.length && out.length < limit; i++) {"
+                "  if (!trs[i].getClientRects().length) continue;"
+                "  if (trs[i].querySelector('td.dataTables_empty')) continue;"
+                "  var txt = (trs[i].textContent || '').replace(/\\s+/g, ' ').trim();"
+                "  if (txt) out.push(txt);"
+                "}"
+                "return out;",
+                limit,
+            )
+            or []
+        )
 
     def dismiss_growl_notifications(self) -> None:
-        for close_btn in self.visible_elements(
-            By.CSS_SELECTOR,
-            "[data-growl='container'] .close, [data-growl='container'] [data-growl='dismiss'], "
-            ".growl-animated .close",
-        ):
+        """Instantly dismiss any visible growl/toast banners without blocking when none exist."""
+        self.dismiss_transient_banners()
+        has_growl = self.driver.execute_script(
+            "var els = document.querySelectorAll(\"[data-growl='container'], .growl-animated\");"
+            "var found = false;"
+            "els.forEach(function(g) {"
+            "  if (!g.getClientRects().length) return;"
+            "  found = true;"
+            "  var c = g.querySelector('.close, [data-growl=\"dismiss\"]');"
+            "  if (c) c.click();"
+            "});"
+            "return found;"
+        )
+        if has_growl:
             try:
-                self.click(close_btn)
-            except Exception:
+                self.fast_wait(1.5).until(
+                    lambda _d: not self.visible_elements(
+                        By.CSS_SELECTOR, "[data-growl='container'], .growl-animated"
+                    )
+                )
+            except TimeoutException:
                 pass
+
+    def _wait_for_datatable_ready(self, timeout: float = 10) -> None:
+        """Wait until page scripts finish and DataTable is initialized (prevents eager-load Enter-key race)."""
         try:
-            WebDriverWait(self.driver, 5).until(
-                lambda _d: not self.visible_elements(
-                    By.CSS_SELECTOR, "[data-growl='container'], .growl-animated"
+            self.fast_wait(timeout).until(
+                lambda d: bool(
+                    d.execute_script(
+                        "if (document.readyState !== 'complete') return false;"
+                        "if (window.jQuery && window.jQuery.active > 0) return false;"
+                        "var tbl = document.querySelector('table.dataTable');"
+                        "if (!tbl) return true;"
+                        "if (window.jQuery && window.jQuery.fn && window.jQuery.fn.dataTable) {"
+                        "  return window.jQuery.fn.dataTable.isDataTable(tbl);"
+                        "}"
+                        "return true;"
+                    )
                 )
             )
         except TimeoutException:
             pass
+        self.wait_for_ajax_idle(timeout=min(timeout, 8))
+
+    def _datatable_info_text(self) -> str:
+        return (
+            self.driver.execute_script(
+                "var el = document.querySelector('.dataTables_info');"
+                "return el ? (el.textContent || '').trim() : '';"
+            )
+            or ""
+        )
+
+    def _trigger_search_enter(self, search_box) -> None:
+        """Submit the search box via Enter key + jQuery/DOM keyup fallback."""
+        search_box.send_keys(Keys.ENTER)
+        self.driver.execute_script(
+            "var el = arguments[0];"
+            "['keydown', 'keypress', 'keyup'].forEach(function(evtName) {"
+            "  var ev = new KeyboardEvent(evtName, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true});"
+            "  el.dispatchEvent(ev);"
+            "});"
+            "if (window.jQuery) {"
+            "  var e = window.jQuery.Event('keyup', {which: 13, keyCode: 13});"
+            "  window.jQuery(el).trigger(e);"
+            "}",
+            search_box,
+        )
 
     def search_table(self, query: str) -> None:
         self.dismiss_growl_notifications()
-        search_box = self.wait.until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
+        self._wait_for_datatable_ready(timeout=10)
+        search_box = self.fast_wait(10).until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
+        before_info = self._datatable_info_text()
         self.set_value(search_box, query)
         search_box.send_keys(Keys.ENTER)
-        self.wait_for_ajax_idle()
-        time.sleep(0.5)
+        self.wait_for_ajax_idle(timeout=8)
+
+        wanted = (query or "").strip().casefold()
+        if not wanted:
+            return
+
+        def _filtered_or_changed(_d) -> bool:
+            info = self._datatable_info_text()
+            if info and before_info and info != before_info:
+                return True
+            for row in self.read_visible_rows_text(limit=20):
+                if wanted in row.casefold():
+                    return True
+            return False
+
+        try:
+            self.fast_wait(2.5).until(_filtered_or_changed)
+        except TimeoutException:
+            # Retry Enter + synthetic keyup in case DataTable listener bound slightly after first Enter
+            search_box = self.fast_wait(5).until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
+            if (search_box.get_attribute("value") or "").strip().casefold() != wanted:
+                self.set_value(search_box, query)
+            self._trigger_search_enter(search_box)
+            self.wait_for_ajax_idle(timeout=8)
 
     def sort_first_sortable_column(self) -> str:
-        headers = [
-            h for h in self.driver.find_elements(*self.TABLE_HEADERS)
-            if h.is_displayed() and h.text.strip() and "sorting" in (h.get_attribute("class") or "")
-        ]
-        if not headers:
+        target = self.driver.execute_script(
+            "var ths = document.querySelectorAll(arguments[0]);"
+            "for (var i = 0; i < ths.length; i++) {"
+            "  var h = ths[i];"
+            "  if (!h.getClientRects().length) continue;"
+            "  var cls = h.className || '';"
+            "  var txt = (h.textContent || '').trim();"
+            "  if (txt && cls.indexOf('sorting') !== -1 && cls.indexOf('sorting_disabled') === -1) return h;"
+            "}"
+            "return null;",
+            self.TABLE_HEADERS_SELECTOR,
+        )
+        if target is None:
             raise LookupError("No sortable column headers found in the table.")
-        target = headers[0]
-        label = target.text.strip()
+        label = (target.text or "").strip()
         self.click(target)
-        self.wait_for_ajax_idle()
+        self.wait_for_ajax_idle(timeout=8)
         return label
 
     def test_column_toggle(self) -> None:
-        toggle = self.wait.until(EC.element_to_be_clickable(self.COLUMN_TOGGLE_BTN))
+        toggle = self.fast_wait(10).until(EC.element_to_be_clickable(self.COLUMN_TOGGLE_BTN))
         self.click(toggle)
-        time.sleep(0.3)
-        items = [i for i in self.driver.find_elements(*self.COLUMN_TOGGLE_ITEMS) if i.is_displayed()]
+        items = self.fast_wait(5).until(
+            lambda _d: self.visible_elements(*self.COLUMN_TOGGLE_ITEMS) or False
+        )
         if not items:
             raise LookupError("Column toggle menu opened, but no column visibility items were found.")
-        # Toggle off and back on to verify without leaving UI altered
         self.click(items[-1])
-        time.sleep(0.3)
         self.click(items[-1])
-        time.sleep(0.3)
         self.click(toggle)
 
-    def open_filter_drawer(self) -> None:
+    def open_filter_drawer(self) -> int:
+        """Open #filterToggle drawer and verify at least one filter control is rendered inside."""
         toggles = self.visible_elements(*self.FILTER_TOGGLE_BTN)
         if not toggles:
             raise LookupError("Filter toggle button (#filterToggle) was not found.")
         drawer = self.driver.find_elements(*self.FILTER_DRAWER)
         if not drawer or "close" in (drawer[0].get_attribute("class") or ""):
             self.click(toggles[0])
-            time.sleep(0.4)
+            try:
+                self.fast_wait(4).until(
+                    lambda _d: any(
+                        "close" not in (el.get_attribute("class") or "").split()
+                        for el in self.driver.find_elements(*self.FILTER_DRAWER)
+                    )
+                )
+            except TimeoutException:
+                pass
+        controls = self.visible_elements(
+            By.CSS_SELECTOR,
+            "#filterActionItems button.dropdown-toggle, #filterActionItems input, #filterActionItems select",
+        )
+        if not controls:
+            raise AssertionError("Filter drawer opened, but no visible filter controls were found.")
+        return len(controls)
 
-    def download_export(self, action: str, download_folder: Path, timeout: int = 20) -> Path | None:
+    def _has_queued_notice(self) -> bool:
+        txt = (
+            self.driver.execute_script(
+                "var parts = [];"
+                "document.querySelectorAll(arguments[0]).forEach(function(el) {"
+                "  if (el.getClientRects().length) parts.push(el.textContent || '');"
+                "});"
+                "return parts.join(' ').toLowerCase();",
+                self.TOAST_OR_ALERT_SELECTOR,
+            )
+            or ""
+        )
+        return any(w in txt for w in self.QUEUED_NOTICE_WORDS)
+
+    def download_export(self, action: str, download_folder: Path, timeout: int = 20) -> str:
+        """Click Copy/CSV/Excel export, verify file (or queued notice for >100 rows), and clean temp files."""
+        download_folder.mkdir(parents=True, exist_ok=True)
         before = {p.name for p in download_folder.glob("*") if p.is_file()}
-        trigger = self.wait.until(EC.element_to_be_clickable(self.DOWNLOAD_BTN))
+
+        self.dismiss_growl_notifications()
+        trigger = self.fast_wait(10).until(EC.element_to_be_clickable(self.DOWNLOAD_BTN))
         self.click(trigger)
-        time.sleep(0.4)
 
         key = action.casefold()
-        btn = self.wait.until(
+        btn = self.fast_wait(5).until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, f".data-table-btn-list .buttons-{key}"))
         )
         self.click(btn)
-        time.sleep(0.6)
 
         if key == "copy":
-            return None
+            return "Copy"
 
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if not list(download_folder.glob("*.crdownload")):
+        def _done(_d):
+            if not list(download_folder.glob("*.crdownload")) and not list(download_folder.glob("*.tmp")):
                 new_files = [
                     p for p in download_folder.glob("*")
                     if p.is_file() and p.name not in before
                 ]
                 if new_files:
                     return new_files[0]
-            time.sleep(0.5)
-        raise TimeoutError(f"Expected '{action}' export file was not downloaded within {timeout}s.")
+            if self._has_queued_notice():
+                return "QUEUED"
+            return False
+
+        try:
+            res = WebDriverWait(self.driver, timeout, poll_frequency=max(POLL_INTERVAL, 0.2)).until(_done)
+        except TimeoutException as exc:
+            raise TimeoutError(
+                f"Expected '{action}' export file was not downloaded within {timeout}s."
+            ) from exc
+
+        if res == "QUEUED":
+            return f"{action} (queued in Requested Downloads)"
+
+        file_path: Path = res
+        name = file_path.name
+        if file_path.stat().st_size == 0:
+            raise AssertionError(f"Downloaded export file '{name}' was empty (0 bytes).")
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return name
 
     def _click_table_row(self, target_row) -> None:
         checkboxes = target_row.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
@@ -252,104 +418,88 @@ class UserManagementPage(BasePage):
         else:
             cells = target_row.find_elements(By.TAG_NAME, "td")
             self.click(cells[0] if cells else target_row)
-        time.sleep(0.4)
+        try:
+            self.fast_wait(3).until(lambda _d: bool(self.visible_row_action_labels()))
+        except TimeoutException:
+            pass
 
-    def select_row_by_text(self, match_text: str = "") -> None:
-        self.wait_for_ajax_idle()
+    def select_row_by_text(self, match_text: str = "") -> str:
+        """Select the first visible row matching ``match_text`` and return its normalized text."""
+        self.wait_for_ajax_idle(timeout=8)
         for attempt in range(3):
             try:
-                rows = self.visible_rows()
+                rows = self.visible_rows(timeout=10)
                 if not rows:
                     raise AssertionError("No visible rows found to select.")
                 target_row = rows[0]
                 if match_text:
-                    matched = next((r for r in rows if match_text.casefold() in r.text.casefold()), None)
+                    matched = next(
+                        (r for r in rows if match_text.casefold() in (r.text or "").casefold()),
+                        None,
+                    )
                     if matched is None:
                         raise LookupError(f"Row containing '{match_text}' was not found in the table.")
                     target_row = matched
-
+                row_text = " ".join((target_row.text or "").split())
                 self._click_table_row(target_row)
-                return
+                return row_text
             except StaleElementReferenceException:
                 if attempt == 2:
                     raise
-                time.sleep(0.3)
 
-    def select_pending_update_request(
-        self,
-        base_url: str,
-        approval_route: str,
-        users_route: str = "/admin/user/list",
-    ) -> None:
-        """Select a Pending Update request row, creating one from Users list if none is visible."""
-        def _find_pending_update():
-            for attempt in range(3):
-                try:
-                    for row in self.visible_rows():
-                        text_cf = row.text.casefold()
-                        if "update" in text_cf and "pending" in text_cf:
-                            return row
-                    return None
-                except StaleElementReferenceException:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.3)
-            return None
-
-        self.wait_for_ajax_idle()
-        matched = _find_pending_update()
-        if matched is None:
-            self.open(base_url, users_route)
-            self.select_row_by_text("")
-            self.edit_selected_user_and_submit()
-            self.open(base_url, approval_route)
-            self.wait_for_ajax_idle()
-
+    def select_pending_row_for(self, match_text: str = "", require_update: bool = False) -> str:
+        """Select a row whose status is Pending (and optionally matches ``match_text`` / 'update')."""
+        self.wait_for_ajax_idle(timeout=8)
         for attempt in range(3):
             try:
-                matched = _find_pending_update()
-                if matched is None:
-                    raise LookupError("No Pending Update request row was found in User Approval Requests.")
-                self._click_table_row(matched)
-                return
+                rows = self.visible_rows(timeout=10)
+                if not rows:
+                    raise LookupError("No visible rows found in User Approval Requests.")
+                needle = match_text.strip().casefold()
+                for row in rows:
+                    txt_cf = (row.text or "").casefold()
+                    if "pending" not in txt_cf:
+                        continue
+                    if require_update and "update" not in txt_cf:
+                        continue
+                    if needle and needle != "pending" and needle not in txt_cf:
+                        continue
+                    row_text = " ".join((row.text or "").split())
+                    self._click_table_row(row)
+                    return row_text
+                raise LookupError(
+                    f"No Pending{' Update' if require_update else ''} row matching '{match_text or '*'}' was found."
+                )
             except StaleElementReferenceException:
                 if attempt == 2:
                     raise
-                time.sleep(0.3)
-
-    @staticmethod
-    def _element_action_label(el) -> str:
-        label = (
-            el.get_attribute("title")
-            or el.get_attribute("data-original-title")
-            or ""
-        ).strip()
-        if not label:
-            for icon in el.find_elements(By.TAG_NAME, "i"):
-                icon_label = (
-                    icon.get_attribute("title")
-                    or icon.get_attribute("data-original-title")
-                    or ""
-                ).strip()
-                if icon_label:
-                    label = icon_label
-                    break
-        return label or (el.text or "").strip()
+        raise LookupError("Unable to select pending row due to DOM refresh.")
 
     def visible_row_action_labels(self) -> list[str]:
-        labels: list[str] = []
-        seen: set[str] = set()
-        for el in self.driver.find_elements(*self.ACTION_BUTTONS_LOCATOR):
-            try:
-                if not el.is_displayed():
-                    continue
-                label = self._element_action_label(el)
-                if label and label not in seen:
-                    seen.add(label)
-                    labels.append(label)
-            except Exception:
-                continue
-        return labels
+        """Collect all visible toolbar/row action labels in a single atomic JS query."""
+        return (
+            self.driver.execute_script(
+                "var seen = {}, out = [];"
+                "document.querySelectorAll(arguments[0]).forEach(function(el) {"
+                "  if (!el.getClientRects().length) return;"
+                "  var st = window.getComputedStyle(el);"
+                "  if (st.visibility === 'hidden' || st.display === 'none') return;"
+                "  var lbl = (el.getAttribute('title') || el.getAttribute('data-original-title') || '').trim();"
+                "  if (!lbl) {"
+                "    var icons = el.querySelectorAll('i');"
+                "    for (var i = 0; i < icons.length; i++) {"
+                "      var il = (icons[i].getAttribute('title') || icons[i].getAttribute('data-original-title') || '').trim();"
+                "      if (il) { lbl = il; break; }"
+                "    }"
+                "  }"
+                "  lbl = lbl || (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+                "  if (lbl && !seen[lbl]) { seen[lbl] = true; out.push(lbl); }"
+                "});"
+                "return out;",
+                self.ACTION_BUTTONS_SELECTOR,
+            )
+            or []
+        )
 
     def assert_row_actions_present(self, expected_actions: list[str]) -> list[str]:
         available = self.visible_row_action_labels()
@@ -366,111 +516,96 @@ class UserManagementPage(BasePage):
 
     def click_row_action(self, action_name: str) -> None:
         wanted = action_name.casefold()
-        for el in self.driver.find_elements(*self.ACTION_BUTTONS_LOCATOR):
-            if not el.is_displayed():
-                continue
-            label = self._element_action_label(el).casefold()
-            text = (el.text or "").strip().casefold()
-            if wanted in label or wanted in text:
-                self.click(el)
-                time.sleep(0.4)
-                return
-        raise LookupError(f"Row action '{action_name}' was not found.")
-
-    def submit_reject_with_comment(self, comment: str) -> str:
-        # Verify comment is mandatory before filling (CON-TC016 note)
-        confirm_btn = self.wait.until(
-            EC.element_to_be_clickable(
-                (By.CSS_SELECTOR, ".modal.in button[type='submit'], .modal.show button.btn-danger, button#reject_btn")
-            )
+        target = self.driver.execute_script(
+            "var wanted = arguments[1];"
+            "var nodes = document.querySelectorAll(arguments[0]);"
+            "for (var i = 0; i < nodes.length; i++) {"
+            "  var el = nodes[i];"
+            "  if (!el.getClientRects().length) continue;"
+            "  var st = window.getComputedStyle(el);"
+            "  if (st.visibility === 'hidden' || st.display === 'none') continue;"
+            "  var lbl = (el.getAttribute('title') || el.getAttribute('data-original-title') || '').trim();"
+            "  if (!lbl) {"
+            "    var ic = el.querySelector('i[title], i[data-original-title]');"
+            "    if (ic) lbl = (ic.getAttribute('title') || ic.getAttribute('data-original-title') || '').trim();"
+            "  }"
+            "  var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+            "  if (lbl.toLowerCase().indexOf(wanted) !== -1 || txt.toLowerCase().indexOf(wanted) !== -1) return el;"
+            "}"
+            "return null;",
+            self.ACTION_BUTTONS_SELECTOR,
+            wanted,
         )
-        comment_box = self.wait.until(
-            EC.visibility_of_element_located(
-                (By.CSS_SELECTOR, ".modal.in textarea, .modal.show textarea, textarea[name*='comment' i]")
-            )
-        )
-        self.set_value(comment_box, comment)
-        self.click(confirm_btn)
-        self.wait_for_ajax_idle()
-        return self.read_confirmation_message()
+        if target is None:
+            raise LookupError(f"Row action '{action_name}' was not found.")
+        self.click(target)
 
-    def read_confirmation_message(self) -> str:
+    def unlock_user_if_locked(self, base_url: str, users_route: str, username: str) -> bool:
+        """Search ``username`` on Users list and click Unlock if the user is currently locked."""
+        self.open(base_url, users_route)
+        self.search_table(username)
         try:
-            el = WebDriverWait(self.driver, 8).until(
-                EC.visibility_of_element_located(self.TOAST_OR_ALERT)
+            self.select_row_by_text(username)
+        except LookupError:
+            return False
+        actions = [a.casefold() for a in self.visible_row_action_labels()]
+        if not any("unlock" in a for a in actions):
+            return False
+        self.click_row_action("Unlock")
+        # Confirm any SweetAlert / Bootstrap modal confirmation if shown
+        try:
+            confirm_btn = self.fast_wait(3).until(
+                lambda _d: (
+                    self.visible_elements(
+                        By.CSS_SELECTOR,
+                        ".swal2-confirm, .sweet-alert button.confirm, #userActionConfirmBtn, .modal.in button.btn-primary, .modal.in button.btn-success",
+                    )
+                    or [None]
+                )[0]
             )
-            return el.text.strip()
+            if confirm_btn is not None:
+                self.click(confirm_btn)
         except TimeoutException:
-            return ""
+            pass
+        self.wait_for_ajax_idle(timeout=8)
+        self.dismiss_growl_notifications()
+        return True
 
     def open_add_user_request_form(self) -> None:
-        btn = self.wait.until(EC.visibility_of_element_located(self.ADD_USER_BTN))
+        btn = self.fast_wait(10).until(EC.visibility_of_element_located(self.ADD_USER_BTN))
         self.click(btn)
         self.wait_for_page_load()
-        WebDriverWait(self.driver, 15).until(
-            EC.visibility_of_element_located(self.FIRST_NAME_INPUT)
-        )
-        self.wait_for_ajax_idle()
+        self.fast_wait(12).until(EC.visibility_of_element_located(self.FIRST_NAME_INPUT))
+        self.wait_for_ajax_idle(timeout=8)
 
     def select_first_available_role(self) -> str:
-        select_el = self.wait.until(EC.presence_of_element_located(self.ROLE_SELECT))
-        options = [
-            (opt.get_attribute("value") or "", opt.text.strip())
-            for opt in select_el.find_elements(By.TAG_NAME, "option")
-        ]
-        target = next(
-            (
-                (val, label)
-                for val, label in options
-                if val.strip() and "nothing selected" not in label.casefold()
-            ),
-            None,
+        select_el = self.fast_wait(10).until(EC.presence_of_element_located(self.ROLE_SELECT))
+        chosen = self.driver.execute_script(
+            "var sel = arguments[0];"
+            "for (var i = 0; i < sel.options.length; i++) {"
+            "  var o = sel.options[i];"
+            "  var v = (o.value || '').trim();"
+            "  var t = (o.textContent || '').trim();"
+            "  if (v && t.toLowerCase().indexOf('nothing selected') === -1) {"
+            "    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.selectpicker) {"
+            "      window.jQuery(sel).selectpicker('val', v).trigger('change');"
+            "    } else {"
+            "      sel.value = v;"
+            "      sel.dispatchEvent(new Event('change', {bubbles: true}));"
+            "      if (window.jQuery) window.jQuery(sel).trigger('change');"
+            "    }"
+            "    return {val: v, label: t};"
+            "  }"
+            "}"
+            "return null;",
+            select_el,
         )
-        if not target:
+        if not chosen:
             raise LookupError("No selectable roles found in #role_select.")
-        target_val, target_label = target
-
-        # Try clicking via Bootstrap selectpicker toggle first
-        toggle_btns = self.driver.find_elements(By.CSS_SELECTOR, "button[data-id='role_select']")
-        if not toggle_btns:
-            toggle_btns = select_el.find_elements(
-                By.XPATH,
-                "./ancestor::div[contains(@class,'bootstrap-select')][1]//button[contains(@class,'dropdown-toggle')]",
-            )
-        if toggle_btns and toggle_btns[0].is_displayed():
-            self.click(toggle_btns[0])
-            time.sleep(0.3)
-            menu_items = [
-                el
-                for el in self.driver.find_elements(
-                    By.CSS_SELECTOR,
-                    ".bootstrap-select.open .dropdown-menu li a, .dropdown-menu.open li a, .dropdown-menu.show li a",
-                )
-                if el.is_displayed() and target_label.casefold() in el.text.strip().casefold()
-            ]
-            if menu_items:
-                self.click(menu_items[0])
-                time.sleep(0.3)
-
-        current_val = (select_el.get_attribute("value") or "").strip()
-        if current_val != target_val:
-            self.driver.execute_script(
-                "var el = arguments[0], val = arguments[1];"
-                "if (window.jQuery && window.jQuery(el).selectpicker) {"
-                "  window.jQuery(el).selectpicker('val', val).trigger('change');"
-                "} else {"
-                "  el.value = val;"
-                "  el.dispatchEvent(new Event('change', {bubbles: true}));"
-                "}",
-                select_el,
-                target_val,
-            )
-            time.sleep(0.3)
-
         final_val = (select_el.get_attribute("value") or "").strip()
         if not final_val:
-            raise AssertionError(f"Failed to select role '{target_label}' in #role_select.")
-        return target_label
+            raise AssertionError(f"Failed to select role '{chosen['label']}' in #role_select.")
+        return str(chosen["label"])
 
     def fill_and_submit_user_request(
         self,
@@ -482,17 +617,17 @@ class UserManagementPage(BasePage):
         password: str,
         comment: str = "",
     ) -> tuple[str, str]:
-        self.set_value(self.wait.until(EC.visibility_of_element_located(self.FIRST_NAME_INPUT)), first_name)
-        self.set_value(self.wait.until(EC.visibility_of_element_located(self.LAST_NAME_INPUT)), last_name)
-        self.set_value(self.wait.until(EC.visibility_of_element_located(self.USERNAME_INPUT)), username)
-        self.set_value(self.wait.until(EC.visibility_of_element_located(self.EMAIL_INPUT)), email)
+        self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.FIRST_NAME_INPUT)), first_name)
+        self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.LAST_NAME_INPUT)), last_name)
+        self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.USERNAME_INPUT)), username)
+        self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.EMAIL_INPUT)), email)
         selected_role = self.select_first_available_role()
-        self.set_value(self.wait.until(EC.visibility_of_element_located(self.PASSWORD_INPUT)), password)
-        self.set_value(self.wait.until(EC.visibility_of_element_located(self.CONFIRM_PASSWORD_INPUT)), password)
+        self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.PASSWORD_INPUT)), password)
+        self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.CONFIRM_PASSWORD_INPUT)), password)
         if comment:
-            self.set_value(self.wait.until(EC.visibility_of_element_located(self.COMMENT_INPUT)), comment)
+            self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.COMMENT_INPUT)), comment)
 
-        submit_btn = self.wait.until(EC.element_to_be_clickable(self.ADD_USER_SUBMIT_BTN))
+        submit_btn = self.fast_wait(10).until(EC.element_to_be_clickable(self.ADD_USER_SUBMIT_BTN))
         self.click(submit_btn)
         confirm_msg = self._wait_for_submission_confirmation("add_user", "User approval request submission")
         return confirm_msg, selected_role
@@ -520,39 +655,48 @@ class UserManagementPage(BasePage):
             raise AssertionError(f"Expected confirmation message after creating request for '{username}'.")
         return confirm_msg
 
-    def _wait_for_submission_confirmation(self, form_url_fragment: str, action_label: str) -> str:
-        """Poll for a visible confirmation toast/modal after submitting a user management form."""
-        confirm_msg = ""
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            for el in self.visible_elements(*self.TOAST_OR_ALERT):
-                try:
-                    text = " ".join(el.text.split())
-                except Exception:
-                    continue
-                if text:
-                    confirm_msg = text
-                    break
+    def _read_visible_toast(self) -> str:
+        return (
+            self.driver.execute_script(
+                "var els = document.querySelectorAll(arguments[0]);"
+                "for (var i = 0; i < els.length; i++) {"
+                "  if (!els[i].getClientRects().length) continue;"
+                "  var txt = (els[i].textContent || '').replace(/\\s+/g, ' ').trim();"
+                "  if (txt) return txt;"
+                "}"
+                "return '';",
+                self.TOAST_OR_ALERT_SELECTOR,
+            )
+            or ""
+        )
 
+    def _wait_for_submission_confirmation(self, form_url_fragment: str, action_label: str) -> str:
+        confirm_msg = [""]
+
+        def _settled(_d) -> bool:
+            txt = self._read_visible_toast()
+            if txt:
+                confirm_msg[0] = txt
             for ok_btn in self.visible_elements(By.CSS_SELECTOR, ".swal2-confirm, .sweet-alert button.confirm"):
                 try:
                     self.click(ok_btn)
-                    time.sleep(0.3)
                 except Exception:
                     pass
+            return bool(confirm_msg[0]) and form_url_fragment not in self.driver.current_url.casefold()
 
-            if confirm_msg and form_url_fragment not in self.driver.current_url.casefold():
-                break
-            time.sleep(0.2)
+        try:
+            self.fast_wait(15).until(_settled)
+        except TimeoutException:
+            pass
 
-        if not confirm_msg and form_url_fragment in self.driver.current_url.casefold():
+        if not confirm_msg[0] and form_url_fragment in self.driver.current_url.casefold():
             errors = [
                 el.text.strip()
                 for el in self.visible_elements(
                     By.CSS_SELECTOR,
                     ".alert-danger, .toast-error, .text-danger, .help-block, .errorlist, .invalid-feedback",
                 )
-                if el.text.strip()
+                if (el.text or "").strip()
             ]
             raise AssertionError(
                 f"{action_label} did not produce a confirmation message. "
@@ -560,26 +704,18 @@ class UserManagementPage(BasePage):
             )
 
         self.wait_for_page_load()
-        self.wait_for_ajax_idle()
-        return confirm_msg
+        self.wait_for_ajax_idle(timeout=8)
+        return confirm_msg[0]
 
     def _open_edit_form_from_selected_row(self) -> None:
-        edit_btn = WebDriverWait(self.driver, 10).until(
-            EC.element_to_be_clickable(self.EDIT_USER_BTN)
-        )
+        edit_btn = self.fast_wait(10).until(EC.element_to_be_clickable(self.EDIT_USER_BTN))
         self.click(edit_btn)
         self.wait_for_page_load()
-        WebDriverWait(self.driver, 15).until(
+        self.fast_wait(12).until(
             lambda d: "edit_user" in d.current_url.casefold()
             and self.visible_elements(*self.FIRST_NAME_INPUT)
         )
-        self.wait_for_ajax_idle()
-
-    def open_edit_user_request_form(self, match_text: str) -> None:
-        """Select a request row by text and open its Edit User Request form."""
-        self.dismiss_growl_notifications()
-        self.select_row_by_text(match_text)
-        self._open_edit_form_from_selected_row()
+        self.wait_for_ajax_idle(timeout=8)
 
     def edit_selected_user_and_submit(self, updated_value: str = "") -> str:
         """Open Edit User Request for the already-selected row, update fields, and submit."""
@@ -594,26 +730,6 @@ class UserManagementPage(BasePage):
             raise AssertionError("Expected a confirmation message after submitting user update request.")
         return confirm_msg
 
-    def assert_activity_logged(self, base_url: str, route: str, expected_keywords: list[str]) -> str:
-        """Open the activity report and verify a visible row matches all expected keywords."""
-        self.open(base_url, route)
-        keywords = [k.strip().casefold() for k in expected_keywords if k and k.strip()]
-        rows = self.visible_rows(timeout=12)
-        for row in rows:
-            try:
-                text = row.text.strip()
-            except Exception:
-                continue
-            text_cf = text.casefold()
-            if all(kw in text_cf for kw in keywords):
-                return " ".join(text.split())[:140]
-
-        top_rows = [r.text.strip() for r in rows[:3]]
-        raise AssertionError(
-            f"Expected activity row matching {expected_keywords}, but none matched. "
-            f"Top visible rows: {top_rows}"
-        )
-
     def update_and_submit_user_request(
         self,
         *,
@@ -621,33 +737,64 @@ class UserManagementPage(BasePage):
         position: str = "",
         comment: str = "",
     ) -> str:
-        """Update editable fields on Edit User Request and submit."""
         if last_name:
-            self.set_value(self.wait.until(EC.visibility_of_element_located(self.LAST_NAME_INPUT)), last_name)
+            self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.LAST_NAME_INPUT)), last_name)
         if position:
-            self.set_value(self.wait.until(EC.visibility_of_element_located(self.POSITION_INPUT)), position)
+            self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.POSITION_INPUT)), position)
         if comment:
-            self.set_value(self.wait.until(EC.visibility_of_element_located(self.COMMENT_INPUT)), comment)
+            self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.COMMENT_INPUT)), comment)
 
-        submit_btn = self.wait.until(EC.element_to_be_clickable(self.EDIT_USER_SUBMIT_BTN))
+        submit_btn = self.fast_wait(10).until(EC.element_to_be_clickable(self.EDIT_USER_SUBMIT_BTN))
         self.click(submit_btn)
         return self._wait_for_submission_confirmation("edit_user", "User update request submission")
 
-    def find_row_containing(self, needle: str, timeout: int = 12) -> str:
+    def assert_activity_logged(self, base_url: str, route: str, expected_keywords: list[str]) -> str:
+        """Open the activity report and verify a visible row matches all expected keywords."""
+        self.open(base_url, route)
+        keywords = [k.strip().casefold() for k in expected_keywords if k and k.strip()]
+
+        def _scan() -> str:
+            for row_txt in self.read_visible_rows_text(limit=40):
+                row_cf = row_txt.casefold()
+                if all(kw in row_cf for kw in keywords):
+                    return row_txt[:140]
+            return ""
+
+        matched = _scan()
+        if matched:
+            return matched
+
+        # Fallback: search by the most specific keyword (e.g. target username)
+        if keywords:
+            self.search_table(keywords[0])
+            matched = _scan()
+            if matched:
+                return matched
+
+        top_rows = self.read_visible_rows_text(limit=3)
+        raise AssertionError(
+            f"Expected activity row matching {expected_keywords}, but none matched. "
+            f"Top visible rows: {top_rows}"
+        )
+
+    def find_row_containing(self, needle: str, timeout: float = 8) -> str:
         wanted = needle.casefold()
-        for row in self.visible_rows(timeout=timeout):
-            try:
-                text = row.text.strip()
-            except Exception:
-                continue
-            if wanted in text.casefold():
-                return text
-        return ""
+
+        def _find(_d):
+            for txt in self.read_visible_rows_text(limit=50):
+                if wanted in txt.casefold():
+                    return txt
+            return False
+
+        try:
+            return str(self.fast_wait(timeout).until(_find))
+        except TimeoutException:
+            return ""
 
     def assert_user_presence(self, username: str, should_exist: bool = True) -> None:
-        """Search the current table for `username` and assert whether a matching row exists."""
+        """Search the current table for ``username`` and assert whether a matching row exists."""
         self.search_table(username)
-        matched = self.find_row_containing(username, timeout=6)
+        matched = self.find_row_containing(username, timeout=5 if should_exist else 2)
         if matched and "no matching records" in matched.casefold():
             matched = ""
         if should_exist and not matched:
@@ -669,64 +816,59 @@ class UserManagementPage(BasePage):
     ) -> str:
         """Open #userActionModal via trigger button (if not already open), fill comment, confirm, and return message."""
         if not self.visible_elements(*self.USER_ACTION_MODAL):
-            trigger = WebDriverWait(self.driver, 10).until(EC.element_to_be_clickable(trigger_locator))
+            trigger = self.fast_wait(10).until(EC.element_to_be_clickable(trigger_locator))
             self.click(trigger)
-        WebDriverWait(self.driver, 10).until(EC.visibility_of_element_located(self.USER_ACTION_MODAL))
-        confirm_btn = WebDriverWait(self.driver, 10).until(
-            EC.element_to_be_clickable(self.USER_ACTION_CONFIRM_BTN)
-        )
+        self.fast_wait(10).until(EC.visibility_of_element_located(self.USER_ACTION_MODAL))
+        confirm_btn = self.fast_wait(10).until(EC.element_to_be_clickable(self.USER_ACTION_CONFIRM_BTN))
+
         if verify_mandatory:
-            comment_box = self.wait.until(EC.visibility_of_element_located(self.USER_ACTION_COMMENT))
+            comment_box = self.fast_wait(10).until(EC.visibility_of_element_located(self.USER_ACTION_COMMENT))
             comment_box.clear()
             self.click(confirm_btn)
-            time.sleep(0.6)
+            time.sleep(0.4)
             if not self.visible_elements(*self.USER_ACTION_MODAL):
                 raise AssertionError(
                     "Expected blank reject comment to be blocked by mandatory validation, but modal closed."
                 )
+
         if comment:
-            comment_box = self.wait.until(EC.visibility_of_element_located(self.USER_ACTION_COMMENT))
+            comment_box = self.fast_wait(10).until(EC.visibility_of_element_located(self.USER_ACTION_COMMENT))
             self.set_value(comment_box, comment)
         self.click(confirm_btn)
 
-        confirm_msg = ""
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            for el in self.visible_elements(*self.TOAST_OR_ALERT):
-                try:
-                    text = " ".join(el.text.split())
-                except Exception:
-                    continue
-                if text:
-                    confirm_msg = text
-                    break
+        confirm_msg = [""]
 
+        def _done(_d) -> bool:
+            txt = self._read_visible_toast()
+            if txt:
+                confirm_msg[0] = txt
             for ok_btn in self.visible_elements(By.CSS_SELECTOR, ".swal2-confirm, .sweet-alert button.confirm"):
                 try:
                     self.click(ok_btn)
-                    time.sleep(0.3)
                 except Exception:
                     pass
+            return bool(confirm_msg[0]) and not self.visible_elements(*self.USER_ACTION_MODAL)
 
-            if confirm_msg and not self.visible_elements(*self.USER_ACTION_MODAL):
-                break
-            time.sleep(0.2)
+        try:
+            self.fast_wait(15).until(_done)
+        except TimeoutException:
+            pass
 
-        self.wait_for_ajax_idle()
-        if not confirm_msg:
+        self.wait_for_ajax_idle(timeout=8)
+        if not confirm_msg[0]:
             errors = [
-                " ".join(el.text.split())
+                " ".join((el.text or "").split())
                 for el in self.visible_elements(
                     By.CSS_SELECTOR,
                     ".alert-danger, .toast-error, .text-danger, .help-block",
                 )
-                if el.text.strip()
+                if (el.text or "").strip()
             ]
             raise AssertionError(
                 f"{action_label} did not produce a confirmation message. "
                 f"Errors: {errors or ['none']} (URL: {self.driver.current_url})."
             )
-        return confirm_msg
+        return confirm_msg[0]
 
     def approve_selected_request(self, comment: str = "") -> str:
         """Approve the currently selected user approval request via #userActionModal."""

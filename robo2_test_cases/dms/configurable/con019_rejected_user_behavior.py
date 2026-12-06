@@ -6,11 +6,12 @@ ii) New user request should be sent with that user's username & password
 iii) Shouldn't show on "Users" list
 """
 import time
+
 import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC019"
-ROUTE = cfg.route("APPROVAL", "/admin/user/approval-requests/")
+ROUTE = cfg.APPROVAL_ROUTE
 EXPECTED_ERROR = "Please enter a correct user name and password"
 
 
@@ -29,14 +30,14 @@ def test_rejected_user_behavior(session: c.ConfigurableSession) -> str:
     session.open_route(ROUTE)
     with session.step(f"Checker rejects user request '{rej_user}'"):
         session.user_page.search_table(rej_user)
-        session.user_page.select_row_by_text(rej_user)
+        session.user_page.select_pending_row_for(rej_user)
         session.user_page.reject_selected_request("Rejecting for CON-TC019 verification")
 
     with session.step("Verify rejected user does NOT appear on Users list"):
-        session.open_route(cfg.route("USERS", "/admin/user/list"))
+        session.open_route(cfg.USERS_ROUTE)
         session.user_page.assert_user_presence(rej_user, should_exist=False)
 
-    session.login_page.logout_if_needed(session.base_url)
+    session.logout()
     with session.step("Verify rejected user cannot login"):
         err = session.login_page.login_expect_error(
             session.base_url, rej_user, rej_pass, EXPECTED_ERROR

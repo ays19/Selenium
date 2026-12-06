@@ -33,4 +33,4 @@ RUN mkdir -p /shared/downloads /app/web_reports && \
 
 EXPOSE 8000
 
-CMD ["uvicorn", "web_runner.web_app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "web_runner.web_app:app", "--host", "localhost", "--port", "8000"]

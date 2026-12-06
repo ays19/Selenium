@@ -8,22 +8,23 @@ import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC017"
-ROUTE = cfg.route("APPROVAL", "/admin/user/approval-requests/")
+ROUTE = cfg.APPROVAL_ROUTE
 EXPECTED_ERROR = "This account is inactive. Please contact with administrator."
 
 
 def test_approve_inactive_user(session: c.ConfigurableSession) -> str:
     profile = cfg.get_profile("inactive_user")
 
-    # If a pending inactive request exists, approve it first as Checker
     if cfg.env_value("APPROVE_PENDING_INACTIVE", "false").lower() == "true":
         session.login_as_role("user_checker")
         session.open_route(ROUTE)
         with session.step(f"Approve pending inactive user '{profile.username}'"):
             session.user_page.search_table(profile.username)
-            session.user_page.select_row_by_text(profile.username)
+            session.user_page.select_pending_row_for(profile.username)
             session.user_page.approve_selected_request()
-        session.login_page.logout_if_needed(session.base_url)
+        session.logout()
+    elif session.login_page.active_username:
+        session.logout()
 
     with session.step(f"Verify inactive user '{profile.username}' is blocked from login"):
         err = session.login_page.login_expect_error(
@@ -32,7 +33,7 @@ def test_approve_inactive_user(session: c.ConfigurableSession) -> str:
 
     session.login_as_role("admin")
     with session.step("Verify inactive user appears in Users list"):
-        session.open_route(cfg.route("USERS", "/admin/user/list"))
+        session.open_route(cfg.USERS_ROUTE)
         session.user_page.assert_user_presence(profile.username, should_exist=True)
 
     return f"Inactive user login blocked ('{err[:100]}') and verified visible in system lists."

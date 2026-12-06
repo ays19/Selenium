@@ -5,6 +5,7 @@ CON-TC024: Lock User
 Expected: After 5 failed attempts system should lock that user.
 """
 import re
+
 import common as c
 import configurable_config as cfg
 
@@ -18,9 +19,20 @@ LOCKOUT_PATTERN = re.compile(
 def test_lock_user_after_five_failed_attempts(session: c.ConfigurableSession) -> str:
     target_username = cfg.env_value("LOCK_TARGET_USERNAME")
     if not target_username:
-        raise RuntimeError(
-            "Set LOCK_TARGET_USERNAME in dms/configurable/.env.configurable (use a dedicated disposable test account)."
+        raise c.BlockedTest(
+            "Set LOCK_TARGET_USERNAME in .env (use a dedicated disposable test account)."
         )
+
+    # Pre-unlock target account as Admin if locked from a prior run so test is repeatable
+    unlocked_before = False
+    try:
+        session.login_as_role("admin")
+        with session.step(f"Pre-check and unlock '{target_username}' if already locked"):
+            unlocked_before = session.user_page.unlock_user_if_locked(
+                session.base_url, cfg.USERS_ROUTE, target_username
+            )
+    finally:
+        session.logout()
 
     with session.step(f"Attempt login 5 times with wrong password for '{target_username}'"):
         last_msg = session.login_page.trigger_lockout(
@@ -29,7 +41,6 @@ def test_lock_user_after_five_failed_attempts(session: c.ConfigurableSession) ->
 
     with session.step("Verify account is locked after 5 failed attempts"):
         if not LOCKOUT_PATTERN.search(last_msg):
-            # Some builds display the lock message on the attempt immediately following the 5th failure
             last_msg = session.login_page.login_expect_error(
                 session.base_url,
                 target_username,
@@ -37,7 +48,8 @@ def test_lock_user_after_five_failed_attempts(session: c.ConfigurableSession) ->
                 "Your account is locked due to unsuccessful login attempts",
             )
 
-    return f"User '{target_username}' locked after 5 failed attempts. Message: '{last_msg[:180]}'."
+    pre_note = " (unlocked before test)" if unlocked_before else ""
+    return f"User '{target_username}' locked after 5 failed attempts{pre_note}. Message: '{last_msg[:160]}'."
 
 
 if __name__ == "__main__":

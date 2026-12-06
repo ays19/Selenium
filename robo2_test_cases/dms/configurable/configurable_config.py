@@ -6,8 +6,10 @@ import sys
 
 CONFIGURABLE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CONFIGURABLE_DIR.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+for _p in (str(PROJECT_ROOT), str(CONFIGURABLE_DIR)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
 
 from env_config import (  # noqa: E402
     SHARED_ENV_FILE,
@@ -18,7 +20,6 @@ from env_config import (  # noqa: E402
     env_secret,
     env_str,
     load_suite_env,
-    require_env as _require_env,
     resolve_dir,
     shared_admin_credentials,
     shared_general_credentials,
@@ -27,7 +28,7 @@ from env_config import (  # noqa: E402
 CONFIGURABLE_ENV_FILE = CONFIGURABLE_DIR / ".env.configurable"
 ENV_FILE = SHARED_ENV_FILE
 
-# Precedence: OS/GUI environment variables > optional configurable/.env.configurable > shared dms/.env
+# Precedence: OS/GUI environment variables > optional configurable/.env.configurable > shared .env
 load_suite_env(CONFIGURABLE_ENV_FILE)
 
 
@@ -75,42 +76,56 @@ def route(name: str, default: str) -> str:
     return env_str(key, default=default)
 
 
+# Centralized route defaults (matches Robo2mation V6 URLs)
+USERS_ROUTE: str = route("USERS", "/admin/user/list")
+APPROVAL_ROUTE: str = route("APPROVAL", "/admin/user/user-creation-requests/")
+ROLE_LIST_ROUTE: str = route("ROLE_LIST", "/admin/user/role_list")
+ACTIVITY_ROUTE: str = route("ACTIVITY_REPORT", "/report/activity-report/")
+LOGIN_REPORT_ROUTE: str = route("LOGIN_REPORT", "/report/login_report/")
+
+
 def env_value(name: str, default: str = "") -> str:
     key = name.strip()
     prefixed = f"CONFIGURABLE_{key.upper()}" if not key.upper().startswith("CONFIGURABLE_") else key
     return env_str(prefixed, key, default=default)
 
 
-def download_dir() -> Path:
+def page_load_strategy() -> str:
+    strategy = env_str("CONFIGURABLE_PAGE_LOAD_STRATEGY", "PAGE_LOAD_STRATEGY", default="eager").lower()
+    return strategy if strategy in {"normal", "eager", "none"} else "eager"
+
+
+def active_download_dir() -> Path:
+    worker_dir = env_str("CONFIGURABLE_WORKER_DOWNLOAD_DIR")
+    if worker_dir:
+        path = Path(worker_dir).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     return DOWNLOAD_DIR
+
+
+def download_dir() -> Path:
+    return active_download_dir()
 
 
 def evidence_dir() -> Path:
     return SCREENSHOT_DIR
 
 
-def excel_path() -> Path:
-    return Path(active_excel_and_sheet()[0])
-
-
-def admin_credentials() -> tuple[str, str]:
-    if not (ADMIN_USERNAME and ADMIN_PASSWORD):
-        raise ConfigurableConfigError(
-            f"Set ADMIN_USERNAME and ADMIN_PASSWORD (or CONFIGURABLE_USERNAME / CONFIGURABLE_PASSWORD) in {ENV_FILE}, then run again."
-        )
-    return ADMIN_USERNAME, ADMIN_PASSWORD
-
-
-def general_credentials() -> tuple[str, str]:
-    if not (GENERAL_USERNAME and GENERAL_PASSWORD):
-        raise ConfigurableConfigError(
-            f"Set GENERAL_USERNAME and GENERAL_PASSWORD (or CONFIGURABLE_GENERAL_USERNAME / CONFIGURABLE_GENERAL_PASSWORD) in {ENV_FILE}, then run again."
-        )
-    return GENERAL_USERNAME, GENERAL_PASSWORD
+def locked_username() -> str:
+    """Resolve a known locked user account from .env for CON-TC007 / CON-TC014 Unlock checks."""
+    return env_str(
+        "CONFIGURABLE_PROFILE_LOCKED_USER_USERNAME",
+        "CONFIGURABLE_LOCKED_USERNAME",
+        "LOCKED_USERNAME",
+        "CONFIG_LOCKED_USERNAME",
+        "LOCK_TARGET_USERNAME",
+    )
 
 
 def get_profile(role_key: str = "admin") -> UserProfile:
-    """Resolve credentials for a Configurable suite role from shared dms/.env."""
+    """Resolve credentials for a Configurable suite role from shared .env."""
     key = (role_key or "admin").strip().lower()
     prefix = f"CONFIGURABLE_PROFILE_{key.upper()}"
 
@@ -139,10 +154,6 @@ def get_profile(role_key: str = "admin") -> UserProfile:
 
 def is_headless() -> bool:
     return env_bool("CONFIGURABLE_HEADLESS", "HEADLESS", default=False)
-
-
-def require_env(name: str, hint: str = "") -> str:
-    return _require_env(name, hint, env_file=ENV_FILE, error_cls=ConfigurableConfigError)
 
 
 def active_excel_and_sheet() -> tuple[str, str]:

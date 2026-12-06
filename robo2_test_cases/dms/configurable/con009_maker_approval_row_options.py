@@ -6,7 +6,7 @@ import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC009"
-ROUTE = cfg.route("APPROVAL", "/admin/user/approval-requests/")
+ROUTE = cfg.APPROVAL_ROUTE
 EXPECTED_ACTIONS = ["Edit User", "User Summary"]
 
 

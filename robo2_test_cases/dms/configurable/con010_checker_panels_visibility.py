@@ -7,7 +7,7 @@ import common as c
 import configurable_config as cfg
 
 TEST_CASE_ID = "CON-TC010"
-ROUTE = cfg.route("USERS", "/admin/user/list")
+ROUTE = cfg.USERS_ROUTE
 
 
 def test_checker_panels_visibility(session: c.ConfigurableSession) -> str:
@@ -15,13 +15,18 @@ def test_checker_panels_visibility(session: c.ConfigurableSession) -> str:
     session.open_route(ROUTE)
     with session.step("Verify Users & User Approval Requests panels are visible"):
         session.user_page.assert_panels_visible()
-        user_rows = len(session.user_page.visible_rows())
+        users_header = session.user_page.assert_page_header_contains("Users")
+        user_rows = len(session.user_page.assert_table_has_rows("Users"))
 
-    session.open_route(cfg.route("APPROVAL", "/admin/user/approval-requests/"))
-    with session.step("Verify User Approval Requests panel loads"):
-        approval_rows = len(session.user_page.visible_rows())
+    session.open_route(cfg.APPROVAL_ROUTE)
+    with session.step("Verify User Approval Requests panel loads with rows"):
+        approval_header = session.user_page.assert_page_header_contains("User Approval Requests")
+        approval_rows = len(session.user_page.assert_table_has_rows("User Approval Requests"))
 
-    return f"User Checker verified both panels (Users rows={user_rows}, Approval rows={approval_rows})."
+    return (
+        f"User Checker verified both panels: '{users_header}' (rows={user_rows}) "
+        f"and '{approval_header}' (rows={approval_rows})."
+    )
 
 
 if __name__ == "__main__":
