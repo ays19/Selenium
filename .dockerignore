@@ -1,0 +1,12 @@
+.git
+__pycache__
+*.pyc
+build/
+dist/
+*.exe
+*.spec
+allure-results/
+allure-report/
+web_reports/
+.venv/
+venv/
