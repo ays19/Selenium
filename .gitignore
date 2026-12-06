@@ -1,0 +1,12 @@
+# Environments & Secrets
+.env
+.env.*
+!.env.example
+
+# Python / CPython
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Excel files
+*.xlsx
