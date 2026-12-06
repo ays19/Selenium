@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 
 FOLDER = Path(__file__).resolve().parent
 PROJECT_ROOT = FOLDER.parent
@@ -173,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             session = c.ConfigurableSession(drv, wt, dummy_allure, download_dir=dl_dir)
             return session
 
+        interrupted = False
         try:
             for idx, file in enumerate(tests, start=1):
                 start_t = time.time()
@@ -200,8 +202,13 @@ def main(argv: list[str] | None = None) -> int:
                             else ("BLOCKED" if outcome.status == "skipped" else "FAIL")
                         )
                         outcomes.append(outcome)
-                except BaseException as exc:
-                    buf.write(f"\nUnhandled runner error: {exc}\n")
+                except KeyboardInterrupt:
+                    print(f"[{idx}/{len(tests)}] {file.stem} ... INTERRUPTED", flush=True)
+                    print("\nInterrupted by user.")
+                    interrupted = True
+                    break
+                except Exception as exc:
+                    buf.write(f"\nUnhandled runner error ({type(exc).__name__}): {exc}\n{traceback.format_exc()}\n")
                     status = "FAIL"
                 finally:
                     c.set_runner_context(None)
@@ -221,6 +228,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.no_excel and outcomes:
             c.write_results_batch(outcomes)
+        if interrupted:
+            return 130
 
     if LOG_DIR.is_dir() and not any(LOG_DIR.iterdir()):
         try:

@@ -45,14 +45,34 @@ class WorkflowFlowsMixin:
             self.cases.open_queue(cfg.BASE_URL, route)
 
     def ensure_on_queue(self, route: str, label: str = "", force_reload: bool = False) -> None:
-        """Skip redundant full-page reload when already on `route` with a rendered table."""
+        """Skip redundant full-page reload when already on `route` with a visible queue DataTable and no open eForm."""
         if not force_reload:
             try:
                 cur = (self.driver.current_url or "").split("?", 1)[0].split("#", 1)[0].rstrip("/").casefold()
                 wanted = route.rstrip("/").casefold()
-                if wanted and cur.endswith(wanted) and self.cases._find_table() is not None:
-                    self.cases.wait_for_ajax_idle(timeout=5)
-                    return
+                if wanted and cur.endswith(wanted):
+                    eform_open = bool(
+                        self.form.visible_elements(*self.form.EFORM_LOCATOR)
+                        or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
+                    )
+                    has_queue_table = False if eform_open else bool(
+                        self.driver.execute_script(
+                            "var nodes = document.querySelectorAll("
+                            "'.dataTables_scrollBody table, table.dataTable, .dataTables_wrapper table');"
+                            "for (var i = 0; i < nodes.length; i++) {"
+                            "  var tbl = nodes[i];"
+                            "  if (tbl.closest('.dataTables_scrollHead')) continue;"
+                            "  if (!tbl.getClientRects().length) continue;"
+                            "  var st = window.getComputedStyle(tbl);"
+                            "  if (!st || st.display === 'none' || st.visibility === 'hidden') continue;"
+                            "  return true;"
+                            "}"
+                            "return false;"
+                        )
+                    )
+                    if has_queue_table:
+                        self.cases.wait_for_ajax_idle(timeout=5)
+                        return
             except Exception:
                 pass
         self.open_queue(route, label)

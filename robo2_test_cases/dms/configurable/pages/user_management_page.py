@@ -4,7 +4,12 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    ElementNotInteractableException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
@@ -32,6 +37,7 @@ class UserManagementPage(BasePage):
         By.CSS_SELECTOR,
         "input.search_in_table, input[placeholder*='Type and press enter' i]",
     )
+    DESELECT_ROW_BTN = (By.CSS_SELECTOR, "a.deselect-row")
     COLUMN_TOGGLE_BTN = (
         By.CSS_SELECTOR,
         ".datatable-customize-columns-toggle-btn a, a[title='Toggle Columns']",
@@ -258,8 +264,23 @@ class UserManagementPage(BasePage):
             search_box,
         )
 
+    def deselect_rows(self) -> None:
+        """Deselect any selected table rows so the top search/action toolbar is visible."""
+        btns = self.visible_elements(*self.DESELECT_ROW_BTN)
+        if not btns:
+            return
+        self.click(btns[0])
+        try:
+            self.fast_wait(3).until(
+                lambda _d: bool(self.visible_elements(*self.TABLE_SEARCH_INPUT))
+                or not self.visible_elements(*self.DESELECT_ROW_BTN)
+            )
+        except TimeoutException:
+            pass
+
     def search_table(self, query: str) -> None:
         self.dismiss_growl_notifications()
+        self.deselect_rows()
         self._wait_for_datatable_ready(timeout=10)
         search_box = self.fast_wait(10).until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
         before_info = self._datatable_info_text()
@@ -411,21 +432,51 @@ class UserManagementPage(BasePage):
             pass
         return name
 
+    def _is_row_selected(self) -> bool:
+        """Return True when a DataTable row is actually selected and its action bar is active."""
+        return bool(
+            self.driver.execute_script(
+                "var d = document.querySelector('a.deselect-row');"
+                "if (d && d.getClientRects().length) return true;"
+                "var bar = document.querySelector('.datatable-activity-icons.toggled');"
+                "if (bar && bar.getClientRects().length) return true;"
+                "return document.querySelector('table.dataTable tbody tr.selected') !== null;"
+            )
+        )
+
     def _click_table_row(self, target_row) -> None:
         checkboxes = target_row.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
         if checkboxes:
-            self.click(checkboxes[0])
+            target_el = checkboxes[0]
         else:
             cells = target_row.find_elements(By.TAG_NAME, "td")
-            self.click(cells[0] if cells else target_row)
-        try:
-            self.fast_wait(3).until(lambda _d: bool(self.visible_row_action_labels()))
-        except TimeoutException:
-            pass
+            target_el = cells[0] if cells else target_row
+
+        # Do not ignore StaleElementReferenceException here so caller retry loops can re-fetch rows immediately
+        WebDriverWait(self.driver, 5, poll_frequency=POLL_INTERVAL).until(
+            lambda _d: target_el.is_displayed() and target_el.is_enabled()
+        )
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'});", target_el)
+
+        for _attempt in range(2):
+            try:
+                target_el.click()
+            except (ElementClickInterceptedException, ElementNotInteractableException):
+                self.dismiss_transient_banners()
+                try:
+                    target_el.click()
+                except (ElementClickInterceptedException, ElementNotInteractableException):
+                    self.driver.execute_script("arguments[0].click();", target_el)
+
+            try:
+                self.fast_wait(2).until(lambda _d: self._is_row_selected())
+                return
+            except TimeoutException:
+                continue
 
     def select_row_by_text(self, match_text: str = "") -> str:
         """Select the first visible row matching ``match_text`` and return its normalized text."""
-        self.wait_for_ajax_idle(timeout=8)
+        self._wait_for_datatable_ready(timeout=10)
         for attempt in range(3):
             try:
                 rows = self.visible_rows(timeout=10)
@@ -449,7 +500,7 @@ class UserManagementPage(BasePage):
 
     def select_pending_row_for(self, match_text: str = "", require_update: bool = False) -> str:
         """Select a row whose status is Pending (and optionally matches ``match_text`` / 'update')."""
-        self.wait_for_ajax_idle(timeout=8)
+        self._wait_for_datatable_ready(timeout=10)
         for attempt in range(3):
             try:
                 rows = self.visible_rows(timeout=10)
