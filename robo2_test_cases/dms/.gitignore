@@ -23,6 +23,7 @@ assets/
 core/
 allure-results/
 web_reports/
+allure-report/
 
 # Temporary & Lock files
 ~$*

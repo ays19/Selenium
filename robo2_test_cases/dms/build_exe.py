@@ -1,5 +1,5 @@
 """
-Automated PyInstaller build script for Robo2mation Test Runner.
+Automated PyInstaller build script for Robo2mation Test Runner (DMS, Report, Configurable, Workflow).
 Run with: python build_exe.py
 """
 
@@ -14,20 +14,44 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 
+IGNORE_PATTERNS = shutil.ignore_patterns(
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    "logs",
+    ".chrome_ms_sso_profile",
+    "downloads",
+    "screenshots",
+    "allure-results",
+)
+
+ROOT_RUNTIME_FILES = (
+    "common.py",
+    "env_config.py",
+    "dms_config.py",
+    "allure_reporter.py",
+    "allure_viewer.py",
+    "gui_worker.py",
+    "run_all.py",
+)
+
+SUBMODULE_DIRS = ("pages", "report", "configurable", "workflow")
+
 
 def kill_old_processes():
     """Kill any running instances of the app or chromedriver so files aren't locked."""
-    print("[*] Checking for running instances...")
+    print("[*] Checking for running instances...", flush=True)
     for proc in ["Robo2mation_Runner.exe", "chromedriver.exe"]:
         try:
             subprocess.run(
                 ["taskkill", "/F", "/IM", proc, "/T"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=5,
             )
         except Exception:
             pass
-    time.sleep(1)
+    time.sleep(0.5)
 
 
 def _remove_readonly(func, path, excinfo):
@@ -117,6 +141,19 @@ def _verify_required_packages() -> None:
         raise SystemExit(1)
 
 
+def _stage_clean_submodules(stage_root: Path) -> list[tuple[Path, str]]:
+    """Copy submodule folders into build/_stage stripped of __pycache__, logs, and Chrome profiles."""
+    staged: list[tuple[Path, str]] = []
+    stage_root.mkdir(parents=True, exist_ok=True)
+    for name in SUBMODULE_DIRS:
+        src = ROOT / name
+        if src.is_dir():
+            dst = stage_root / name
+            shutil.copytree(src, dst, ignore=IGNORE_PATTERNS, dirs_exist_ok=True)
+            staged.append((dst, name))
+    return staged
+
+
 def build():
     _reexec_in_venv_if_needed()
     _verify_required_packages()
@@ -142,9 +179,11 @@ def build():
             except TypeError:
                 shutil.rmtree(d, onerror=_remove_readonly)
             except Exception as e:
-                print(
-                    f"[!] Warning: Could not remove {d.name} automatically ({e})."
-                )
+                print(f"[!] Warning: Could not remove {d.name} automatically ({e}).")
+
+    print("[*] Staging clean module directories (excluding caches, logs, and browser profiles)...")
+    stage_root = build_dir / "_stage"
+    staged_dirs = _stage_clean_submodules(stage_root)
 
     print("[*] Compiling Test Automation Suite into Executable...")
 
@@ -172,35 +211,40 @@ def build():
         "--hidden-import=attr",
         "--hidden-import=attrs",
         "--hidden-import=allure_viewer",
-        f"--add-data={ROOT / 'common.py'}{os.pathsep}.",
-        f"--add-data={ROOT / 'env_config.py'}{os.pathsep}.",
-        f"--add-data={ROOT / 'dms_config.py'}{os.pathsep}.",
-        f"--add-data={ROOT / 'allure_reporter.py'}{os.pathsep}.",
-        f"--add-data={ROOT / 'allure_viewer.py'}{os.pathsep}.",
+        "--hidden-import=gui_worker",
+        "--hidden-import=env_config",
+        "--hidden-import=dms_config",
+        "--hidden-import=imaplib",
+        "--hidden-import=ssl",
+        "--hidden-import=csv",
+        "--hidden-import=zipfile",
+        "--hidden-import=ast",
+        "--hidden-import=base64",
+        "--hidden-import=queue",
+        "--hidden-import=email",
+        "--hidden-import=email.header",
+        "--hidden-import=email.message",
+        "--hidden-import=email.parser",
+        "--hidden-import=email.policy",
+        "--hidden-import=email.utils",
+        "--hidden-import=email.mime",
+        "--hidden-import=email.mime.text",
+        "--hidden-import=email.mime.multipart",
+        "--exclude-module=workflow",
+        "--exclude-module=report",
+        "--exclude-module=configurable",
     ]
 
-    pages_dir = ROOT / "pages"
-    if pages_dir.exists():
-        pyinstaller_cmd.append(f"--add-data={pages_dir}{os.pathsep}pages")
+    for fname in ROOT_RUNTIME_FILES:
+        fpath = ROOT / fname
+        if fpath.is_file():
+            pyinstaller_cmd.append(f"--add-data={fpath}{os.pathsep}.")
 
-    for tc_file in ROOT.glob("tc*.py"):
+    for tc_file in sorted(ROOT.glob("tc*.py")):
         pyinstaller_cmd.append(f"--add-data={tc_file}{os.pathsep}.")
 
-    core_dir = ROOT / "core"
-    if core_dir.exists():
-        pyinstaller_cmd.append(f"--add-data={core_dir}{os.pathsep}core")
-
-    report_dir = ROOT / "report"
-    if report_dir.exists():
-        pyinstaller_cmd.append(f"--add-data={report_dir}{os.pathsep}report")
-
-    configurable_dir = ROOT / "configurable"
-    if configurable_dir.exists():
-        pyinstaller_cmd.append(f"--add-data={configurable_dir}{os.pathsep}configurable")
-
-    workflow_dir = ROOT / "workflow"
-    if workflow_dir.exists():
-        pyinstaller_cmd.append(f"--add-data={workflow_dir}{os.pathsep}workflow")
+    for staged_path, dest_name in staged_dirs:
+        pyinstaller_cmd.append(f"--add-data={staged_path}{os.pathsep}{dest_name}")
 
     assets_dir = ROOT / "assets"
     if assets_dir.exists():
@@ -215,21 +259,12 @@ def build():
     target_folder = dist_dir / "Robo2mation_Runner"
 
     print("[*] Copying runtime files into distribution folder...")
-    for script_file in (
-        list(ROOT.glob("tc*.py"))
-        + [
-            ROOT / "common.py",
-            ROOT / "env_config.py",
-            ROOT / "dms_config.py",
-            ROOT / "allure_reporter.py",
-            ROOT / "allure_viewer.py",
-        ]
-    ):
-        if script_file.exists():
+    for script_file in list(sorted(ROOT.glob("tc*.py"))) + [ROOT / f for f in ROOT_RUNTIME_FILES]:
+        if script_file.is_file():
             shutil.copy2(script_file, target_folder / script_file.name)
 
-    if pages_dir.exists():
-        shutil.copytree(pages_dir, target_folder / "pages", dirs_exist_ok=True)
+    for staged_path, dest_name in staged_dirs:
+        shutil.copytree(staged_path, target_folder / dest_name, dirs_exist_ok=True)
 
     for asset in [".env", "Robo2mation_26Q1_Sanity_Test_Case_Doc.xlsx"]:
         src = ROOT / asset if (ROOT / asset).exists() else (ROOT.parent / asset)
@@ -239,45 +274,12 @@ def build():
             except PermissionError:
                 print(f"[!] Skipped overwriting locked file: {asset}")
 
-    if core_dir.exists():
-        shutil.copytree(
-            core_dir, target_folder / "core", dirs_exist_ok=True
-        )
-
-    if report_dir.exists():
-        shutil.copytree(
-            report_dir,
-            target_folder / "report",
-            ignore=shutil.ignore_patterns("__pycache__", "logs", "*.pyc"),
-            dirs_exist_ok=True,
-        )
-
-    if configurable_dir.exists():
-        shutil.copytree(
-            configurable_dir,
-            target_folder / "configurable",
-            ignore=shutil.ignore_patterns("__pycache__", "logs", "*.pyc", ".chrome_ms_sso_profile"),
-            dirs_exist_ok=True,
-        )
-
-    if workflow_dir.exists():
-        shutil.copytree(
-            workflow_dir,
-            target_folder / "workflow",
-            ignore=shutil.ignore_patterns("__pycache__", "logs", "*.pyc"),
-            dirs_exist_ok=True,
-        )
-
     if assets_dir.exists():
-        shutil.copytree(
-            assets_dir, target_folder / "assets", dirs_exist_ok=True
-        )
+        shutil.copytree(assets_dir, target_folder / "assets", dirs_exist_ok=True)
 
     test_files_src = ROOT / "test_files"
     if test_files_src.exists():
-        shutil.copytree(
-            test_files_src, target_folder / "test_files", dirs_exist_ok=True
-        )
+        shutil.copytree(test_files_src, target_folder / "test_files", dirs_exist_ok=True)
 
     print("\n" + "=" * 60)
     print(" BUILD SUCCESSFUL!")

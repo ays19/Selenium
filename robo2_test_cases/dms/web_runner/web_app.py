@@ -1,5 +1,7 @@
+from collections import OrderedDict
 import ctypes
 import io
+import json
 import os
 import queue
 import secrets
@@ -274,33 +276,63 @@ def verify_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security))
 
 
 SUITE_ORDER = ["dms", "configurable", "report", "workflow"]
+GUI_WORKER_SCRIPT = PROJECT_ROOT / "gui_worker.py"
 
 SUITE_CONFIG = {
     "dms": {
         "label": "DMS Core",
+        "module": "DMS",
+        "sheet": "DMS",
         "dir": PROJECT_ROOT,
-        "pattern": "tc*.py",
+        "pattern": "tc[0-9]*.py",
         "runner": PROJECT_ROOT / "run_all.py",
     },
     "configurable": {
         "label": "Configurable",
+        "module": "Configurable",
+        "sheet": "Configurable",
         "dir": PROJECT_ROOT / "configurable",
-        "pattern": "con*.py",
-        "runner": None,  # Runs selected or all con*.py scripts sequentially
+        "pattern": "con[0-9]*.py",
+        "runner": PROJECT_ROOT / "configurable" / "run_all.py",
     },
     "report": {
         "label": "Report",
+        "module": "Report",
+        "sheet": "Report",
         "dir": PROJECT_ROOT / "report",
-        "pattern": "rep*.py",
+        "pattern": "rep[0-9]*.py",
         "runner": PROJECT_ROOT / "report" / "run_all.py",
     },
     "workflow": {
         "label": "Workflow",
+        "module": "Workflow",
+        "sheet": "Workflow",
         "dir": PROJECT_ROOT / "workflow",
-        "pattern": "wf*.py",
+        "pattern": "wf[0-9]*.py",
         "runner": PROJECT_ROOT / "workflow" / "run_all.py",
     },
 }
+
+
+def _find_existing_excel(env: Dict[str, str]) -> Optional[Path]:
+    raw = (env.get("EXCEL_PATH") or "").strip()
+    if raw:
+        p = Path(raw)
+        if p.is_absolute():
+            if p.is_file():
+                return p
+        else:
+            for base in (PROJECT_ROOT, PROJECT_ROOT.parent, PROJECT_ROOT.parent.parent):
+                cand = (base / p).resolve()
+                if cand.is_file():
+                    return cand
+    for fallback in (
+        PROJECT_ROOT / "Robo2mation_26Q1_Sanity_Test_Case_Doc.xlsx",
+        PROJECT_ROOT.parent / "Robo2mation_26Q1_Sanity_Test_Case_Doc.xlsx",
+    ):
+        if fallback.is_file():
+            return fallback
+    return None
 
 
 def discover_suites() -> Dict[str, dict]:
@@ -341,12 +373,19 @@ class TestJob:
     mode: str  # "tests" or "suite"
     tests: List[str]
     extra_args: List[str] = field(default_factory=list)
+    workers: int = 1
+    headless: bool = False
     status: str = "queued"  # queued | running | passed | failed | stopped
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).strftime("%H:%M:%S UTC"))
     started_ts: Optional[float] = None
     finished_ts: Optional[float] = None
     return_code: Optional[int] = None
     report_url: Optional[str] = None
+    total_tests: int = 0
+    completed_tests: int = 0
+    passed_count: int = 0
+    blocked_count: int = 0
+    failed_count: int = 0
     logs: List[str] = field(default_factory=list)
     cancel_requested: bool = False
     process: Optional[subprocess.Popen] = None
@@ -364,12 +403,19 @@ class TestJob:
             "suite": self.suite,
             "mode": self.mode,
             "tests": self.tests,
+            "workers": self.workers,
+            "headless": self.headless,
             "status": self.status,
             "created_at": self.created_at,
             "duration_sec": duration,
             "return_code": self.return_code,
             "report_url": self.report_url,
             "queue_position": queue_position,
+            "total_tests": self.total_tests,
+            "completed_tests": self.completed_tests,
+            "passed_count": self.passed_count,
+            "blocked_count": self.blocked_count,
+            "failed_count": self.failed_count,
             "log_count": len(self.logs),
         }
 
@@ -383,14 +429,26 @@ class JobManager:
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
 
-    def enqueue(self, suite: str, mode: str, tests: List[str], extra_args: List[str]) -> TestJob:
+    def enqueue(
+        self,
+        suite: str,
+        mode: str,
+        tests: List[str],
+        extra_args: List[str],
+        workers: int = 1,
+        headless: bool = False,
+    ) -> TestJob:
         job_id = uuid.uuid4().hex[:10]
+        eff_workers = 1 if USE_DOCKER_VNC else max(1, min(4, int(workers or 1)))
+        eff_headless = False if USE_DOCKER_VNC else bool(headless)
         job = TestJob(
             job_id=job_id,
             suite=suite,
             mode=mode,
             tests=tests,
             extra_args=extra_args,
+            workers=eff_workers,
+            headless=eff_headless,
         )
         with self.lock:
             self.jobs[job_id] = job
@@ -441,87 +499,84 @@ class JobManager:
             return True
         return False
 
-    def _suite_full_commands(self, suite_key: str, extra_args: List[str]) -> List[tuple]:
-        cfg = SUITE_CONFIG[suite_key]
-        suite_dir: Path = cfg["dir"]
-        runner: Optional[Path] = cfg["runner"]
-        if runner and runner.exists():
-            return [([sys.executable, "-u", str(runner), *extra_args], suite_dir)]
-        all_tests = sorted(p for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
-        return [([sys.executable, "-u", str(p), *extra_args], suite_dir) for p in all_tests]
+    def _rel_script_for(self, suite_key: str, file_name: str) -> str:
+        return file_name if suite_key == "dms" else f"{suite_key}/{file_name}"
 
     def _build_commands(self, job: TestJob) -> List[tuple]:
-        if job.suite == "all":
-            if job.mode == "suite":
-                cmds = []
-                for s_key in SUITE_ORDER:
-                    cmds.extend(self._suite_full_commands(s_key, job.extra_args))
-                return cmds
+        """Group tests by suite and spawn ONE persistent-browser batch worker per module."""
+        if not GUI_WORKER_SCRIPT.is_file():
+            raise FileNotFoundError(f"Persistent worker not found: {GUI_WORKER_SCRIPT}")
 
-            cmds = []
+        grouped: "OrderedDict[str, List[str]]" = OrderedDict()
+
+        if job.mode == "suite":
+            target_suites = SUITE_ORDER if job.suite == "all" else [job.suite]
+            for s_key in target_suites:
+                cfg = SUITE_CONFIG[s_key]
+                suite_dir: Path = cfg["dir"]
+                if not suite_dir.exists():
+                    continue
+                scripts = sorted(p.name for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
+                if scripts:
+                    grouped[s_key] = [self._rel_script_for(s_key, name) for name in scripts]
+        elif job.suite == "all":
             for item in job.tests:
                 if "/" not in item:
                     raise ValueError(f"Expected '<suite>/<test_file>', got: {item}")
                 s_key, raw_name = item.split("/", 1)
                 if s_key not in SUITE_CONFIG:
                     raise ValueError(f"Unknown suite prefix: {s_key}")
-                suite_dir: Path = SUITE_CONFIG[s_key]["dir"]
                 safe_name = Path(raw_name).name
-                test_path = suite_dir / safe_name
+                test_path = SUITE_CONFIG[s_key]["dir"] / safe_name
                 if not test_path.exists():
                     raise FileNotFoundError(f"Test script not found: {item}")
-                cmds.append(([sys.executable, "-u", str(test_path), *job.extra_args], suite_dir))
-            return cmds
+                grouped.setdefault(s_key, []).append(self._rel_script_for(s_key, safe_name))
+        else:
+            suite_dir = SUITE_CONFIG[job.suite]["dir"]
+            for test_name in job.tests:
+                safe_name = Path(test_name).name
+                test_path = suite_dir / safe_name
+                if not test_path.exists():
+                    raise FileNotFoundError(f"Test script not found: {safe_name}")
+                grouped.setdefault(job.suite, []).append(self._rel_script_for(job.suite, safe_name))
 
-        if job.mode == "suite":
-            return self._suite_full_commands(job.suite, job.extra_args)
+        job.total_tests = sum(len(v) for v in grouped.values())
+        eff_workers = 1 if USE_DOCKER_VNC else max(1, min(4, int(job.workers or 1)))
+        eff_headless = False if USE_DOCKER_VNC else bool(job.headless)
 
-        suite_dir = SUITE_CONFIG[job.suite]["dir"]
-        cmds = []
-        for test_name in job.tests:
-            safe_name = Path(test_name).name
-            test_path = suite_dir / safe_name
-            if not test_path.exists():
-                raise FileNotFoundError(f"Test script not found: {safe_name}")
-            cmds.append(([sys.executable, "-u", str(test_path), *job.extra_args], suite_dir))
+        cmds: List[tuple] = []
+        for s_key, rel_scripts in grouped.items():
+            cfg = SUITE_CONFIG[s_key]
+            cmd = [
+                sys.executable,
+                "-u",
+                str(GUI_WORKER_SCRIPT),
+                "--worker-module",
+                cfg["module"],
+                cfg["sheet"],
+                str(eff_workers),
+                "1" if eff_headless else "0",
+                *rel_scripts,
+            ]
+            cmds.append((cmd, PROJECT_ROOT, cfg["module"], len(rel_scripts)))
         return cmds
 
-    def _generate_allure_report(self, job: TestJob) -> Optional[str]:
+    def _generate_allure_report(self, job: TestJob, job_allure_dir: Path) -> Optional[str]:
         allure_bin = shutil.which("allure") or shutil.which("allure.bat") or shutil.which("allure.cmd")
         if not allure_bin:
             job.append_log("[INFO] Allure CLI not found on PATH; skipping HTML report generation.")
             return None
 
-        temp_results = Path(tempfile.gettempdir()) / f"allure_job_{job.job_id}"
-        if temp_results.exists():
-            shutil.rmtree(temp_results, ignore_errors=True)
-        temp_results.mkdir(parents=True, exist_ok=True)
-
-        candidate_dirs = [
-            PROJECT_ROOT / "allure-results",
-            PROJECT_ROOT / "configurable" / "allure-results",
-            PROJECT_ROOT / "report" / "allure-results",
-            PROJECT_ROOT / "workflow" / "allure-results",
-        ]
-        cutoff = (job.started_ts or time.time()) - 2.0
-        copied = 0
-
-        for src_dir in candidate_dirs:
-            if not src_dir.exists():
-                continue
-            for item in src_dir.iterdir():
-                if item.is_file() and item.stat().st_mtime >= cutoff:
-                    shutil.copy2(item, temp_results / item.name)
-                    copied += 1
-
+        if not job_allure_dir.is_dir():
+            return None
+        copied = sum(1 for item in job_allure_dir.iterdir() if item.is_file())
         if copied == 0:
-            shutil.rmtree(temp_results, ignore_errors=True)
             return None
 
         out_dir = REPORTS_DIR / job.job_id
         try:
             proc = subprocess.run(
-                [allure_bin, "generate", str(temp_results), "-o", str(out_dir), "--clean"],
+                [allure_bin, "generate", str(job_allure_dir), "-o", str(out_dir), "--clean"],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -532,9 +587,55 @@ class JobManager:
             job.append_log(f"[WARN] Allure generate returned {proc.returncode}: {proc.stderr.strip()}")
         except Exception as exc:
             job.append_log(f"[WARN] Allure report generation failed: {exc}")
-        finally:
-            shutil.rmtree(temp_results, ignore_errors=True)
         return None
+
+    def _handle_worker_line(self, job: TestJob, raw_line: str) -> None:
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            return
+        prefix = "__GUI_EVT__:"
+        if not line.startswith(prefix):
+            job.append_log(line)
+            return
+        try:
+            evt = json.loads(line[len(prefix):])
+        except json.JSONDecodeError:
+            job.append_log(line)
+            return
+
+        etype = evt.get("type")
+        if etype == "info":
+            job.append_log(f"   {evt.get('message', '')}")
+        elif etype == "start":
+            sc = str(evt.get("script", ""))
+            job.append_log(f"[RUN ] {sc}")
+        elif etype == "done":
+            sc = str(evt.get("script", ""))
+            st = str(evt.get("status", "fail")).lower()
+            dur = float(evt.get("duration") or 0.0)
+            actual = str(evt.get("actual") or "").strip()
+            log_tail = str(evt.get("log_tail") or "").strip()
+            job.completed_tests += 1
+            if st == "pass":
+                job.passed_count += 1
+                lbl = "PASS"
+            elif st == "blocked":
+                job.blocked_count += 1
+                lbl = "BLOCKED"
+            else:
+                job.failed_count += 1
+                lbl = "FAIL"
+            detail = f" - {actual}" if actual else ""
+            job.append_log(
+                f"[{job.completed_tests}/{job.total_tests or '?'}] {sc} -> {lbl} ({dur:.1f}s){detail}"
+            )
+            if log_tail and st != "pass":
+                for ln in log_tail.splitlines():
+                    job.append_log(f"      {ln}")
+        elif etype == "excel_saved":
+            job.append_log(
+                f"[EXCEL] {evt.get('module')}: {evt.get('count')} result(s) saved in 1 batched pass."
+            )
 
     def _worker_loop(self) -> None:
         while True:
@@ -547,14 +648,42 @@ class JobManager:
 
             job.status = "running"
             job.started_ts = time.time()
-            job.append_log(f"=== Starting Job {job.job_id} | Suite: {job.suite} | Mode: {job.mode} ===")
+            job.append_log(
+                f"=== Starting Job {job.job_id} | Suite: {job.suite} | Mode: {job.mode} "
+                f"| Workers: {job.workers} | Headless: {job.headless} ==="
+            )
+
+            job_allure_dir = Path(tempfile.gettempdir()) / f"allure_job_{job.job_id}"
+            shutil.rmtree(job_allure_dir, ignore_errors=True)
+            job_allure_dir.mkdir(parents=True, exist_ok=True)
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
             existing_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = (
                 f"{PROJECT_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(PROJECT_ROOT)
             )
+            allure_str = str(job_allure_dir)
+            for key in (
+                "ALLURE_RESULTS_DIR",
+                "DMS_ALLURE_RESULTS_DIR",
+                "REPORT_ALLURE_RESULTS_DIR",
+                "CONFIGURABLE_ALLURE_RESULTS_DIR",
+                "WORKFLOW_ALLURE_RESULTS_DIR",
+            ):
+                env[key] = allure_str
+
+            if USE_DOCKER_VNC:
+                env["DOWNLOAD_DIR"] = str(SHARED_DOWNLOADS)
+
+            if "ROBO2_SKIP_EXCEL" not in env:
+                excel_file = _find_existing_excel(env)
+                if excel_file is None:
+                    env["ROBO2_SKIP_EXCEL"] = "1"
+                    job.append_log("[INFO] Excel workbook not found on disk; running with ROBO2_SKIP_EXCEL=1.")
+                else:
+                    env["EXCEL_PATH"] = str(excel_file)
 
             overall_rc = 0
             try:
@@ -563,10 +692,13 @@ class JobManager:
                     job.append_log("[ERROR] No matching test scripts found to execute.")
                     overall_rc = 1
 
-                for idx, (cmd, cwd) in enumerate(commands, start=1):
+                for idx, (cmd, cwd, mod_label, test_cnt) in enumerate(commands, start=1):
                     if job.cancel_requested:
                         break
-                    job.append_log(f"\n[{idx}/{len(commands)}] Running: {' '.join(cmd)}")
+                    job.append_log(
+                        f"\n[{idx}/{len(commands)}] Persistent Worker Batch: {mod_label} "
+                        f"({test_cnt} test(s), workers={job.workers}, headless={job.headless})"
+                    )
 
                     popen_kwargs = dict(
                         cwd=str(cwd),
@@ -589,11 +721,11 @@ class JobManager:
 
                     assert proc.stdout is not None
                     for line in proc.stdout:
-                        job.append_log(line)
+                        self._handle_worker_line(job, line)
 
                     rc = proc.wait()
                     job.process = None
-                    job.append_log(f"[{idx}/{len(commands)}] Exit code: {rc}")
+                    job.append_log(f"[{idx}/{len(commands)}] {mod_label} batch exit code: {rc}")
                     if rc != 0:
                         overall_rc = rc
 
@@ -612,8 +744,12 @@ class JobManager:
                 else:
                     job.status = "failed"
 
-                job.report_url = self._generate_allure_report(job)
-                job.append_log(f"=== Finished Job {job.job_id} | Status: {job.status.upper()} ===")
+                job.report_url = self._generate_allure_report(job, job_allure_dir)
+                shutil.rmtree(job_allure_dir, ignore_errors=True)
+                job.append_log(
+                    f"=== Finished Job {job.job_id} | Status: {job.status.upper()} | "
+                    f"Pass: {job.passed_count} | Blocked: {job.blocked_count} | Fail: {job.failed_count} ==="
+                )
                 self.pending_queue.task_done()
 
 
@@ -629,6 +765,8 @@ class RunJobRequest(BaseModel):
     mode: str = "tests"  # "tests" or "suite"
     tests: List[str] = []
     extra_args: List[str] = []
+    workers: int = 1
+    headless: bool = False
 
 
 @app.get("/api/suites", dependencies=[Depends(verify_auth)])
@@ -644,7 +782,14 @@ def api_create_job(payload: RunJobRequest):
         raise HTTPException(status_code=400, detail="Invalid mode")
     if payload.mode == "tests" and not payload.tests:
         raise HTTPException(status_code=400, detail="Select at least one test case")
-    job = manager.enqueue(payload.suite, payload.mode, payload.tests, payload.extra_args)
+    job = manager.enqueue(
+        payload.suite,
+        payload.mode,
+        payload.tests,
+        payload.extra_args,
+        workers=payload.workers,
+        headless=payload.headless,
+    )
     positions = manager.get_queue_positions()
     return job.to_summary(queue_position=positions.get(job.job_id))
 
@@ -1007,6 +1152,9 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
           <button class="primary" onclick="runSelected()">Run Selected</button>
           <button class="success" id="runSuiteBtn" onclick="runFullSuite()">Run All Suites</button>
         </div>
+        <div class="btn-row" style="font-size:12px;color:var(--muted);">
+          __RUNNER_OPTIONS__
+        </div>
       </div>
       <div class="test-list" id="testList">Loading test suites...</div>
       <div class="card-header">
@@ -1144,10 +1292,14 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
         alert("Select at least one test case first.");
         return;
       }
+      const workersEl = document.getElementById("workersSelect");
+      const headlessEl = document.getElementById("headlessChk");
+      const workers = workersEl ? parseInt(workersEl.value || "1", 10) : 1;
+      const headless = headlessEl ? Boolean(headlessEl.checked) : false;
       const res = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ suite: currentSuite, mode, tests })
+        body: JSON.stringify({ suite: currentSuite, mode, tests, workers, headless })
       });
       if (!res.ok) {
         const err = await res.json();
@@ -1199,10 +1351,11 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
         const suiteLabel = j.suite === "all" ? "ALL" : j.suite;
         const desc = j.mode === "suite" ? `${suiteLabel} (full suite)` : `${suiteLabel} (${j.tests.length} tests)`;
         const qInfo = j.queue_position ? ` #${j.queue_position}` : "";
+        const stats = j.total_tests ? ` • ${j.passed_count}P/${j.blocked_count}B/${j.failed_count}F of ${j.total_tests}` : "";
         row.innerHTML = `
           <div>
             <strong>${desc}</strong>
-            <div style="color:var(--muted);font-size:11px;">${j.job_id} • ${j.created_at}${j.duration_sec !== null ? ` • ${j.duration_sec}s` : ""}</div>
+            <div style="color:var(--muted);font-size:11px;">${j.job_id} • ${j.created_at}${j.duration_sec !== null ? ` • ${j.duration_sec}s` : ""}${stats}</div>
           </div>
           <span class="badge ${j.status}">${j.status}${qInfo}</span>
         `;
@@ -1216,8 +1369,11 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
       if (!res.ok) return;
       const job = await res.json();
 
+      const counts = job.total_tests
+        ? ` • ${job.completed_tests}/${job.total_tests} (${job.passed_count} Pass, ${job.blocked_count} Blocked, ${job.failed_count} Fail)`
+        : "";
       document.getElementById("activeJobTitle").textContent =
-        `Job ${job.job_id} (${job.suite.toUpperCase()} • ${job.status.toUpperCase()})`;
+        `Job ${job.job_id} (${job.suite.toUpperCase()} • ${job.status.toUpperCase()}${counts})`;
 
       const stopBtn = document.getElementById("stopBtn");
       stopBtn.style.display = (job.status === "running" || job.status === "queued") ? "inline-block" : "none";
@@ -1267,6 +1423,9 @@ def _render_dashboard_html() -> str:
     if USE_DOCKER_VNC:
         title = "Live Browser Execution (Docker noVNC)"
         controls = ""
+        runner_options = (
+            '<span>Mode: <strong>Docker noVNC Persistent Session</strong> (1 Worker, Live View)</span>'
+        )
         viewer = '<iframe id="vncFrame" src="/vnc/?autoconnect=1&resize=scale&path=vnc/websockify"></iframe>'
         reload_js = 'document.getElementById("vncFrame").src = "/vnc/?autoconnect=1&resize=scale&path=vnc/websockify&t=" + Date.now();'
     else:
@@ -1282,6 +1441,17 @@ def _render_dashboard_html() -> str:
             '<option value="fast">Fast (720p)</option>'
             '</select>'
         )
+        runner_options = (
+            '<label style="display:flex;align-items:center;gap:4px;">Workers '
+            '<select id="workersSelect" title="Parallel Chrome Workers">'
+            '<option value="1" selected>1</option>'
+            '<option value="2">2</option>'
+            '<option value="3">3</option>'
+            '<option value="4">4</option>'
+            '</select></label>'
+            '<label style="display:flex;align-items:center;gap:4px;cursor:pointer;">'
+            '<input type="checkbox" id="headlessChk" /> Headless</label>'
+        )
         viewer = '<img id="vncFrame" src="/live-screen?source=auto&quality=hd" alt="Live Browser Stream" />'
         reload_js = (
             'const src = document.getElementById("streamSource")?.value || "auto";'
@@ -1293,6 +1463,7 @@ def _render_dashboard_html() -> str:
         DASHBOARD_TEMPLATE
         .replace("__LIVE_VIEW_TITLE__", title)
         .replace("__STREAM_CONTROLS__", controls)
+        .replace("__RUNNER_OPTIONS__", runner_options)
         .replace("__LIVE_VIEW_HTML__", viewer)
         .replace("__RELOAD_VNC_JS__", reload_js)
     )

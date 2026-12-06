@@ -4,9 +4,10 @@ Supports Module Selection (ALL, DMS, Core, Workflow, Reports, Configurable),
 High-DPI crystal-clear display, Live Execution Charts, and standalone PyInstaller compilation.
 """
 
-from datetime import datetime
+from collections import OrderedDict
 import importlib
 import inspect
+import json
 import math
 import os
 from pathlib import Path
@@ -93,7 +94,60 @@ def _resolve_default_excel() -> str:
 # SUBPROCESS WORKER DISPATCHER
 
 def run_as_worker():
-    """Runs a single test case file in process isolation when called with CLI args."""
+    """Handles frozen/source worker subprocess modes (`--worker-module`, `--worker-dms-chunk`, `--worker-test`)."""
+    if len(sys.argv) >= 6 and sys.argv[1] == "--worker-module":
+        module_name = sys.argv[2]
+        sheet_name = sys.argv[3]
+        workers = max(1, int(sys.argv[4]))
+        headless = sys.argv[5] == "1"
+        rel_scripts = sys.argv[6:]
+        try:
+            import gui_worker
+
+            rc = gui_worker.run_module_worker(
+                module_name=module_name,
+                sheet_name=sheet_name,
+                workers=workers,
+                headless=headless,
+                rel_scripts=rel_scripts,
+                app_dir=APP_DIR,
+                bundle_dir=BUNDLE_DIR,
+                gui_entry_script=Path(__file__).resolve(),
+            )
+            sys.exit(rc)
+        except SystemExit as se:
+            sys.exit(se.code if se.code is not None else 0)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            sys.exit(1)
+
+    if len(sys.argv) >= 5 and sys.argv[1] == "--worker-dms-chunk":
+        worker_id = int(sys.argv[2])
+        headless = sys.argv[3] == "1"
+        out_json = Path(sys.argv[4])
+        rel_scripts = sys.argv[5:]
+        try:
+            import gui_worker
+
+            rc = gui_worker.run_dms_chunk_entrypoint(
+                worker_id=worker_id,
+                headless=headless,
+                out_json_path=out_json,
+                rel_scripts=rel_scripts,
+                app_dir=APP_DIR,
+                bundle_dir=BUNDLE_DIR,
+            )
+            sys.exit(rc)
+        except SystemExit as se:
+            sys.exit(se.code if se.code is not None else 0)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            sys.exit(1)
+
     if len(sys.argv) >= 3 and sys.argv[1] == "--worker-test":
         test_module_name = sys.argv[2]
         sheet_name = sys.argv[3] if len(sys.argv) > 3 else "DMS"
@@ -630,34 +684,6 @@ MODULES = {
                 "tc139_chat_with_pdf.py",
                 "Chat With PDF (Ask Effy AI)",
             ),
-        ],
-    },
-    "Core": {
-        "sheet_name": "Core",
-        "tests": [
-            ("CORE-001", "core/authentication.py", "Authentication"),
-            ("CORE-002", "core/announcement.py", "Announcement"),
-            ("CORE-003", "core/branch_management.py", "Branch Management"),
-            ("CORE-004", "core/department_management.py", "Department Management"),
-            ("CORE-005", "core/group_management.py", "Group Management"),
-            ("CORE-006", "core/role_management.py", "Role Management"),
-            ("CORE-007", "core/user_management.py", "User Management"),
-            ("CORE-008", "core/profile_update.py", "Profile Update"),
-            ("CORE-009", "core/signature_management.py", "Signature Management"),
-            ("CORE-010", "core/sign_up_request.py", "Sign Up Request"),
-            ("CORE-011", "core/master_table_management.py", "Master Table Management"),
-            (
-                "CORE-012",
-                "core/master_table_element_management.py",
-                "Master Table Element Management",
-            ),
-            (
-                "CORE-013",
-                "core/master_table_record_management.py",
-                "Master Table Record Management",
-            ),
-            ("CORE-014", "core/test_mail.py", "Test Mail Configuration"),
-            ("CORE-ALL", "core/main.py", "Run Full Core Suite (main.py)"),
         ],
     },
     "Workflow": {
@@ -1663,6 +1689,7 @@ STATUS_TEXT = {
     "pending": "—",
     "running": "● Running",
     "pass": "✔ Pass",
+    "blocked": "⚠ Blocked",
     "fail": "✘ Fail",
     "stopped": "■ Stopped",
 }
@@ -1987,6 +2014,35 @@ class AutomationRunnerGUI(tk.Tk):
             width=7,
         ).grid(row=0, column=5, sticky=tk.W, pady=4)
 
+        # Row 1: Speed & Execution Controls (matches terminal run_all.py)
+        opts_row = ttk.Frame(bar, style="White.TFrame")
+        opts_row.grid(row=1, column=0, columnspan=6, sticky=tk.EW, pady=(6, 0))
+
+        self.headless_var = tk.BooleanVar(value=False)
+        self.headless_chk = ttk.Checkbutton(
+            opts_row,
+            text="Headless Browser (Faster)",
+            variable=self.headless_var,
+        )
+        self.headless_chk.pack(side=tk.LEFT, padx=(0, 20))
+
+        ttk.Label(
+            opts_row,
+            text="Parallel Workers:",
+            font=("Segoe UI", 9, "bold"),
+            background=self.card_bg,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.workers_var = tk.StringVar(value="1")
+        self.workers_dropdown = ttk.Combobox(
+            opts_row,
+            textvariable=self.workers_var,
+            values=("1", "2", "3", "4"),
+            state="readonly",
+            width=4,
+            font=("Segoe UI", 9),
+        )
+        self.workers_dropdown.pack(side=tk.LEFT, padx=(0, 16))
+
         bar.columnconfigure(3, weight=1)
 
     def _build_status_footer(self):
@@ -2014,7 +2070,7 @@ class AutomationRunnerGUI(tk.Tk):
 
         self.summary_lbl = ttk.Label(
             stats_box,
-            text="Total: 0  |  Passed: 0  |  Failed: 0",
+            text="Total: 0  |  Passed: 0  |  Blocked: 0  |  Failed: 0",
             font=("Segoe UI", 9, "bold"),
             foreground="#1E293B",
         )
@@ -2116,8 +2172,9 @@ class AutomationRunnerGUI(tk.Tk):
         self.tree.tag_configure("pending", foreground="#1E293B")
         self.tree.tag_configure("running", foreground=self.brand_dark)
         self.tree.tag_configure("pass", foreground="#059669")
+        self.tree.tag_configure("blocked", foreground="#D97706")
         self.tree.tag_configure("fail", foreground="#DC2626")
-        self.tree.tag_configure("stopped", foreground="#D97706")
+        self.tree.tag_configure("stopped", foreground="#64748B")
 
         # Click the checkbox column (or press Space) to tick / untick
         self.tree.bind("<Button-1>", self._on_tree_click)
@@ -2275,9 +2332,8 @@ class AutomationRunnerGUI(tk.Tk):
         )
         y_top = y + int(28 * s)
 
-        # Display names matching user's Excel table ("Admin" maps to "Core")
+        # Active optimized modules (Core omitted)
         display_rows = [
-            ("Admin", "Core"),
             ("Workflow", "Workflow"),
             ("DMS", "DMS"),
             ("Report", "Report"),
@@ -2409,9 +2465,10 @@ class AutomationRunnerGUI(tk.Tk):
 
         # Aggregate counts from current view
         passed = sum(1 for st, _ in self.results.values() if st == "pass")
+        blocked = sum(1 for st, _ in self.results.values() if st == "blocked")
         failed = sum(1 for st, _ in self.results.values() if st == "fail")
         stopped = sum(1 for st, _ in self.results.values() if st == "stopped")
-        total = passed + failed + stopped
+        total = passed + blocked + failed + stopped
 
         cx = x + width // 2
         cy = y + int(112 * s)
@@ -2438,6 +2495,7 @@ class AutomationRunnerGUI(tk.Tk):
 
         slices = [
             ("Pass", passed, "#22A6DF"),
+            ("Blocked", blocked, "#F59E0B"),
             ("Fail", failed, "#EF4444"),
             ("Stopped", stopped, "#8B5CF6"),
         ]
@@ -2590,7 +2648,8 @@ class AutomationRunnerGUI(tk.Tk):
             )
             short_id = (
                 tid.replace("DMS-", "")
-                .replace("CORE-", "C-")
+                .replace("WF-TC", "W-")
+                .replace("CON-TC", "C-")
                 .replace("REP-TC", "R-")
                 .replace("REP-", "R-")
             )
@@ -2630,7 +2689,11 @@ class AutomationRunnerGUI(tk.Tk):
         # Hollow circular data markers + duration labels
         r = int(4 * s)
         for px, py, tid, dur, status in points:
-            outline_col = "#DC2626" if status == "fail" else "#2C6B82"
+            outline_col = (
+                "#DC2626"
+                if status == "fail"
+                else ("#D97706" if status == "blocked" else "#2C6B82")
+            )
             c.create_oval(
                 px - r,
                 py - r,
@@ -2759,7 +2822,7 @@ class AutomationRunnerGUI(tk.Tk):
             if status == "running":
                 self.tree.see(script)
 
-        if status in ("pass", "fail", "stopped") and module_name:
+        if status in ("pass", "blocked", "fail", "stopped") and module_name:
             self.module_results.setdefault(module_name, {})[script] = (
                 status,
                 duration_sec,
@@ -2852,11 +2915,11 @@ class AutomationRunnerGUI(tk.Tk):
     def _set_status_text(self, text, color="#64748B"):
         self.status_lbl.configure(text=text, foreground=color)
 
-    def _set_progress(self, done, total, passed, failed):
+    def _set_progress(self, done, total, passed, failed, blocked=0):
         self.progress_bar["maximum"] = max(total, 1)
         self.progress_bar["value"] = done
         self.summary_lbl.configure(
-            text=f"Total: {total}  |  Passed: {passed}  |  Failed: {failed}"
+            text=f"Total: {total}  |  Passed: {passed}  |  Blocked: {blocked}  |  Failed: {failed}"
         )
 
     # Run / Stop
@@ -2896,6 +2959,11 @@ class AutomationRunnerGUI(tk.Tk):
             return
 
         selected_mode = self.module_var.get()
+        headless = bool(self.headless_var.get())
+        try:
+            workers = max(1, int(self.workers_var.get()))
+        except (TypeError, ValueError):
+            workers = 1
 
         self.is_running = True
         self.stop_requested = False
@@ -2908,16 +2976,18 @@ class AutomationRunnerGUI(tk.Tk):
         self.execution_history.clear()
         self._refresh_tree()
         self._refresh_charts()
-        self._set_progress(0, len(selected_tests), 0, 0)
+        self._set_progress(0, len(selected_tests), 0, 0, 0)
         self._set_status_text("Starting...")
 
         self.run_btn.configure(state=tk.DISABLED)
         self.stop_btn.configure(state=tk.NORMAL)
         self.module_dropdown.configure(state=tk.DISABLED)
+        self.headless_chk.configure(state=tk.DISABLED)
+        self.workers_dropdown.configure(state=tk.DISABLED)
 
         threading.Thread(
             target=self._run_suite_thread,
-            args=(selected_tests, excel_path, selected_mode),
+            args=(selected_tests, excel_path, selected_mode, workers, headless),
             daemon=True,
         ).start()
 
@@ -2989,224 +3059,144 @@ class AutomationRunnerGUI(tk.Tk):
                 pass
         self.destroy()
 
-    def _ensure_excel_updated(
-        self, excel_path: str, sheet_name: str, test_id: str, desc: str, status: str
+    def _run_suite_thread(
+        self, selected_tests, excel_path, selected_mode, workers: int = 1, headless: bool = False
     ):
-        """Fallback verification: ensures the test result & screenshot link are in the Excel file."""
-        try:
-            import openpyxl
-
-            wb = openpyxl.load_workbook(excel_path)
-            try:
-                if sheet_name not in wb.sheetnames:
-                    return
-                ws = wb[sheet_name]
-
-                # Locate header row & columns
-                headers = {}
-                h_row_used = 4
-                for h_row in (4, 1, 2, 3, 5):
-                    for col in range(1, ws.max_column + 1):
-                        txt = str(ws.cell(h_row, col).value or "").strip().lower()
-                        if txt:
-                            headers[col] = txt
-                    if any("status" in t or "actual" in t for t in headers.values()):
-                        h_row_used = h_row
-                        break
-                    headers.clear()
-
-                def col_of(*keywords):
-                    for kw in keywords:
-                        for col, txt in headers.items():
-                            if kw in txt:
-                                return col
-                    return None
-
-                col_actual = col_of("actual")
-                col_status = col_of("status")
-                col_evidence = col_of("remark", "evidence", "screenshot", "screen shot")
-                col_date = col_of("date")
-                col_tester = col_of("tester")
-
-                target_row = None
-                for r in range(h_row_used + 1, ws.max_row + 1):
-                    val = str(ws.cell(r, 1).value or "").strip().lower()
-                    if val == test_id.strip().lower():
-                        target_row = r
-                        break
-
-                if target_row is None:
-                    return
-
-                # Find screenshot under SCREENSHOT_DIR (if set), else screenshots/<test_id>/
-                shot_roots: list[Path] = []
-                env_shot_dir = (os.getenv("SCREENSHOT_DIR") or "").strip()
-                if env_shot_dir:
-                    raw_shot = Path(env_shot_dir)
-                    shot_roots.append(
-                        raw_shot if raw_shot.is_absolute() else (APP_DIR / raw_shot).resolve()
-                    )
-                shot_roots.extend([APP_DIR / "screenshots", BUNDLE_DIR / "screenshots"])
-
-                shot_file = None
-                for shot_root in shot_roots:
-                    tc_shot_dir = shot_root / test_id.strip()
-                    if tc_shot_dir.is_dir():
-                        pngs = sorted(
-                            tc_shot_dir.glob("*.png"), key=lambda p: p.stat().st_mtime
-                        )
-                        if pngs:
-                            fails = [p for p in pngs if "_FAIL.png" in p.name]
-                            shot_file = str((fails[-1] if fails else pngs[-1]).resolve())
-                            break
-
-                changed = False
-                status_label = "Pass" if status == "pass" else "Fail"
-
-                if col_status and not ws.cell(target_row, col_status).value:
-                    ws.cell(target_row, col_status).value = status_label
-                    changed = True
-
-                if col_actual and not ws.cell(target_row, col_actual).value:
-                    ws.cell(target_row, col_actual).value = (
-                        f"{desc} executed ({status_label})"
-                    )
-                    changed = True
-
-                if col_date and not ws.cell(target_row, col_date).value:
-                    ws.cell(target_row, col_date).value = datetime.now().strftime(
-                        "%d-%b-%Y"
-                    )
-                    changed = True
-
-                if col_tester and not ws.cell(target_row, col_tester).value:
-                    ws.cell(target_row, col_tester).value = os.getenv(
-                        "TESTER_NAME", "Automation"
-                    )
-                    changed = True
-
-                if col_evidence and shot_file and not ws.cell(target_row, col_evidence).value:
-                    cell = ws.cell(target_row, col_evidence)
-                    cell.value = os.path.basename(shot_file)
-                    cell.hyperlink = shot_file
-                    cell.style = "Hyperlink"
-                    changed = True
-
-                if changed:
-                    wb.save(excel_path)
-                    self._log(
-                        f"   [Excel Updated]: Row {target_row} in '{sheet_name}' -> {status_label}"
-                    )
-            finally:
-                wb.close()
-        except Exception as e:
-            self._log(f"   [!] Excel fallback check warning: {e}")
-
-    def _run_suite_thread(self, selected_tests, excel_path, selected_mode):
         resolved_excel = str(Path(excel_path).resolve())
         os.environ["EXCEL_PATH"] = resolved_excel
 
         total = len(selected_tests)
+        done = 0
         passed = 0
+        blocked = 0
         failed = 0
         start_time = time.time()
 
+        # Group selected tests by module in display order so each module shares 1 persistent Chrome pool + 1 Excel save
+        grouped: OrderedDict[str, tuple[str, list[tuple[str, str, str, str, str]]]] = OrderedDict()
+        for item in selected_tests:
+            _script, _tid, _desc, home_mod, sheet_name = item
+            if home_mod not in grouped:
+                grouped[home_mod] = (sheet_name, [])
+            grouped[home_mod][1].append(item)
+
         self._log("=" * 70)
         self._log(
-            f"Starting execution of {total} test(s) for Selection: {selected_mode}"
+            f"Starting {total} test(s) | Selection: {selected_mode} | "
+            f"Workers: {workers} | Headless: {headless} | Persistent Session + Batched Excel"
         )
         self._log(f"Excel Path: {resolved_excel}")
         self._log("=" * 70 + "\n")
 
         try:
-            for idx, (script_name, test_id, desc, home_mod, sheet_name) in enumerate(
-                selected_tests, start=1
-            ):
+            for home_mod, (sheet_name, mod_items) in grouped.items():
                 if self.stop_requested:
-                    self._log(
-                        f"\n[-] Execution aborted by user. {idx - 1}/{total} tests completed."
-                    )
+                    self._log(f"\n[-] Execution aborted by user. {done}/{total} tests completed.")
                     break
 
-                os.environ["SHEET_NAME"] = sheet_name
+                self._log(f"--- Module: {home_mod} ({len(mod_items)} test(s), Sheet: '{sheet_name}') ---")
+                meta_by_script = {
+                    script_name: (test_id, desc, home_mod)
+                    for script_name, test_id, desc, home_mod, _sh in mod_items
+                }
+                completed_in_mod: set[str] = set()
 
-                self._ui(
-                    self._set_status_text,
-                    f"Running [{idx}/{total}]: {test_id} ({desc})...",
-                    self.brand_dark,
+                def _on_event(evt: dict) -> None:
+                    nonlocal done, passed, blocked, failed
+                    etype = evt.get("type")
+                    if etype == "info":
+                        self._log(f"   {evt.get('message', '')}")
+                    elif etype == "excel_saved":
+                        self._log(
+                            f"   [Excel Batch Saved] {evt.get('module')}: {evt.get('count')} result(s) written in 1 pass.\n"
+                        )
+                    elif etype == "start":
+                        sc = str(evt.get("script", ""))
+                        tid, desc, _hm = meta_by_script.get(sc, (sc, sc, home_mod))
+                        self._ui(
+                            self._set_status_text,
+                            f"Running [{done + 1}/{total}]: {tid} ({desc})...",
+                            self.brand_dark,
+                        )
+                        self._ui(self._set_result, sc, "running")
+                    elif etype == "done":
+                        sc = str(evt.get("script", ""))
+                        if sc in completed_in_mod:
+                            return
+                        completed_in_mod.add(sc)
+                        tid, desc, hm = meta_by_script.get(sc, (sc, sc, home_mod))
+                        st = str(evt.get("status", "fail")).lower()
+                        dur_s = float(evt.get("duration") or 0.0)
+                        dur_txt = f"{dur_s:.1f}s"
+                        actual = str(evt.get("actual") or "").strip()
+                        log_tail = str(evt.get("log_tail") or "").strip()
+
+                        done += 1
+                        if st == "pass":
+                            passed += 1
+                            tag_lbl = "PASS"
+                        elif st == "blocked":
+                            blocked += 1
+                            tag_lbl = "BLOCKED"
+                        else:
+                            failed += 1
+                            st = "fail"
+                            tag_lbl = "FAIL"
+
+                        detail = f" - {actual}" if actual else ""
+                        self._log(f"[{done}/{total}] {tid} ({Path(sc).stem}) -> {tag_lbl} ({dur_txt}){detail}")
+                        if log_tail and st != "pass":
+                            for ln in log_tail.splitlines():
+                                self._log(f"      {ln}")
+
+                        self._ui(self._set_result, sc, st, dur_txt, dur_s, tid, hm)
+                        self._ui(self._set_progress, done, total, passed, failed, blocked)
+
+                self._execute_module_batch(
+                    module_name=home_mod,
+                    sheet_name=sheet_name,
+                    rel_scripts=[s for s, *_ in mod_items],
+                    excel_path=resolved_excel,
+                    workers=workers,
+                    headless=headless,
+                    on_event=_on_event,
                 )
-                self._ui(self._set_result, script_name, "running")
-                self._log(
-                    f"[{idx}/{total}] RUNNING: {test_id} ({script_name}) [Sheet: {sheet_name}]..."
-                )
 
-                script_file = find_script_path(script_name)
-                if not script_file:
-                    self._log(
-                        f"   -> FAIL: Script file '{script_name}' not found in bundle or directory."
-                    )
-                    failed += 1
-                    self._ui(
-                        self._set_result,
-                        script_name,
-                        "fail",
-                        "0.0s",
-                        0.0,
-                        test_id,
-                        home_mod,
-                    )
-                    self._ui(self._set_progress, idx, total, passed, failed)
-                    continue
-
-                test_start = time.time()
-                status = self._execute_test_process(
-                    script_name, script_file, sheet_name, resolved_excel
-                )
-                elapsed = time.time() - test_start
-                duration = f"{elapsed:.1f}s"
-
-                if status == "pass":
-                    passed += 1
-                    self._log(f"   -> PASS ({duration})\n")
-                elif status == "stopped":
-                    self._log(f"   -> STOPPED ({duration})\n")
-                else:
-                    failed += 1
-                    self._log(f"   -> FAIL ({duration})\n")
-
-                if status in ("pass", "fail"):
-                    self._ensure_excel_updated(
-                        resolved_excel, sheet_name, test_id, desc, status
-                    )
-
-                self._ui(
-                    self._set_result,
-                    script_name,
-                    status,
-                    duration,
-                    elapsed,
-                    test_id,
-                    home_mod,
-                )
-                self._ui(self._set_progress, idx, total, passed, failed)
+                # Mark any unfinished tests in this module as stopped (if aborted) or fail (if worker crashed)
+                for sc, (tid, _desc, hm) in meta_by_script.items():
+                    if sc not in completed_in_mod:
+                        done += 1
+                        if self.stop_requested:
+                            self._ui(self._set_result, sc, "stopped", "0.0s", 0.0, tid, hm)
+                        else:
+                            failed += 1
+                            self._log(f"[{done}/{total}] {tid} ({Path(sc).stem}) -> FAIL (worker terminated unexpectedly)")
+                            self._ui(self._set_result, sc, "fail", "0.0s", 0.0, tid, hm)
+                        self._ui(self._set_progress, done, total, passed, failed, blocked)
         finally:
             self._log("=" * 70)
             self._log(f"COMPLETED in {time.time() - start_time:.1f}s")
             self._log(
-                f"Summary: Total: {total} | Passed: {passed} | Failed: {failed}"
+                f"Summary: Total: {total} | Passed: {passed} | Blocked: {blocked} | Failed: {failed}"
             )
             self._log("=" * 70)
-            self._ui(self._finish_run, passed, failed)
+            self._ui(self._finish_run, passed, failed, blocked)
 
-    def _finish_run(self, passed, failed):
+    def _finish_run(self, passed, failed, blocked=0):
         if self.stop_requested:
             self._set_status_text(
-                f"Stopped by user. Passed: {passed}, Failed: {failed}", "#D97706"
+                f"Stopped by user. Passed: {passed}, Blocked: {blocked}, Failed: {failed}",
+                "#D97706",
             )
         elif failed:
             self._set_status_text(
-                f"Finished with failures. Passed: {passed}, Failed: {failed}",
+                f"Finished with failures. Passed: {passed}, Blocked: {blocked}, Failed: {failed}",
                 "#DC2626",
+            )
+        elif blocked:
+            self._set_status_text(
+                f"Finished! Passed: {passed}, Blocked: {blocked}, Failed: 0",
+                "#D97706",
             )
         else:
             self._set_status_text(
@@ -3216,17 +3206,22 @@ class AutomationRunnerGUI(tk.Tk):
         self.run_btn.configure(state=tk.NORMAL)
         self.stop_btn.configure(state=tk.DISABLED)
         self.module_dropdown.configure(state="readonly")
+        self.headless_chk.configure(state=tk.NORMAL)
+        self.workers_dropdown.configure(state="readonly")
         self.is_running = False
         self._refresh_charts()
 
-    def _execute_test_process(
+    def _execute_module_batch(
         self,
-        rel_script_name: str,
-        script_path: Path,
+        module_name: str,
         sheet_name: str,
+        rel_scripts: list[str],
         excel_path: str,
-    ):
-        """Runs one test file. Returns 'pass', 'fail' or 'stopped'."""
+        workers: int,
+        headless: bool,
+        on_event,
+    ) -> int:
+        """Spawn ONE persistent-browser worker process for all selected tests of `module_name`."""
         import allure_viewer
 
         allure_dir = str(allure_viewer.resolve_allure_results_dir(APP_DIR))
@@ -3236,28 +3231,31 @@ class AutomationRunnerGUI(tk.Tk):
             "PYTHONUNBUFFERED": "1",
             "SHEET_NAME": sheet_name,
             "EXCEL_PATH": excel_path,
+            "ALLURE_RESULTS_DIR": allure_dir,
             "DMS_ALLURE_RESULTS_DIR": allure_dir,
             "REPORT_ALLURE_RESULTS_DIR": allure_dir,
+            "CONFIGURABLE_ALLURE_RESULTS_DIR": allure_dir,
+            "WORKFLOW_ALLURE_RESULTS_DIR": allure_dir,
         }
 
+        worker_args = [
+            "--worker-module",
+            module_name,
+            sheet_name,
+            str(max(1, workers)),
+            "1" if headless else "0",
+            *rel_scripts,
+        ]
         if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--worker-test", rel_script_name, sheet_name]
+            cmd = [sys.executable, *worker_args]
         else:
-            cmd = [sys.executable, str(script_path)]
-            if script_path.name == "main.py":
-                cmd.append("all")
+            cmd = [sys.executable, str(Path(__file__).resolve()), *worker_args]
 
-        # Run inside script's parent folder (e.g., core/) so relative imports & .env work
-        work_dir = (
-            str(script_path.parent)
-            if script_path.parent.exists()
-            else str(APP_DIR)
-        )
-
+        event_prefix = "__GUI_EVT__:"
         try:
             proc = subprocess.Popen(
                 cmd,
-                cwd=work_dir,
+                cwd=str(APP_DIR),
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -3268,30 +3266,23 @@ class AutomationRunnerGUI(tk.Tk):
                 creationflags=NO_WINDOW,
             )
             self.current_process = proc
-
-            saw_failure = False
             if proc.stdout is not None:
-                for line in proc.stdout:
-                    clean_line = line.rstrip()
-                    if clean_line:
-                        self._log(f"   {clean_line}")
-                        if (
-                            clean_line.startswith("FAILED :")
-                            or clean_line.startswith("Something went wrong:")
-                            or clean_line.startswith("Suite crashed:")
-                            or clean_line.startswith("Run aborted:")
-                        ):
-                            saw_failure = True
-
-            proc.wait()
-            if self.stop_requested:
-                return "stopped"
-            if proc.returncode == 0 and not saw_failure:
-                return "pass"
-            return "fail"
-        except Exception as e:
-            self._log(f"   Exception during execution: {e}")
-            return "fail"
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    if line.startswith(event_prefix):
+                        try:
+                            payload = json.loads(line[len(event_prefix):])
+                            on_event(payload)
+                        except json.JSONDecodeError:
+                            self._log(f"   {line}")
+                    else:
+                        self._log(f"   {line}")
+            return proc.wait()
+        except Exception as exc:
+            self._log(f"   [!] Module worker exception ({module_name}): {exc}")
+            return 1
         finally:
             self.current_process = None
 
