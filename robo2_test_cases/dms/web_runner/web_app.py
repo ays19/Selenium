@@ -1,3 +1,5 @@
+import ctypes
+import io
 import os
 import queue
 import secrets
@@ -5,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -13,27 +16,241 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+IS_WINDOWS = os.name == "nt"
+USE_DOCKER_VNC = bool(os.environ.get("SELENIUM_REMOTE_URL", "").strip())
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-REPORTS_DIR = Path(os.environ.get("WEB_REPORTS_DIR", "/app/web_reports"))
+ASSETS_DIR = PROJECT_ROOT / "assets"
+REPORTS_DIR = Path(os.environ.get("WEB_REPORTS_DIR", str(PROJECT_ROOT / "web_reports")))
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-SHARED_DOWNLOADS = Path(os.environ.get("SELENIUM_SHARED_DOWNLOADS", "/shared/downloads"))
-SHARED_DOWNLOADS.mkdir(parents=True, exist_ok=True)
-try:
-    os.chmod(SHARED_DOWNLOADS, 0o777)
-except OSError:
-    pass
+if USE_DOCKER_VNC:
+    SHARED_DOWNLOADS = Path(os.environ.get("SELENIUM_SHARED_DOWNLOADS", "/shared/downloads"))
+    SHARED_DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(SHARED_DOWNLOADS, 0o777)
+    except OSError:
+        pass
 
 WEB_USERNAME = os.environ.get("WEB_USERNAME", "").strip()
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "").strip()
 
 security = HTTPBasic(auto_error=False)
+
+
+# ---------------------------------------------------------------------------
+# Windows DPI-aware Test Browser Capture (prevents blur & dashboard mirroring)
+# ---------------------------------------------------------------------------
+if IS_WINDOWS:
+    from ctypes import wintypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-monitor DPI aware
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    _user32 = ctypes.windll.user32
+    _gdi32 = ctypes.windll.gdi32
+    _kernel32 = ctypes.windll.kernel32
+
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetWindowDC.argtypes = [wintypes.HWND]
+    _user32.GetWindowDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    _user32.PrintWindow.restype = wintypes.BOOL
+
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    _gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.UINT,
+    ]
+    _gdi32.GetDIBits.restype = ctypes.c_int
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.DeleteDC.restype = wintypes.BOOL
+
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    def _get_process_start_ft(pid: int) -> int:
+        handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return 0
+        try:
+            c_ft = wintypes.FILETIME()
+            e_ft = wintypes.FILETIME()
+            k_ft = wintypes.FILETIME()
+            u_ft = wintypes.FILETIME()
+            if _kernel32.GetProcessTimes(
+                handle, ctypes.byref(c_ft), ctypes.byref(e_ft), ctypes.byref(k_ft), ctypes.byref(u_ft)
+            ):
+                return (c_ft.dwHighDateTime << 32) | c_ft.dwLowDateTime
+        finally:
+            _kernel32.CloseHandle(handle)
+        return 0
+
+    def _find_selenium_browser_hwnd() -> Optional[int]:
+        """Find the newest visible Chrome/Edge window that is NOT this web dashboard."""
+        candidates = []
+
+        def _cb(hwnd, _lparam):
+            if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            _user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
+
+            length = _user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            _user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value.strip()
+            if not title or "robo2mation live web runner" in title.lower():
+                return True
+
+            rect = wintypes.RECT()
+            if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w < 300 or h < 200:
+                return True
+
+            pid = wintypes.DWORD()
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            start_ft = _get_process_start_ft(pid.value)
+            candidates.append((start_ft, hwnd))
+            return True
+
+        _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+        if not candidates:
+            return None
+        # Prefer the most recently launched browser window (Selenium's Chrome instance)
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    def _capture_hwnd_image(hwnd: int):
+        """Capture a specific Windows HWND directly (works even behind other windows)."""
+        from PIL import Image
+
+        rect = wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 300 or h < 200:
+            return None
+
+        hwnd_dc = _user32.GetWindowDC(hwnd)
+        if not hwnd_dc:
+            return None
+        mem_dc = None
+        bmp = None
+        old_obj = None
+        try:
+            mem_dc = _gdi32.CreateCompatibleDC(hwnd_dc)
+            bmp = _gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+            old_obj = _gdi32.SelectObject(mem_dc, bmp)
+
+            # PW_RENDERFULLCONTENT (2) captures GPU-accelerated Chrome cleanly
+            ok = _user32.PrintWindow(hwnd, mem_dc, 2)
+            if not ok:
+                ok = _user32.PrintWindow(hwnd, mem_dc, 0)
+            if not ok:
+                return None
+
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.biWidth = w
+            bmi.biHeight = -h  # Top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0  # BI_RGB
+
+            buf = ctypes.create_string_buffer(w * h * 4)
+            lines = _gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+            if lines == 0:
+                return None
+
+            img = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
+            # Reject completely black frames and fall back to full monitor
+            if all(hi == 0 for _, hi in img.getextrema()):
+                return None
+            return img
+        finally:
+            if old_obj and mem_dc:
+                _gdi32.SelectObject(mem_dc, old_obj)
+            if bmp:
+                _gdi32.DeleteObject(bmp)
+            if mem_dc:
+                _gdi32.DeleteDC(mem_dc)
+            _user32.ReleaseDC(hwnd, hwnd_dc)
 
 
 def verify_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security)) -> None:
@@ -55,6 +272,8 @@ def verify_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security))
             headers={"WWW-Authenticate": "Basic"},
         )
 
+
+SUITE_ORDER = ["dms", "configurable", "report", "workflow"]
 
 SUITE_CONFIG = {
     "dms": {
@@ -85,19 +304,33 @@ SUITE_CONFIG = {
 
 
 def discover_suites() -> Dict[str, dict]:
-    result = {}
-    for key, cfg in SUITE_CONFIG.items():
+    per_suite = {}
+    all_tests: List[str] = []
+
+    for key in SUITE_ORDER:
+        cfg = SUITE_CONFIG[key]
         suite_dir: Path = cfg["dir"]
         tests: List[str] = []
         if suite_dir.exists():
             tests = sorted(p.name for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
         runner_path: Optional[Path] = cfg["runner"]
-        result[key] = {
+        per_suite[key] = {
             "key": key,
             "label": cfg["label"],
             "has_runner": bool(runner_path and runner_path.exists()),
             "tests": tests,
         }
+        all_tests.extend(f"{key}/{name}" for name in tests)
+
+    result = {
+        "all": {
+            "key": "all",
+            "label": "All",
+            "has_runner": True,
+            "tests": all_tests,
+        }
+    }
+    result.update(per_suite)
     return result
 
 
@@ -162,7 +395,6 @@ class JobManager:
         with self.lock:
             self.jobs[job_id] = job
             self.job_order.insert(0, job_id)
-            # Keep memory bounded to last 50 jobs
             if len(self.job_order) > 50:
                 old_id = self.job_order.pop()
                 self.jobs.pop(old_id, None)
@@ -193,7 +425,14 @@ class JobManager:
         if job.process and job.process.poll() is None:
             job.append_log("[WARN] Stop requested by user. Terminating process...")
             try:
-                os.killpg(os.getpgid(job.process.pid), signal.SIGTERM)
+                if IS_WINDOWS:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(job.process.pid)],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                else:
+                    os.killpg(os.getpgid(job.process.pid), signal.SIGTERM)
             except Exception:
                 try:
                     job.process.terminate()
@@ -202,18 +441,42 @@ class JobManager:
             return True
         return False
 
-    def _build_commands(self, job: TestJob) -> List[tuple]:
-        cfg = SUITE_CONFIG[job.suite]
+    def _suite_full_commands(self, suite_key: str, extra_args: List[str]) -> List[tuple]:
+        cfg = SUITE_CONFIG[suite_key]
         suite_dir: Path = cfg["dir"]
         runner: Optional[Path] = cfg["runner"]
+        if runner and runner.exists():
+            return [([sys.executable, "-u", str(runner), *extra_args], suite_dir)]
+        all_tests = sorted(p for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
+        return [([sys.executable, "-u", str(p), *extra_args], suite_dir) for p in all_tests]
+
+    def _build_commands(self, job: TestJob) -> List[tuple]:
+        if job.suite == "all":
+            if job.mode == "suite":
+                cmds = []
+                for s_key in SUITE_ORDER:
+                    cmds.extend(self._suite_full_commands(s_key, job.extra_args))
+                return cmds
+
+            cmds = []
+            for item in job.tests:
+                if "/" not in item:
+                    raise ValueError(f"Expected '<suite>/<test_file>', got: {item}")
+                s_key, raw_name = item.split("/", 1)
+                if s_key not in SUITE_CONFIG:
+                    raise ValueError(f"Unknown suite prefix: {s_key}")
+                suite_dir: Path = SUITE_CONFIG[s_key]["dir"]
+                safe_name = Path(raw_name).name
+                test_path = suite_dir / safe_name
+                if not test_path.exists():
+                    raise FileNotFoundError(f"Test script not found: {item}")
+                cmds.append(([sys.executable, "-u", str(test_path), *job.extra_args], suite_dir))
+            return cmds
 
         if job.mode == "suite":
-            if runner and runner.exists():
-                return [([sys.executable, "-u", str(runner), *job.extra_args], suite_dir)]
-            # Fallback for suites without run_all.py (e.g. configurable/)
-            all_tests = sorted(p for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
-            return [([sys.executable, "-u", str(p), *job.extra_args], suite_dir) for p in all_tests]
+            return self._suite_full_commands(job.suite, job.extra_args)
 
+        suite_dir = SUITE_CONFIG[job.suite]["dir"]
         cmds = []
         for test_name in job.tests:
             safe_name = Path(test_name).name
@@ -224,16 +487,16 @@ class JobManager:
         return cmds
 
     def _generate_allure_report(self, job: TestJob) -> Optional[str]:
-        if not shutil.which("allure"):
-            job.append_log("[INFO] Allure CLI not found; skipping HTML report generation.")
+        allure_bin = shutil.which("allure") or shutil.which("allure.bat") or shutil.which("allure.cmd")
+        if not allure_bin:
+            job.append_log("[INFO] Allure CLI not found on PATH; skipping HTML report generation.")
             return None
 
-        temp_results = Path(f"/tmp/allure_job_{job.job_id}")
+        temp_results = Path(tempfile.gettempdir()) / f"allure_job_{job.job_id}"
         if temp_results.exists():
             shutil.rmtree(temp_results, ignore_errors=True)
         temp_results.mkdir(parents=True, exist_ok=True)
 
-        # Collect any allure result files written during this job across all suites
         candidate_dirs = [
             PROJECT_ROOT / "allure-results",
             PROJECT_ROOT / "configurable" / "allure-results",
@@ -258,7 +521,7 @@ class JobManager:
         out_dir = REPORTS_DIR / job.job_id
         try:
             proc = subprocess.run(
-                ["allure", "generate", str(temp_results), "-o", str(out_dir), "--clean"],
+                [allure_bin, "generate", str(temp_results), "-o", str(out_dir), "--clean"],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -289,7 +552,9 @@ class JobManager:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             existing_pp = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{PROJECT_ROOT}:{existing_pp}" if existing_pp else str(PROJECT_ROOT)
+            env["PYTHONPATH"] = (
+                f"{PROJECT_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(PROJECT_ROOT)
+            )
 
             overall_rc = 0
             try:
@@ -302,17 +567,24 @@ class JobManager:
                     if job.cancel_requested:
                         break
                     job.append_log(f"\n[{idx}/{len(commands)}] Running: {' '.join(cmd)}")
-                    proc = subprocess.Popen(
-                        cmd,
+
+                    popen_kwargs = dict(
                         cwd=str(cwd),
                         env=env,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         stdin=subprocess.DEVNULL,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         bufsize=1,
-                        start_new_session=True,
                     )
+                    if IS_WINDOWS:
+                        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                    else:
+                        popen_kwargs["start_new_session"] = True
+
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
                     job.process = proc
 
                     assert proc.stdout is not None
@@ -348,6 +620,8 @@ class JobManager:
 manager = JobManager()
 app = FastAPI(title="Robo2mation Web Runner")
 app.mount("/reports", StaticFiles(directory=str(REPORTS_DIR), html=True), name="reports")
+if ASSETS_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
 
 
 class RunJobRequest(BaseModel):
@@ -364,7 +638,7 @@ def api_suites():
 
 @app.post("/api/jobs", dependencies=[Depends(verify_auth)])
 def api_create_job(payload: RunJobRequest):
-    if payload.suite not in SUITE_CONFIG:
+    if payload.suite != "all" and payload.suite not in SUITE_CONFIG:
         raise HTTPException(status_code=400, detail="Unknown suite")
     if payload.mode not in ("tests", "suite"):
         raise HTTPException(status_code=400, detail="Invalid mode")
@@ -411,15 +685,85 @@ def api_stop_job(job_id: str):
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "mode": "docker_novnc" if USE_DOCKER_VNC else "local_mjpeg"}
 
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+def _mjpeg_screen_generator(source: str = "auto", quality: str = "hd"):
+    """Streams either the active Selenium browser window (sharp, no mirror) or full monitor."""
+    import mss
+    from PIL import Image
+
+    # Quality profiles: (max_width, max_height, jpeg_quality, subsampling, interval_sec)
+    profiles = {
+        "ultra": (None, None, 94, 0, 0.25),   # Full native resolution, crisp 4:4:4 text
+        "hd": (1920, 1080, 88, 0, 0.20),      # Sharp 1080p, crisp 4:4:4 text (default)
+        "fast": (1280, 720, 74, 1, 0.20),     # Lower bandwidth
+    }
+    max_w, max_h, jpeg_q, subsampling, interval = profiles.get(quality, profiles["hd"])
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+
+    with mss.mss() as sct:
+        monitor = sct.monitors[1]
+        while True:
+            try:
+                img = None
+                if IS_WINDOWS and source == "auto":
+                    hwnd = _find_selenium_browser_hwnd()
+                    if hwnd:
+                        img = _capture_hwnd_image(hwnd)
+
+                if img is None:
+                    shot = sct.grab(monitor)
+                    img = Image.frombytes("RGB", shot.size, shot.rgb)
+
+                if max_w and max_h and (img.width > max_w or img.height > max_h):
+                    img.thumbnail((max_w, max_h), resample)
+
+                buf = io.BytesIO()
+                img.save(
+                    buf,
+                    format="JPEG",
+                    quality=jpeg_q,
+                    subsampling=subsampling,
+                    optimize=False,
+                )
+                frame = buf.getvalue()
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+                )
+            except Exception:
+                time.sleep(0.75)
+                continue
+            time.sleep(interval)
+
+
+@app.get("/live-screen", dependencies=[Depends(verify_auth)])
+def live_screen(
+    source: str = Query(default="auto", pattern="^(auto|monitor)$"),
+    quality: str = Query(default="hd", pattern="^(ultra|hd|fast)$"),
+):
+    try:
+        import mss  # noqa: F401
+        from PIL import Image  # noqa: F401
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Missing screen-stream dependency: {exc}. Run: python -m pip install mss pillow",
+        )
+    return StreamingResponse(
+        _mjpeg_screen_generator(source=source, quality=quality),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+DASHBOARD_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Robo2mation Web Runner</title>
+  <title>Robo2mation Live Web Runner</title>
+  <link rel="icon" type="image/x-icon" href="/assets/app.ico" />
   <style>
     :root {
       --bg: #0f172a;
@@ -428,9 +772,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       --text: #f1f5f9;
       --muted: #94a3b8;
       --accent: #38bdf8;
-      --green: #22c55e;
-      --red: #ef4444;
-      --amber: #f59e0b;
     }
     * { box-sizing: border-box; }
     body {
@@ -438,23 +779,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
+      overflow-x: hidden;
     }
     header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 12px 20px;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 18px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-logo {
+      height: 32px;
+      width: auto;
+      display: block;
+      border-radius: 4px;
     }
     header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
     header span { font-size: 12px; color: var(--muted); }
     .layout {
       display: grid;
-      grid-template-columns: 360px 1fr;
+      grid-template-columns: 390px 1fr;
       gap: 14px;
       padding: 14px;
-      height: calc(100vh - 54px);
+      height: calc(100vh - 56px);
     }
     @media (max-width: 1024px) {
       .layout { grid-template-columns: 1fr; height: auto; }
@@ -468,29 +823,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       overflow: hidden;
     }
     .card-header {
-      padding: 10px 14px;
+      padding: 9px 14px;
       border-bottom: 1px solid var(--border);
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
       gap: 8px;
       font-weight: 600;
       font-size: 14px;
     }
     .tabs {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       border-bottom: 1px solid var(--border);
     }
     .tab {
       background: transparent;
       color: var(--muted);
       border: none;
-      padding: 9px 4px;
+      padding: 8px 3px;
       cursor: pointer;
-      font-size: 12px;
+      font-size: 11px;
       font-weight: 600;
       border-bottom: 2px solid transparent;
+      text-align: center;
+      line-height: 1.25;
     }
     .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
     .controls {
@@ -500,18 +858,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 8px;
       border-bottom: 1px solid var(--border);
     }
-    input[type="text"] {
-      width: 100%;
-      padding: 7px 10px;
+    input[type="text"], select {
+      padding: 6px 9px;
       border-radius: 6px;
       border: 1px solid var(--border);
       background: var(--bg);
       color: var(--text);
-      font-size: 13px;
+      font-size: 12px;
     }
-    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    input[type="text"] { width: 100%; font-size: 13px; }
+    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     button {
-      padding: 7px 11px;
+      padding: 6px 10px;
       border-radius: 6px;
       border: 1px solid var(--border);
       background: #0b1220;
@@ -537,6 +895,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       padding: 4px 0;
       font-size: 12.5px;
       cursor: pointer;
+    }
+    .suite-tag {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #0f172a;
+      color: var(--accent);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
     }
     .jobs-list {
       max-height: 185px;
@@ -575,12 +944,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 14px;
       min-height: 0;
     }
-    iframe#vncFrame {
+    .live-stage {
+      flex: 1;
+      min-height: 360px;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .live-stage:fullscreen {
+      width: 100vw;
+      height: 100vh;
+      background: #000;
+    }
+    #vncFrame {
       width: 100%;
       height: 100%;
-      min-height: 360px;
       border: none;
+      object-fit: contain;
       background: #000;
+      image-rendering: -webkit-optimize-contrast;
     }
     pre#logBox {
       margin: 0;
@@ -604,7 +988,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <header>
-    <h1>Robo2mation Live Web Runner</h1>
+    <div class="brand">
+      <img src="/assets/robo2_logo_40.png" alt="Robo2mation" class="brand-logo" onerror="this.style.display='none'" />
+      <h1>Robo2mation Live Web Runner</h1>
+    </div>
     <span>Cross-OS Browser Execution • No Local Install Required</span>
   </header>
 
@@ -613,12 +1000,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="card">
       <div class="tabs" id="suiteTabs"></div>
       <div class="controls">
-        <input type="text" id="searchBox" placeholder="Filter tests (e.g. tc009, rep017, wf185)..." />
+        <input type="text" id="searchBox" placeholder="Filter tests (e.g. tc009, con001, rep017, wf185)..." />
         <div class="btn-row">
           <button onclick="selectAllVisible()">Select Visible</button>
           <button onclick="clearSelection()">Clear</button>
           <button class="primary" onclick="runSelected()">Run Selected</button>
-          <button class="success" onclick="runFullSuite()">Run Full Suite</button>
+          <button class="success" id="runSuiteBtn" onclick="runFullSuite()">Run All Suites</button>
         </div>
       </div>
       <div class="test-list" id="testList">Loading test suites...</div>
@@ -633,13 +1020,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="right-col">
       <div class="card">
         <div class="card-header">
-          <span>Live Browser Execution (noVNC)</span>
+          <span>__LIVE_VIEW_TITLE__</span>
           <div class="btn-row">
+            __STREAM_CONTROLS__
             <button onclick="reloadVnc()">Reconnect View</button>
             <button onclick="fullscreenVnc()">Fullscreen</button>
           </div>
         </div>
-        <iframe id="vncFrame" src="/vnc/?autoconnect=1&resize=scale&path=vnc/websockify"></iframe>
+        <div class="live-stage" id="liveStage">
+          __LIVE_VIEW_HTML__
+        </div>
       </div>
 
       <div class="card">
@@ -650,14 +1040,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <button id="stopBtn" class="danger" onclick="stopActiveJob()" style="display:none;">Stop Run</button>
           </div>
         </div>
-        <pre id="logBox">Select test cases on the left and click "Run Selected" or "Run Full Suite".</pre>
+        <pre id="logBox">Select test cases on the left and click "Run Selected" or "Run All Suites".</pre>
       </div>
     </div>
   </div>
 
   <script>
     let suites = {};
-    let currentSuite = "dms";
+    let currentSuite = "all";
     let selectedTests = {};
     let activeJobId = null;
     let logOffset = 0;
@@ -674,15 +1064,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function renderTabs() {
       const el = document.getElementById("suiteTabs");
       el.innerHTML = "";
-      for (const key of ["dms", "configurable", "report", "workflow"]) {
+      for (const key of ["all", "dms", "configurable", "report", "workflow"]) {
         const s = suites[key];
         if (!s) continue;
         const btn = document.createElement("button");
         btn.className = "tab" + (key === currentSuite ? " active" : "");
-        btn.textContent = `${s.label} (${s.tests.length})`;
-        btn.onclick = () => { currentSuite = key; renderTabs(); renderTestList(); };
+        btn.innerHTML = `${s.label}<br><span style="font-weight:400;opacity:0.8">(${s.tests.length})</span>`;
+        btn.onclick = () => {
+          currentSuite = key;
+          updateSuiteButtonLabel();
+          renderTabs();
+          renderTestList();
+        };
         el.appendChild(btn);
       }
+      updateSuiteButtonLabel();
+    }
+
+    function updateSuiteButtonLabel() {
+      const btn = document.getElementById("runSuiteBtn");
+      if (btn) btn.textContent = currentSuite === "all" ? "Run All Suites" : "Run Full Suite";
     }
 
     function getFilteredTests() {
@@ -707,10 +1108,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         cb.type = "checkbox";
         cb.checked = chosen.has(name);
         cb.onchange = () => cb.checked ? chosen.add(name) : chosen.delete(name);
-        const span = document.createElement("span");
-        span.textContent = name;
         label.appendChild(cb);
-        label.appendChild(span);
+
+        if (currentSuite === "all" && name.includes("/")) {
+          const [suitePrefix, fileName] = name.split("/", 2);
+          const tag = document.createElement("span");
+          tag.className = "suite-tag";
+          tag.textContent = suitePrefix;
+          const span = document.createElement("span");
+          span.textContent = fileName;
+          label.appendChild(tag);
+          label.appendChild(span);
+        } else {
+          const span = document.createElement("span");
+          span.textContent = name;
+          label.appendChild(span);
+        }
         el.appendChild(label);
       }
     }
@@ -783,7 +1196,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const row = document.createElement("div");
         row.className = "job-row" + (j.job_id === activeJobId ? " selected" : "");
         row.onclick = () => selectJob(j.job_id);
-        const desc = j.mode === "suite" ? `${j.suite} (full suite)` : `${j.suite} (${j.tests.length} tests)`;
+        const suiteLabel = j.suite === "all" ? "ALL" : j.suite;
+        const desc = j.mode === "suite" ? `${suiteLabel} (full suite)` : `${suiteLabel} (${j.tests.length} tests)`;
         const qInfo = j.queue_position ? ` #${j.queue_position}` : "";
         row.innerHTML = `
           <div>
@@ -803,7 +1217,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const job = await res.json();
 
       document.getElementById("activeJobTitle").textContent =
-        `Job ${job.job_id} (${job.suite} • ${job.status.toUpperCase()})`;
+        `Job ${job.job_id} (${job.suite.toUpperCase()} • ${job.status.toUpperCase()})`;
 
       const stopBtn = document.getElementById("stopBtn");
       stopBtn.style.display = (job.status === "running" || job.status === "queued") ? "inline-block" : "none";
@@ -825,13 +1239,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function reloadVnc() {
-      const f = document.getElementById("vncFrame");
-      f.src = "/vnc/?autoconnect=1&resize=scale&path=vnc/websockify&t=" + Date.now();
+      __RELOAD_VNC_JS__
     }
 
     function fullscreenVnc() {
-      const f = document.getElementById("vncFrame");
-      if (f.requestFullscreen) f.requestFullscreen();
+      const stage = document.getElementById("liveStage");
+      if (document.fullscreenElement) {
+        document.exitFullscreen();
+      } else if (stage && stage.requestFullscreen) {
+        stage.requestFullscreen();
+      }
     }
 
     document.getElementById("searchBox").addEventListener("input", renderTestList);
@@ -846,6 +1263,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
+def _render_dashboard_html() -> str:
+    if USE_DOCKER_VNC:
+        title = "Live Browser Execution (Docker noVNC)"
+        controls = ""
+        viewer = '<iframe id="vncFrame" src="/vnc/?autoconnect=1&resize=scale&path=vnc/websockify"></iframe>'
+        reload_js = 'document.getElementById("vncFrame").src = "/vnc/?autoconnect=1&resize=scale&path=vnc/websockify&t=" + Date.now();'
+    else:
+        title = "Live Browser Execution (Direct Screen Stream)"
+        controls = (
+            '<select id="streamSource" onchange="reloadVnc()" title="Capture Source">'
+            '<option value="auto" selected>Auto (Test Browser)</option>'
+            '<option value="monitor">Full Monitor</option>'
+            '</select>'
+            '<select id="streamQuality" onchange="reloadVnc()" title="Stream Sharpness">'
+            '<option value="hd" selected>HD Sharp</option>'
+            '<option value="ultra">Ultra (Native)</option>'
+            '<option value="fast">Fast (720p)</option>'
+            '</select>'
+        )
+        viewer = '<img id="vncFrame" src="/live-screen?source=auto&quality=hd" alt="Live Browser Stream" />'
+        reload_js = (
+            'const src = document.getElementById("streamSource")?.value || "auto";'
+            'const q = document.getElementById("streamQuality")?.value || "hd";'
+            'document.getElementById("vncFrame").src = `/live-screen?source=${src}&quality=${q}&t=${Date.now()}`;'
+        )
+
+    return (
+        DASHBOARD_TEMPLATE
+        .replace("__LIVE_VIEW_TITLE__", title)
+        .replace("__STREAM_CONTROLS__", controls)
+        .replace("__LIVE_VIEW_HTML__", viewer)
+        .replace("__RELOAD_VNC_JS__", reload_js)
+    )
+
+
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(verify_auth)])
 def index(_request: Request):
-    return DASHBOARD_HTML
+    return _render_dashboard_html()

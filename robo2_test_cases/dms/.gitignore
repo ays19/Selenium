@@ -22,7 +22,7 @@ dist/
 assets/
 core/
 allure-results/
-
+web_reports/
 
 # Temporary & Lock files
 ~$*

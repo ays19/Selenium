@@ -1,6 +1,8 @@
-# Web dashboard
+# Web dashboard & live screen streaming (no Docker / no admin mode)
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
+mss>=9.0.1
+Pillow>=10.0.0
 
 # Selenium & test suite runtime
 selenium>=4.20.0
@@ -11,4 +13,3 @@ allure-pytest>=2.13.5
 pytest>=8.0.0
 requests>=2.31.0
 openpyxl>=3.1.2
-Pillow>=10.0.0
