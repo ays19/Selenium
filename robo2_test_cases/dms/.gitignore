@@ -12,18 +12,19 @@ venv/
 .venv/
 env/
 
-# Outputs, Debug & Test Files
+# Outputs, Debug & Build Artifacts
 output/
 screenshots/
-test_files/
 logs/
+**/logs/
 build/
 dist/
-assets/
 core/
 allure-results/
 web_reports/
 allure-report/
+cloudflared.exe
+Robo2mation_V6_Automation_System_Guide.docx
 
 # Temporary & Lock files
 ~$*

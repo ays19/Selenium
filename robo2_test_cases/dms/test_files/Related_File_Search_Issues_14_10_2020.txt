@@ -1,0 +1,22 @@
+1. If we link a documents by searching to "Related File", then it makes a 3 or multiple copy of same documents in "Related File".
+2. In "Linked Files" page, if we check-marked a document without linking it, then search a new document & then clicking
+on "Link" button then prevously marked documents is not linked.
+3. In "Linked Files" page, if we check-marked a document without linking it, then search a new document & then clicking
+on "Link" button then only latest marked documents is linked.
+4. In "Linked Files" page, if we check-marked a document without linking it, then search a new document & link the new doc then if we search to previously
+marked documents without linking it & then click on link button then giving no error/confirmation message in front end.
+5. Shared Documents is not showing to Related file. Need to add.
+
+1805123514
+718601484
+
+abcdefghijklmnopqrstuvwxyabcdefghijklmnopqrstuvwxyabcdefghijklmnopqrstuvwxyabcdefghijklmnopqrstuvwxya
+
+Dear Nehad bhai,
+
+Be informed that, today we deployed below points to DCCI live server.
+
+Filter by initiator in general report
+"Initiator Name" included in 'Completed', 'Overdue', 'Inbox' & 'Query' as per clients need
+Advanced search bug fix: Advanced search will work smoothly for the documents which will be uploaded now onwards. We're working to fix the advanced search issue for the previously uploaded documents. We'll deploy it as soon as it is fixed.
+Please tell client to give hard refresh (ctrl+f5 or ctrl+shift+r) whenever they will work to general report module.
