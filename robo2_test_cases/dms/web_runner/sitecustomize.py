@@ -2,6 +2,8 @@ import os
 import sys
 
 _REMOTE_URL = os.environ.get("SELENIUM_REMOTE_URL", "").strip()
+_CHROME_BIN = os.environ.get("CHROME_BIN", "").strip()
+_CHROMEDRIVER_PATH = os.environ.get("CHROMEDRIVER_PATH", "").strip()
 
 if _REMOTE_URL:
     try:
@@ -13,12 +15,11 @@ if _REMOTE_URL:
         _OrigRemote = _wd.Remote
 
         class _RemoteLiveChrome(_OrigRemote):
-            """Drop-in replacement for webdriver.Chrome inside Docker live-view mode."""
+            """Drop-in replacement for webdriver.Chrome inside Docker Compose live-view mode."""
 
             def __init__(self, options=None, service=None, keep_alive=True, *args, **kwargs):
                 opts = options if options is not None else _ChromeOptions()
 
-                # Clear hardcoded Windows Chrome paths if present
                 try:
                     opts.binary_location = ""
                 except Exception:
@@ -42,7 +43,6 @@ if _REMOTE_URL:
                     if flag not in opts._arguments:
                         opts.add_argument(flag)
 
-                # Route browser downloads into the folder shared with the web container
                 shared_dl = os.environ.get("SELENIUM_SHARED_DOWNLOADS", "/shared/downloads")
                 exp_opts = getattr(opts, "_experimental_options", {})
                 prefs = dict(exp_opts.get("prefs", {}))
@@ -58,13 +58,11 @@ if _REMOTE_URL:
                     options=opts,
                     keep_alive=keep_alive,
                 )
-                # Allows send_keys(local_file_path) to upload files to the remote browser container
                 self.file_detector = LocalFileDetector()
 
         _wd.Chrome = _RemoteLiveChrome
         _chrome_wd.WebDriver = _RemoteLiveChrome
 
-        # Prevent webdriver-manager from failing when Chrome is only in the selenium container
         try:
             from webdriver_manager.chrome import ChromeDriverManager
 
@@ -73,4 +71,50 @@ if _REMOTE_URL:
             pass
 
     except Exception as exc:
-        sys.stderr.write(f"[web_runner/sitecustomize] Hook warning: {exc}\n")
+        sys.stderr.write(f"[web_runner/sitecustomize] Remote hook warning: {exc}\n")
+
+elif _CHROME_BIN:
+    try:
+        import selenium.webdriver as _wd
+        import selenium.webdriver.chrome.webdriver as _chrome_wd
+        from selenium.webdriver.chrome.options import Options as _ChromeOptions
+        from selenium.webdriver.chrome.service import Service as _ChromeService
+
+        _OrigChrome = _wd.Chrome
+
+        class _ContainerChrome(_OrigChrome):
+            """Linux container Chrome wrapper (Hugging Face Spaces / Render / single-container Docker)."""
+
+            def __init__(self, options=None, service=None, keep_alive=True, *args, **kwargs):
+                opts = options if options is not None else _ChromeOptions()
+
+                if os.path.exists(_CHROME_BIN):
+                    opts.binary_location = _CHROME_BIN
+
+                # Strip any Windows-only user-data-dir arguments while preserving --headless choice
+                opts._arguments = [
+                    arg
+                    for arg in getattr(opts, "_arguments", [])
+                    if not (arg.startswith("--user-data-dir=") and (":" in arg.split("=", 1)[1][:3] or "\\" in arg))
+                ]
+
+                for flag in (
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--window-size=1920,1080",
+                ):
+                    if flag not in opts._arguments:
+                        opts.add_argument(flag)
+
+                svc = service
+                if svc is None and _CHROMEDRIVER_PATH and os.path.exists(_CHROMEDRIVER_PATH):
+                    svc = _ChromeService(executable_path=_CHROMEDRIVER_PATH)
+
+                super().__init__(options=opts, service=svc, keep_alive=keep_alive, *args, **kwargs)
+
+        _wd.Chrome = _ContainerChrome
+        _chrome_wd.WebDriver = _ContainerChrome
+
+    except Exception as exc:
+        sys.stderr.write(f"[web_runner/sitecustomize] Container hook warning: {exc}\n")
