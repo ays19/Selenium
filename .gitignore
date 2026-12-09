@@ -10,3 +10,6 @@ __pycache__/
 
 # Excel files
 *.xlsx
+
+# Local tools / binaries
+cloudflared.exe
