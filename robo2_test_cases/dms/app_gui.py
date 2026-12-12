@@ -377,6 +377,33 @@ def _script_display_name(script_ref: str) -> str:
 
 
 MODULES = {
+    "Core": {
+        "sheet_name": "Core",
+        "tests": [
+            ("CORE-001", "core/authentication.py", "Authentication"),
+            ("CORE-002", "core/user_management.py", "User Management"),
+            ("CORE-003", "core/group_management.py", "Group Management"),
+            ("CORE-004", "core/role_management.py", "Role Management"),
+            ("CORE-005", "core/department_management.py", "Department Management"),
+            ("CORE-006", "core/branch_management.py", "Branch Management"),
+            ("CORE-007", "core/announcement.py", "Announcement"),
+            ("CORE-008", "core/test_mail.py", "Test Mail Configuration"),
+            ("CORE-009", "core/sign_up_request.py", "Sign Up Request"),
+            ("CORE-010", "core/signature_management.py", "Signature Management"),
+            ("CORE-011", "core/profile_update.py", "Profile Update"),
+            ("CORE-012", "core/master_table_management.py", "Master Table Management"),
+            (
+                "CORE-013",
+                "core/master_table_element_management.py",
+                "Master Table Element Management",
+            ),
+            (
+                "CORE-014",
+                "core/master_table_record_management.py",
+                "Master Table Record Management",
+            ),
+        ],
+    },
     "DMS": {
         "sheet_name": "DMS",
         "tests": [
@@ -2373,8 +2400,8 @@ class AutomationRunnerGUI(tk.Tk):
         )
         y_top = y + int(28 * s)
 
-        # Active optimized modules (Core omitted)
         display_rows = [
+            ("Core", "Core"),
             ("Workflow", "Workflow"),
             ("DMS", "DMS"),
             ("Report", "Report"),
@@ -2689,6 +2716,7 @@ class AutomationRunnerGUI(tk.Tk):
             )
             short_id = (
                 tid.replace("DMS-", "")
+                .replace("CORE-", "CR-")
                 .replace("WF-TC", "W-")
                 .replace("CON-TC", "C-")
                 .replace("REP-TC", "R-")

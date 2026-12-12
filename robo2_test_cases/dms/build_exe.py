@@ -39,7 +39,7 @@ ROOT_RUNTIME_FILES = (
     "run_all.py",
 )
 
-SUBMODULE_DIRS = ("pages", "report", "configurable", "workflow")
+SUBMODULE_DIRS = ("pages", "core", "report", "configurable", "workflow")
 
 
 def kill_old_processes():
@@ -238,6 +238,7 @@ def build():
         "--hidden-import=email.mime",
         "--hidden-import=email.mime.text",
         "--hidden-import=email.mime.multipart",
+        "--exclude-module=core",
         "--exclude-module=workflow",
         "--exclude-module=report",
         "--exclude-module=configurable",
