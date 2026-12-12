@@ -148,6 +148,31 @@ def run_as_worker():
             traceback.print_exc()
             sys.exit(1)
 
+    if len(sys.argv) >= 6 and sys.argv[1] == "--worker-sanity-pytest":
+        sanity_dir = Path(sys.argv[2])
+        headless = sys.argv[3].strip().lower() in ("1", "true", "yes", "on")
+        allure_dir = sys.argv[4]
+        excel_fallback = sys.argv[5]
+        nodeids = sys.argv[6:]
+        try:
+            from workflow import sanity_bridge
+
+            rc = sanity_bridge.run_pytest_child_entrypoint(
+                sanity_dir=sanity_dir,
+                headless=headless,
+                allure_dir=allure_dir,
+                nodeids=nodeids,
+                excel_fallback=excel_fallback,
+            )
+            sys.exit(rc)
+        except SystemExit as se:
+            sys.exit(se.code if se.code is not None else 0)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            sys.exit(1)
+
     if len(sys.argv) >= 3 and sys.argv[1] == "--worker-test":
         test_module_name = sys.argv[2]
         sheet_name = sys.argv[3] if len(sys.argv) > 3 else "DMS"
@@ -334,6 +359,22 @@ def run_as_worker():
 
 
 # MODULE DEFINITIONS
+
+def _load_sanity_workflow_entries() -> list[tuple[str, str, str]]:
+    """Discover WF-TC002..WF-TC184 from workflow/SanityTestingWorkflow without modifying its files."""
+    try:
+        from workflow import sanity_bridge
+
+        return sanity_bridge.gui_test_entries(APP_DIR, BUNDLE_DIR)
+    except Exception:
+        return []
+
+
+def _script_display_name(script_ref: str) -> str:
+    if "::" in script_ref:
+        return script_ref.split("::", 1)[1]
+    return Path(script_ref).stem
+
 
 MODULES = {
     "DMS": {
@@ -688,7 +729,7 @@ MODULES = {
     },
     "Workflow": {
         "sheet_name": "Workflow",
-        "tests": [
+        "tests": _load_sanity_workflow_entries() + [
             (
                 "WF-TC185",
                 "workflow/wf185_application_initiate_notification.py",
@@ -3144,7 +3185,7 @@ class AutomationRunnerGUI(tk.Tk):
                             tag_lbl = "FAIL"
 
                         detail = f" - {actual}" if actual else ""
-                        self._log(f"[{done}/{total}] {tid} ({Path(sc).stem}) -> {tag_lbl} ({dur_txt}){detail}")
+                        self._log(f"[{done}/{total}] {tid} ({_script_display_name(sc)}) -> {tag_lbl} ({dur_txt}){detail}")
                         if log_tail and st != "pass":
                             for ln in log_tail.splitlines():
                                 self._log(f"      {ln}")
@@ -3170,7 +3211,7 @@ class AutomationRunnerGUI(tk.Tk):
                             self._ui(self._set_result, sc, "stopped", "0.0s", 0.0, tid, hm)
                         else:
                             failed += 1
-                            self._log(f"[{done}/{total}] {tid} ({Path(sc).stem}) -> FAIL (worker terminated unexpectedly)")
+                            self._log(f"[{done}/{total}] {tid} ({_script_display_name(sc)}) -> FAIL (worker terminated unexpectedly)")
                             self._ui(self._set_result, sc, "fail", "0.0s", 0.0, tid, hm)
                         self._ui(self._set_progress, done, total, passed, failed, blocked)
         finally:

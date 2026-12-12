@@ -23,6 +23,10 @@ IGNORE_PATTERNS = shutil.ignore_patterns(
     "downloads",
     "screenshots",
     "allure-results",
+    "WorkflowVenv",
+    "results",
+    ".cph",
+    ".vscode",
 )
 
 ROOT_RUNTIME_FILES = (
@@ -95,6 +99,7 @@ REQUIRED_PACKAGES = (
     "allure_commons",
     "pluggy",
     "attrs",
+    "pytest",
 )
 
 
@@ -201,6 +206,9 @@ def build():
         "--collect-all=allure_commons",
         "--collect-all=pluggy",
         "--collect-all=attrs",
+        "--collect-all=pytest",
+        "--collect-all=_pytest",
+        "--collect-all=allure_pytest",
         "--hidden-import=allure_commons",
         "--hidden-import=allure_commons.types",
         "--hidden-import=allure_commons.lifecycle",

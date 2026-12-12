@@ -24,3 +24,4 @@ def test_maker_users_table_controls(session: c.ConfigurableSession) -> str:
 
 if __name__ == "__main__":
     c.run_configurable_test(TEST_CASE_ID, ROUTE, test_maker_users_table_controls, __doc__)
+

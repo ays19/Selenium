@@ -21,3 +21,9 @@ web_reports/
 **/.chrome_ms_sso_profile/
 .venv/
 venv/
+WorkflowVenv/
+**/WorkflowVenv/
+workflow/SanityTestingWorkflow/results/
+workflow/SanityTestingWorkflow/downloads/
+workflow/SanityTestingWorkflow/screenshots/
+workflow/SanityTestingWorkflow/.cph/

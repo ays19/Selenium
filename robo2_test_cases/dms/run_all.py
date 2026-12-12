@@ -437,6 +437,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Run Chrome in headless mode for faster execution.",
     )
     parser.add_argument(
+        "--suite",
+        choices=("dms", "workflow", "report", "configurable", "all"),
+        default="dms",
+        help="Target suite to run from terminal (default: dms; 'workflow' includes SanityTestingWorkflow; 'all' runs every suite).",
+    )
+    parser.add_argument(
         "--no-excel",
         action="store_true",
         help="Skip Excel validation and updates (useful for quick local benchmarking).",
@@ -444,8 +450,51 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _run_delegate_suite(suite_name: str, args: argparse.Namespace) -> int:
+    runner_map = {
+        "workflow": FOLDER / "workflow" / "run_all.py",
+        "report": FOLDER / "report" / "run_all.py",
+        "configurable": FOLDER / "configurable" / "run_all.py",
+    }
+    script = runner_map[suite_name]
+    cmd = [sys.executable, "-u", str(script)]
+    if args.headless:
+        cmd.append("--headless")
+    if args.no_excel:
+        cmd.append("--no-excel")
+    if args.workers > 1 and suite_name in ("workflow", "report"):
+        cmd.extend(["--workers", str(args.workers)])
+    if args.filters and args.suite != "all":
+        cmd.extend(args.filters)
+    print(f"\n{'=' * 68}\n>>> Running Suite: {suite_name.upper()} ({script.relative_to(FOLDER)})\n{'=' * 68}\n", flush=True)
+    return subprocess.call(cmd, cwd=str(script.parent))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.suite in ("workflow", "report", "configurable"):
+        return _run_delegate_suite(args.suite, args)
+
+    if args.suite == "all":
+        overall_rc = 0
+        dms_argv = []
+        if args.headless:
+            dms_argv.append("--headless")
+        if args.no_excel:
+            dms_argv.append("--no-excel")
+        if args.isolated:
+            dms_argv.append("--isolated")
+        if args.workers > 1:
+            dms_argv.extend(["--workers", str(args.workers)])
+        print(f"\n{'=' * 68}\n>>> Running Suite: DMS (run_all.py)\n{'=' * 68}\n", flush=True)
+        if main(["--suite", "dms", *dms_argv]) != 0:
+            overall_rc = 1
+        for sub_suite in ("workflow", "report", "configurable"):
+            if _run_delegate_suite(sub_suite, args) != 0:
+                overall_rc = 1
+        return overall_rc
+
     tests = find_tests(args.filters)
     if not tests:
         print("No test files found.")

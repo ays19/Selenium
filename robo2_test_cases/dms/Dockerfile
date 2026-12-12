@@ -45,9 +45,13 @@ RUN mkdir -p \
     /app/logs \
     /app/screenshots \
     /app/allure-results \
+    /app/core/logs \
     /app/report/logs \
     /app/configurable/logs \
     /app/workflow/logs \
+    /app/workflow/SanityTestingWorkflow/results \
+    /app/workflow/SanityTestingWorkflow/downloads \
+    /app/workflow/SanityTestingWorkflow/screenshots \
     && chown -R user:user /app
 
 USER user

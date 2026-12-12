@@ -275,12 +275,38 @@ def verify_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security))
         )
 
 
-SUITE_ORDER = ["dms", "configurable", "report", "workflow"]
+SUITE_ORDER = ["core", "dms", "configurable", "report", "workflow"]
 GUI_WORKER_SCRIPT = PROJECT_ROOT / "gui_worker.py"
 
+CORE_PREFERRED_ORDER = [
+    "authentication.py",
+    "user_management.py",
+    "group_management.py",
+    "role_management.py",
+    "department_management.py",
+    "branch_management.py",
+    "announcement.py",
+    "test_mail.py",
+    "sign_up_request.py",
+    "signature_management.py",
+    "profile_update.py",
+    "master_table_management.py",
+    "master_table_element_management.py",
+    "master_table_record_management.py",
+]
+CORE_EXCLUDED_FILES = {"config.py", "helpers.py", "main.py", "__init__.py"}
+
 SUITE_CONFIG = {
+    "core": {
+        "label": "Core",
+        "module": "Core",
+        "sheet": "Core",
+        "dir": PROJECT_ROOT / "core",
+        "pattern": "*.py",
+        "runner": PROJECT_ROOT / "core" / "main.py",
+    },
     "dms": {
-        "label": "DMS Core",
+        "label": "DMS",
         "module": "DMS",
         "sheet": "DMS",
         "dir": PROJECT_ROOT,
@@ -335,16 +361,62 @@ def _find_existing_excel(env: Dict[str, str]) -> Optional[Path]:
     return None
 
 
+def _discover_core_tests() -> List[str]:
+    """Return ordered runnable test scripts from `core/` (only files exposing `def run_tests`)."""
+    import ast
+
+    core_dir: Path = SUITE_CONFIG["core"]["dir"]
+    if not core_dir.is_dir():
+        return []
+    found: List[str] = []
+    for p in sorted(core_dir.glob("*.py")):
+        if not p.is_file() or p.name in CORE_EXCLUDED_FILES or "copy" in p.name.lower():
+            continue
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+            has_run_tests = any(
+                isinstance(node, ast.FunctionDef) and node.name == "run_tests"
+                for node in tree.body
+            )
+            if has_run_tests:
+                found.append(p.name)
+        except Exception:
+            continue
+
+    order_map = {name: idx for idx, name in enumerate(CORE_PREFERRED_ORDER)}
+    found.sort(key=lambda name: (order_map.get(name, 999), name))
+    return found
+
+
+def _workflow_sanity_map() -> Dict[str, object]:
+    """Return `{web_display_name: SanityTestCase}` for workflow/SanityTestingWorkflow."""
+    root_str = str(PROJECT_ROOT)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    try:
+        from workflow import sanity_bridge
+
+        return sanity_bridge.web_test_map(app_dir=PROJECT_ROOT)
+    except Exception:
+        return {}
+
+
 def discover_suites() -> Dict[str, dict]:
     per_suite = {}
     all_tests: List[str] = []
+    wf_sanity = _workflow_sanity_map()
 
     for key in SUITE_ORDER:
         cfg = SUITE_CONFIG[key]
         suite_dir: Path = cfg["dir"]
         tests: List[str] = []
-        if suite_dir.exists():
-            tests = sorted(p.name for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
+        if key == "core":
+            tests = _discover_core_tests()
+        else:
+            if key == "workflow" and wf_sanity:
+                tests.extend(wf_sanity.keys())
+            if suite_dir.exists():
+                tests.extend(sorted(p.name for p in suite_dir.glob(cfg["pattern"]) if p.is_file()))
         runner_path: Optional[Path] = cfg["runner"]
         per_suite[key] = {
             "key": key,
@@ -508,17 +580,24 @@ class JobManager:
             raise FileNotFoundError(f"Persistent worker not found: {GUI_WORKER_SCRIPT}")
 
         grouped: "OrderedDict[str, List[str]]" = OrderedDict()
+        wf_sanity = _workflow_sanity_map()
 
         if job.mode == "suite":
             target_suites = SUITE_ORDER if job.suite == "all" else [job.suite]
             for s_key in target_suites:
                 cfg = SUITE_CONFIG[s_key]
                 suite_dir: Path = cfg["dir"]
-                if not suite_dir.exists():
-                    continue
-                scripts = sorted(p.name for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
-                if scripts:
-                    grouped[s_key] = [self._rel_script_for(s_key, name) for name in scripts]
+                rel_list: List[str] = []
+                if s_key == "core":
+                    rel_list.extend(self._rel_script_for(s_key, name) for name in _discover_core_tests())
+                else:
+                    if s_key == "workflow" and wf_sanity:
+                        rel_list.extend(case.rel_id for case in wf_sanity.values())
+                    if suite_dir.exists():
+                        scripts = sorted(p.name for p in suite_dir.glob(cfg["pattern"]) if p.is_file())
+                        rel_list.extend(self._rel_script_for(s_key, name) for name in scripts)
+                if rel_list:
+                    grouped[s_key] = rel_list
         elif job.suite == "all":
             for item in job.tests:
                 if "/" not in item:
@@ -526,6 +605,9 @@ class JobManager:
                 s_key, raw_name = item.split("/", 1)
                 if s_key not in SUITE_CONFIG:
                     raise ValueError(f"Unknown suite prefix: {s_key}")
+                if s_key == "workflow" and raw_name in wf_sanity:
+                    grouped.setdefault(s_key, []).append(wf_sanity[raw_name].rel_id)
+                    continue
                 safe_name = Path(raw_name).name
                 test_path = SUITE_CONFIG[s_key]["dir"] / safe_name
                 if not test_path.exists():
@@ -534,6 +616,9 @@ class JobManager:
         else:
             suite_dir = SUITE_CONFIG[job.suite]["dir"]
             for test_name in job.tests:
+                if job.suite == "workflow" and test_name in wf_sanity:
+                    grouped.setdefault(job.suite, []).append(wf_sanity[test_name].rel_id)
+                    continue
                 safe_name = Path(test_name).name
                 test_path = suite_dir / safe_name
                 if not test_path.exists():
@@ -980,7 +1065,7 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
     }
     .tabs {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(6, minmax(0, 1fr));
       border-bottom: 1px solid var(--border);
     }
     .tab {
@@ -1145,7 +1230,7 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
     <div class="card">
       <div class="tabs" id="suiteTabs"></div>
       <div class="controls">
-        <input type="text" id="searchBox" placeholder="Filter tests (e.g. tc009, con001, rep017, wf185)..." />
+        <input type="text" id="searchBox" placeholder="Filter tests (e.g. auth, tc009, con001, rep017, wf002, wf185)..." />
         <div class="btn-row">
           <button onclick="selectAllVisible()">Select Visible</button>
           <button onclick="clearSelection()">Clear</button>
@@ -1212,7 +1297,7 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
     function renderTabs() {
       const el = document.getElementById("suiteTabs");
       el.innerHTML = "";
-      for (const key of ["all", "dms", "configurable", "report", "workflow"]) {
+      for (const key of ["all", "core", "dms", "configurable", "report", "workflow"]) {
         const s = suites[key];
         if (!s) continue;
         const btn = document.createElement("button");
@@ -1259,7 +1344,9 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
         label.appendChild(cb);
 
         if (currentSuite === "all" && name.includes("/")) {
-          const [suitePrefix, fileName] = name.split("/", 2);
+          const slashIdx = name.indexOf("/");
+          const suitePrefix = name.slice(0, slashIdx);
+          const fileName = name.slice(slashIdx + 1);
           const tag = document.createElement("span");
           tag.className = "suite-tag";
           tag.textContent = suitePrefix;

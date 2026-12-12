@@ -11,6 +11,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib
+import importlib.util
 import io
 import json
 import os
@@ -72,8 +73,9 @@ def _status_from_outcome(outcome_status: str) -> str:
 
 
 def _resolve_script(rel_script: str, app_dir: Path, bundle_dir: Path) -> Path | None:
+    file_part = rel_script.split("::", 1)[0] if "::" in rel_script else rel_script
     for base in (app_dir, bundle_dir):
-        cand = base / rel_script
+        cand = base / file_part
         if cand.is_file():
             return cand
     return None
@@ -702,8 +704,18 @@ def _run_workflow_batch(
     sys.modules["common"] = c
     sys.modules["workflow.common"] = c
     wf_runner = importlib.import_module("workflow.run_all")
+    sanity_bridge = importlib.import_module("workflow.sanity_bridge")
 
-    tc_ids = [wf_runner.extract_test_case_id(p) for _, p in pairs]
+    sanity_pairs = [(r, p) for r, p in pairs if sanity_bridge.is_sanity_ref(r)]
+    wf_pairs = [(r, p) for r, p in pairs if not sanity_bridge.is_sanity_ref(r)]
+
+    sanity_tc_map = {
+        item.rel_id: item.tc_id
+        for item in sanity_bridge.discover_sanity_tests(app_dir=app_dir, bundle_dir=bundle_dir)
+    }
+    tc_ids = [sanity_tc_map.get(r, r) for r, _ in sanity_pairs] + [
+        wf_runner.extract_test_case_id(p) for _, p in wf_pairs
+    ]
     skip_excel = _skip_excel_requested()
     if not skip_excel:
         c.validate_excel_test_ids(tc_ids)
@@ -714,6 +726,39 @@ def _run_workflow_batch(
     sessions_lock = threading.Lock()
     log_dir = wf_dir / "logs"
 
+    # Phase A: Run SanityTestingWorkflow tests (WF-TC002..WF-TC184) in one isolated pytest session
+    if sanity_pairs:
+        def _forward_sanity_evt(evt: dict) -> None:
+            etype = evt.get("type")
+            if etype == "info":
+                emit_event({"type": "info", "message": str(evt.get("message", ""))})
+            elif etype == "start":
+                emit_event({"type": "start", "script": str(evt.get("script", ""))})
+            elif etype == "done":
+                emit_event(
+                    {
+                        "type": "done",
+                        "script": str(evt.get("script", "")),
+                        "status": str(evt.get("status", "fail")),
+                        "duration": float(evt.get("duration") or 0.0),
+                        "actual": str(evt.get("actual") or "")[:240],
+                        "log_tail": str(evt.get("log_tail") or ""),
+                    }
+                )
+
+        sanity_res = sanity_bridge.run_sanity_batch(
+            [r for r, _ in sanity_pairs],
+            headless=headless,
+            allure_dir=c.ALLURE_RESULTS_DIR,
+            excel_fallback=os.environ.get("EXCEL_PATH", ""),
+            app_dir=app_dir,
+            bundle_dir=bundle_dir,
+            log_dir=log_dir,
+            on_event=_forward_sanity_evt,
+        )
+        all_outcomes.extend(sanity_bridge.to_workflow_outcomes(sanity_res.results))
+
+    # Phase B: Run Workflow runtime scripts (WF-TC185..WF-TC247)
     def _run_one(rel_script: str, file: Path, sess, dl_dir: Path):
         emit_event({"type": "start", "script": rel_script})
         buf = io.StringIO()
@@ -773,93 +818,297 @@ def _run_workflow_batch(
         )
         return sess
 
-    sys.stdout = _ThreadStdoutRouter(_REAL_STDOUT)
-    try:
-        if workers <= 1 or len(pairs) <= 1:
-            emit_event(
-                {
-                    "type": "info",
-                    "message": f"[Workflow] Persistent-browser mode (1 Chrome + CDP cache, {len(pairs)} test(s), headless={headless})",
-                }
-            )
-            sess = None
-            dl_dir, _ = _resolve_worker_download_dir(c.cfg.active_download_dir("gui_w1"))
-            for rel_script, file in pairs:
-                sess = _run_one(rel_script, file, sess, dl_dir)
-            if sess is not None:
-                sessions_to_close.append(sess)
-        else:
-            par_pairs = [(r, p) for r, p in pairs if not wf_runner.is_serial_test(p)]
-            ser_pairs = [(r, p) for r, p in pairs if wf_runner.is_serial_test(p)]
-            n_workers = min(workers, len(par_pairs)) if par_pairs else 0
-            emit_event(
-                {
-                    "type": "info",
-                    "message": (
-                        f"[Workflow] Persistent pool: {len(par_pairs)} parallel test(s) on {n_workers} worker(s) "
-                        f"+ {len(ser_pairs)} serial test(s) (headless={headless})"
-                    ),
-                }
-            )
-            reusable_serial_sess = None
-            if par_pairs:
-                work_q: queue.Queue[tuple[str, Path]] = queue.Queue()
-                for item in par_pairs:
-                    work_q.put(item)
-
-                def _worker_loop(wid: int) -> None:
-                    nonlocal reusable_serial_sess
-                    if wid > 1:
-                        time.sleep(0.35 * (wid - 1))
-                    sess = None
-                    dl_dir, _ = _resolve_worker_download_dir(c.cfg.active_download_dir(f"gui_w{wid}"))
-                    while True:
-                        try:
-                            rel_s, fpath = work_q.get_nowait()
-                        except queue.Empty:
-                            break
-                        sess = _run_one(rel_s, fpath, sess, dl_dir)
-                        work_q.task_done()
-                    if sess is not None:
-                        with sessions_lock:
-                            if ser_pairs and reusable_serial_sess is None:
-                                reusable_serial_sess = sess
-                            else:
-                                sessions_to_close.append(sess)
-
-                with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    futs = [pool.submit(_worker_loop, wid) for wid in range(1, n_workers + 1)]
-                    for f in futs:
-                        f.result()
-
-                with sessions_lock:
-                    while sessions_to_close:
-                        s = sessions_to_close.pop()
-                        try:
-                            s.driver.quit()
-                        except Exception:
-                            pass
-
-            if ser_pairs:
-                sess = reusable_serial_sess
-                dl_dir, _ = _resolve_worker_download_dir(c.cfg.active_download_dir("gui_serial"))
-                for rel_script, file in ser_pairs:
+    if wf_pairs:
+        sys.stdout = _ThreadStdoutRouter(_REAL_STDOUT)
+        try:
+            if workers <= 1 or len(wf_pairs) <= 1:
+                emit_event(
+                    {
+                        "type": "info",
+                        "message": f"[Workflow] Persistent-browser mode (1 Chrome + CDP cache, {len(wf_pairs)} test(s), headless={headless})",
+                    }
+                )
+                sess = None
+                dl_dir, _ = _resolve_worker_download_dir(c.cfg.active_download_dir("gui_w1"))
+                for rel_script, file in wf_pairs:
                     sess = _run_one(rel_script, file, sess, dl_dir)
                 if sess is not None:
                     sessions_to_close.append(sess)
-    finally:
-        sys.stdout = _REAL_STDOUT
-        for s in sessions_to_close:
-            try:
-                s.driver.quit()
-            except Exception:
-                pass
+            else:
+                par_pairs = [(r, p) for r, p in wf_pairs if not wf_runner.is_serial_test(p)]
+                ser_pairs = [(r, p) for r, p in wf_pairs if wf_runner.is_serial_test(p)]
+                n_workers = min(workers, len(par_pairs)) if par_pairs else 0
+                emit_event(
+                    {
+                        "type": "info",
+                        "message": (
+                            f"[Workflow] Persistent pool: {len(par_pairs)} parallel test(s) on {n_workers} worker(s) "
+                            f"+ {len(ser_pairs)} serial test(s) (headless={headless})"
+                        ),
+                    }
+                )
+                reusable_serial_sess = None
+                if par_pairs:
+                    work_q: queue.Queue[tuple[str, Path]] = queue.Queue()
+                    for item in par_pairs:
+                        work_q.put(item)
+
+                    def _worker_loop(wid: int) -> None:
+                        nonlocal reusable_serial_sess
+                        if wid > 1:
+                            time.sleep(0.35 * (wid - 1))
+                        sess = None
+                        dl_dir, _ = _resolve_worker_download_dir(c.cfg.active_download_dir(f"gui_w{wid}"))
+                        while True:
+                            try:
+                                rel_s, fpath = work_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            sess = _run_one(rel_s, fpath, sess, dl_dir)
+                            work_q.task_done()
+                        if sess is not None:
+                            with sessions_lock:
+                                if ser_pairs and reusable_serial_sess is None:
+                                    reusable_serial_sess = sess
+                                else:
+                                    sessions_to_close.append(sess)
+
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        futs = [pool.submit(_worker_loop, wid) for wid in range(1, n_workers + 1)]
+                        for f in futs:
+                            f.result()
+
+                    with sessions_lock:
+                        while sessions_to_close:
+                            s = sessions_to_close.pop()
+                            try:
+                                s.driver.quit()
+                            except Exception:
+                                pass
+
+                if ser_pairs:
+                    sess = reusable_serial_sess
+                    dl_dir, _ = _resolve_worker_download_dir(c.cfg.active_download_dir("gui_serial"))
+                    for rel_script, file in ser_pairs:
+                        sess = _run_one(rel_script, file, sess, dl_dir)
+                    if sess is not None:
+                        sessions_to_close.append(sess)
+        finally:
+            sys.stdout = _REAL_STDOUT
+            for s in sessions_to_close:
+                try:
+                    s.driver.quit()
+                except Exception:
+                    pass
 
     if all_outcomes and not skip_excel:
         c.write_results_batch(all_outcomes)
         emit_event({"type": "excel_saved", "module": "Workflow", "count": len(all_outcomes)})
 
     return 1 if any(o.status in ("failed", "broken") for o in all_outcomes) else 0
+
+
+# =============================================================================
+# 4B. Core Module Batch Executor (Persistent Chrome + Single Login, Zero Edits to core/)
+# =============================================================================
+
+_CORE_EXCLUDED_FILES = {"config.py", "helpers.py", "main.py", "__init__.py"}
+
+
+def _run_core_batch(
+    pairs: list[tuple[str, Path]],
+    headless: bool,
+    app_dir: Path,
+    bundle_dir: Path,
+) -> int:
+    core_dir = app_dir / "core" if (app_dir / "core").is_dir() else (bundle_dir / "core")
+    if not core_dir.is_dir():
+        emit_event({"type": "info", "message": f"[Core] Directory not found: {core_dir}"})
+        return 1
+
+    prev_cwd = os.getcwd()
+    prev_sys_path = list(sys.path)
+    log_dir = core_dir / "logs"
+
+    # Optional Allure 2 reporting into the active job's allure-results dir
+    allure_reporter_cls = None
+    allure_dir = None
+    try:
+        ar_mod = importlib.import_module("allure_reporter")
+        allure_reporter_cls = getattr(ar_mod, "AllureReporter", None)
+        raw_allure = os.environ.get("ALLURE_RESULTS_DIR", "").strip()
+        allure_dir = Path(raw_allure) if raw_allure else (app_dir / "allure-results")
+    except Exception:
+        allure_reporter_cls = None
+
+    # Clear colliding module names so core's own config/helpers/authentication resolve cleanly
+    for mod_name in ("config", "helpers", "authentication"):
+        sys.modules.pop(mod_name, None)
+
+    _prioritize_paths(core_dir)
+    os.chdir(str(core_dir))
+
+    # Load core/.env (filling in any core-specific keys not already in os.environ)
+    try:
+        from dotenv import load_dotenv
+
+        core_env = core_dir / ".env"
+        if core_env.is_file():
+            load_dotenv(core_env, override=False)
+    except Exception:
+        pass
+
+    # Safe fallbacks for containerized runs where core/.env is not present
+    if not os.environ.get("APP_USERNAME") and os.environ.get("ADMIN_USERNAME"):
+        os.environ["APP_USERNAME"] = os.environ["ADMIN_USERNAME"]
+    if not os.environ.get("APP_PASSWORD") and os.environ.get("ADMIN_PASSWORD"):
+        os.environ["APP_PASSWORD"] = os.environ["ADMIN_PASSWORD"]
+    os.environ.setdefault("AUTHENTICATION", "/")
+
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    core_cfg = importlib.import_module("config")
+    core_auth = importlib.import_module("authentication")
+
+    emit_event(
+        {
+            "type": "info",
+            "message": f"[Core] Persistent-browser mode (1 Chrome, {len(pairs)} module(s), headless={headless})",
+        }
+    )
+
+    driver = None
+    wait = None
+    any_failed = False
+
+    def _start_core_driver():
+        opts = Options()
+        if headless and not os.environ.get("SELENIUM_REMOTE_URL", "").strip():
+            opts.add_argument("--headless=new")
+            opts.add_argument("--window-size=1920,1080")
+        opts.add_argument("--disable-notifications")
+        drv = webdriver.Chrome(options=opts)
+        try:
+            if not headless:
+                drv.maximize_window()
+        except Exception:
+            pass
+        wt = WebDriverWait(drv, timeout=10)
+        return drv, wt
+
+    def _ensure_driver():
+        nonlocal driver, wait
+        if driver is not None:
+            try:
+                _ = driver.window_handles
+                return driver, wait
+            except Exception:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                driver = None
+                wait = None
+        driver, wait = _start_core_driver()
+        driver.get(core_cfg.url("AUTHENTICATION"))
+        if not core_auth.is_logged_in(driver=driver, wait=wait, username=core_cfg.USERNAME):
+            core_auth.login(
+                driver=driver,
+                wait=wait,
+                username=core_cfg.USERNAME,
+                password=core_cfg.PASSWORD,
+            )
+        return driver, wait
+
+    try:
+        for rel_script, file in pairs:
+            emit_event({"type": "start", "script": rel_script})
+            buf = io.StringIO()
+            t0 = time.monotonic()
+            gui_status = "fail"
+            actual = ""
+
+            try:
+                drv, wt = _ensure_driver()
+                mod_name = file.stem
+                sys.modules.pop(mod_name, None)
+                spec = importlib.util.spec_from_file_location(mod_name, str(file))
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Could not load spec for {file}")
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    spec.loader.exec_module(mod)
+                    if not hasattr(mod, "run_tests") or not callable(mod.run_tests):
+                        raise RuntimeError(f"{file.name} has no callable run_tests(driver, wait)")
+                    res = mod.run_tests(drv, wt)
+                if isinstance(res, (list, tuple)):
+                    passed_cnt = sum(1 for r in res if bool(r))
+                    total_cnt = len(res)
+                    gui_status = "pass" if (total_cnt > 0 and passed_cnt == total_cnt) else "fail"
+                    actual = f"{passed_cnt}/{total_cnt} core check(s) passed"
+                else:
+                    gui_status = "pass" if bool(res) else "fail"
+                    actual = "Passed" if gui_status == "pass" else "Failed"
+            except Exception as exc:
+                buf.write(f"\n[Core Runner Error] {file.name}: {exc}\n{traceback.format_exc()}\n")
+                gui_status = "fail"
+                actual = f"{type(exc).__name__}: {exc}"
+                try:
+                    if driver is not None:
+                        driver.quit()
+                except Exception:
+                    pass
+                driver = None
+                wait = None
+
+            elapsed = time.monotonic() - t0
+            output_txt = buf.getvalue()
+            if gui_status != "pass":
+                any_failed = True
+            _save_or_clean_log(log_dir, file.stem, gui_status, output_txt)
+
+            # Write Allure 2 result for Web Runner / Allure viewer parity
+            if allure_reporter_cls is not None and allure_dir is not None:
+                try:
+                    rep = allure_reporter_cls(allure_dir)
+                    rep.start_test(
+                        test_case_id=f"CORE-{file.stem.upper()}",
+                        title=f"Core - {file.stem.replace('_', ' ').title()}",
+                        suite="Core",
+                        feature="Core",
+                    )
+                    if output_txt.strip():
+                        rep.attach_text("Console Output", output_txt)
+                    rep.finish_test(
+                        status="passed" if gui_status == "pass" else "failed",
+                        message=actual,
+                    )
+                except Exception:
+                    pass
+
+            emit_event(
+                {
+                    "type": "done",
+                    "script": rel_script,
+                    "status": gui_status,
+                    "duration": round(elapsed, 2),
+                    "actual": actual[:240],
+                    "log_tail": "" if gui_status == "pass" else _tail_lines(output_txt, 8),
+                }
+            )
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        os.chdir(prev_cwd)
+        sys.path[:] = prev_sys_path
+
+    return 1 if any_failed else 0
 
 
 # =============================================================================
@@ -898,6 +1147,8 @@ def run_module_worker(
         return 1
 
     key = module_name.strip().lower()
+    if key == "core":
+        return _run_core_batch(pairs, headless, app_dir, bundle_dir)
     if key == "dms":
         return _run_dms_batch(pairs, workers, headless, app_dir, bundle_dir, gui_entry_script)
     if key == "report":
@@ -946,7 +1197,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             bundle_dir=bundle_dir,
         )
     print(
-        "Usage: python gui_worker.py --worker-module <DMS|Report|Configurable|Workflow> "
+        "Usage: python gui_worker.py --worker-module <Core|DMS|Report|Configurable|Workflow> "
         "<Sheet> <Workers> <Headless 0|1> <script1> [script2 ...]",
         file=sys.stderr,
     )

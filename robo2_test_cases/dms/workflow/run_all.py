@@ -1,13 +1,20 @@
 """
-Fast in-process persistent-browser runner for the Workflow test suite (no pytest required).
+Fast in-process persistent-browser runner for the unified Workflow test suite.
 
-    python run_all.py                         run every wfXXX_*.py reusing 1 Chrome + CDP cookie cache
-    python run_all.py wf193 wf197 wf205       run only files whose name starts with these prefixes
-    python run_all.py --workers 3 --headless  run safe tests in parallel (3 persistent workers) + serial mutators
+Covers both:
+- SanityTestingWorkflow (WF-TC002 .. WF-TC184, pytest single-session runner)
+- Workflow runtime suite (WF-TC185 .. WF-TC247, persistent Chrome + CDP cookie cache)
+
+    python run_all.py                         run ALL workflow tests (WF-TC002..WF-TC247)
+    python run_all.py wf002 wf195             run matching tests across both suites
+    python run_all.py WF-TC002:WF-TC005       run a SanityTestingWorkflow TC range
+    python run_all.py --sanity-only           run only SanityTestingWorkflow (WF-TC002..WF-TC184)
+    python run_all.py --skip-sanity           run only wf185..wf247 scripts
+    python run_all.py --workers 3 --headless  parallel persistent workers for wf185..wf247 + headless sanity
     python run_all.py --clean-allure          clear stale allure-results before executing
-    python run_all.py --no-excel              skip Excel read/write (fastest for dev loops)
-    python run_all.py --fresh-browser         launch a clean Chrome per test (in-process)
-    python run_all.py --subprocess            legacy isolated-subprocess mode
+    python run_all.py --no-excel              skip main Excel read/write (fastest for dev loops)
+    python run_all.py --fresh-browser         launch a clean Chrome per wf185..wf247 test
+    python run_all.py --subprocess            legacy isolated-subprocess mode for wf185..wf247
 
 Output of failed, blocked, or timed-out tests is saved in logs/<test file>.log
 and Allure 2 results are written to ../allure-results/ (or WORKFLOW_ALLURE_RESULTS_DIR).
@@ -88,11 +95,29 @@ class _ThreadLocalStdout:
 
 
 def find_tests(filters: list[str]) -> list[Path]:
-    """Return sorted wfXXX_*.py test scripts, optionally filtered by filename prefix."""
+    """Return sorted wfXXX_*.py test scripts, optionally filtered by filename prefix or WF-TC ID."""
     files = sorted(FOLDER.glob("wf[0-9]*.py"))
     if filters:
-        files = [f for f in files if any(f.name.startswith(text) for text in filters)]
+        norm_filters: list[str] = []
+        for raw in filters:
+            low = raw.strip().lower()
+            if not low:
+                continue
+            norm_filters.append(low)
+            if low.startswith("wf-tc"):
+                norm_filters.append("wf" + low[5:])
+        files = [
+            f for f in files
+            if any(f.name.lower().startswith(text) for text in norm_filters)
+        ]
     return files
+
+
+def find_sanity_tests(filters: list[str]):
+    """Return matching SanityTestingWorkflow tests (WF-TC002..WF-TC184), or [] if unavailable."""
+    from workflow import sanity_bridge
+
+    return sanity_bridge.filter_sanity_tests(filters)
 
 
 def extract_test_case_id(file: Path) -> str:
@@ -293,33 +318,49 @@ def run_one_subprocess(file: Path, extra_env: dict[str, str] | None = None) -> t
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Robo2mation Workflow Selenium tests.")
-    parser.add_argument("filters", nargs="*", help="Optional filename prefixes (e.g., wf193 wf197).")
+    parser.add_argument(
+        "filters",
+        nargs="*",
+        help="Optional prefixes, TC IDs, or ranges (e.g., wf002 WF-TC002:WF-TC005 wf193 wf197).",
+    )
     parser.add_argument(
         "--workers",
         type=int,
         default=1,
-        help="Persistent parallel browser workers for independent tests (default: 1).",
+        help="Persistent parallel browser workers for independent wf185..wf247 tests (default: 1).",
     )
     parser.add_argument("--headless", action="store_true", help="Run Chrome in headless mode.")
     parser.add_argument("--clean-allure", action="store_true", help="Clear allure-results before run.")
-    parser.add_argument("--no-excel", action="store_true", help="Skip Excel validation & saving.")
+    parser.add_argument("--no-excel", action="store_true", help="Skip main Excel validation & saving.")
+    parser.add_argument(
+        "--sanity-only",
+        action="store_true",
+        help="Run only SanityTestingWorkflow tests (WF-TC002..WF-TC184).",
+    )
+    parser.add_argument(
+        "--skip-sanity",
+        action="store_true",
+        help="Skip SanityTestingWorkflow tests and run only wf185..wf247 scripts.",
+    )
     parser.add_argument(
         "--fresh-browser",
         action="store_true",
-        help="Launch a new Chrome window per test (still in-process with batched Excel).",
+        help="Launch a new Chrome window per wf185..wf247 test (still in-process with batched Excel).",
     )
     parser.add_argument(
         "--subprocess",
         action="store_true",
-        help="Run each test in its own isolated Python subprocess (legacy mode).",
+        help="Run each wf185..wf247 test in its own isolated Python subprocess (legacy mode).",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
-    tests = find_tests(args.filters)
-    if not tests:
+    sanity_tests = [] if args.skip_sanity else find_sanity_tests(args.filters)
+    tests = [] if args.sanity_only else find_tests(args.filters)
+    total_count = len(sanity_tests) + len(tests)
+    if total_count == 0:
         print("No test files found.")
         return 1
 
@@ -336,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["WORKFLOW_EMAIL_TIMEOUT"] = "120"
 
     import common as c  # noqa: E402
+    from workflow import sanity_bridge  # noqa: E402
 
     allure_dir = c.ALLURE_RESULTS_DIR
     if args.clean_allure:
@@ -349,102 +391,194 @@ def main(argv: list[str] | None = None) -> int:
         else ("in-process/fresh-browser" if args.fresh_browser else "in-process/persistent-browser")
     )
     print(
-        f"Running {len(tests)} test(s) (mode={mode_label}, workers={workers}, "
-        f"headless={c.is_headless()}, excel={not args.no_excel}). "
+        f"Running {total_count} workflow test(s) "
+        f"(sanity={len(sanity_tests)}, runtime={len(tests)}, mode={mode_label}, "
+        f"workers={workers}, headless={c.is_headless()}, excel={not args.no_excel}). "
         f"Failure logs: {LOG_DIR}\n"
     )
 
-    results_by_name: dict[str, tuple[str, float]] = {}
+    if not args.no_excel and (sanity_tests or (tests and not args.subprocess)):
+        all_tc_ids = [t.tc_id for t in sanity_tests] + [extract_test_case_id(f) for f in tests]
+        c.validate_excel_test_ids(all_tc_ids)
+
+    ordered_results: list[tuple[str, str]] = []
     outcomes: list[c.TestOutcome] = []
+    global_completed = 0
 
-    if args.subprocess:
-        extra_env = {"WORKFLOW_HEADLESS": "true"} if args.headless else {}
-        if workers == 1:
-            for idx, file in enumerate(tests, start=1):
-                print(f"[{idx}/{len(tests)}] {file.stem} ... ", end="", flush=True)
-                status, secs = run_one_subprocess(file, extra_env=extra_env)
-                print(f"{status} ({secs:.1f}s)")
-                results_by_name[file.stem] = (status, secs)
-        else:
-            par_tests = [t for t in tests if not is_serial_test(t)]
-            ser_tests = [t for t in tests if is_serial_test(t)]
-            completed = 0
-            if par_tests:
-                with ThreadPoolExecutor(max_workers=min(workers, len(par_tests))) as pool:
-                    fmap = {pool.submit(run_one_subprocess, f, extra_env): f for f in par_tests}
-                    for fut in as_completed(fmap):
-                        f = fmap[fut]
-                        status, secs = fut.result()
-                        completed += 1
-                        print(f"[{completed}/{len(tests)}] {f.stem} ... {status} ({secs:.1f}s)", flush=True)
-                        results_by_name[f.stem] = (status, secs)
-            for f in ser_tests:
-                completed += 1
-                print(f"[{completed}/{len(tests)}] {f.stem} ... ", end="", flush=True)
-                status, secs = run_one_subprocess(f, extra_env=extra_env)
-                print(f"{status} ({secs:.1f}s)")
-                results_by_name[f.stem] = (status, secs)
-    else:
+    # Phase A: SanityTestingWorkflow (WF-TC002..WF-TC184) via isolated pytest single-session
+    if sanity_tests:
+        sanity_meta = {t.rel_id: t for t in sanity_tests}
+
+        def _on_sanity_event(evt: dict) -> None:
+            nonlocal global_completed
+            etype = evt.get("type")
+            if etype == "info":
+                print(f"{evt.get('message', '')}", flush=True)
+            elif etype == "done":
+                global_completed += 1
+                sc = str(evt.get("script") or "")
+                meta = sanity_meta.get(sc)
+                label_name = (
+                    f"{sanity_bridge._wf_short_prefix(meta.tc_id)}_{meta.func_name}"
+                    if meta
+                    else sc
+                )
+                st = str(evt.get("status") or "fail").lower()
+                status_txt = "PASS" if st == "pass" else ("BLOCKED" if st == "blocked" else "FAIL")
+                secs = float(evt.get("duration") or 0.0)
+                print(f"[{global_completed}/{total_count}] {label_name} ... {status_txt} ({secs:.1f}s)", flush=True)
+
+        excel_fb = ""
         if not args.no_excel:
-            tc_ids = [extract_test_case_id(f) for f in tests]
-            c.validate_excel_test_ids(tc_ids)
+            try:
+                excel_fb = c._config_active_excel_and_sheet()[0]
+            except Exception:
+                excel_fb = ""
 
-        real_stdout = sys.stdout
-        sys.stdout = _ThreadLocalStdout(real_stdout)
-        completed = 0
-        completed_lock = threading.Lock()
-        sessions_to_close: list[c.WorkflowSession] = []
-        sessions_lock = threading.Lock()
+        sanity_res = sanity_bridge.run_sanity_batch(
+            [t.rel_id for t in sanity_tests],
+            headless=c.is_headless(),
+            allure_dir=allure_dir,
+            excel_fallback=excel_fb,
+            log_dir=LOG_DIR,
+            on_event=_on_sanity_event,
+        )
+        for rec in sanity_res.results:
+            st = rec["status"]
+            status_txt = "PASS" if st == "pass" else ("BLOCKED" if st == "blocked" else "FAIL")
+            label_name = f"{sanity_bridge._wf_short_prefix(rec['tc_id'])}_{rec['func_name']}"
+            ordered_results.append((label_name, status_txt))
+        outcomes.extend(sanity_bridge.to_workflow_outcomes(sanity_res.results))
 
-        def _log_line(msg: str) -> None:
-            with _PRINT_LOCK:
-                real_stdout.write(msg + "\n")
-                real_stdout.flush()
-
-        try:
+    # Phase B: Workflow Runtime Suite (WF-TC185..WF-TC247)
+    results_by_name: dict[str, tuple[str, float]] = {}
+    if tests:
+        if args.subprocess:
+            extra_env = {"WORKFLOW_HEADLESS": "true"} if args.headless else {}
             if workers == 1:
-                worker_session = None
-                dl_dir = c.cfg.active_download_dir("worker_1")
-                for idx, file in enumerate(tests, start=1):
-                    status, secs, outcome, worker_session = _run_in_process_one(
-                        file,
-                        worker_session,
-                        dl_dir,
-                        fresh_browser=args.fresh_browser,
-                        no_excel=args.no_excel,
-                    )
+                for file in tests:
+                    global_completed += 1
+                    print(f"[{global_completed}/{total_count}] {file.stem} ... ", end="", flush=True)
+                    status, secs = run_one_subprocess(file, extra_env=extra_env)
+                    print(f"{status} ({secs:.1f}s)")
                     results_by_name[file.stem] = (status, secs)
-                    if outcome is not None:
-                        outcomes.append(outcome)
-                    _log_line(f"[{idx}/{len(tests)}] {file.stem} ... {status} ({secs:.1f}s)")
-                if worker_session is not None:
-                    sessions_to_close.append(worker_session)
             else:
                 par_tests = [t for t in tests if not is_serial_test(t)]
                 ser_tests = [t for t in tests if is_serial_test(t)]
-                reusable_serial_session = None
-
                 if par_tests:
-                    n_workers = min(workers, len(par_tests))
-                    _log_line(
-                        f"Phase 1: Running {len(par_tests)} independent test(s) "
-                        f"with {n_workers} persistent worker(s)..."
-                    )
-                    work_q: queue.Queue[Path] = queue.Queue()
-                    for f in par_tests:
-                        work_q.put(f)
+                    with ThreadPoolExecutor(max_workers=min(workers, len(par_tests))) as pool:
+                        fmap = {pool.submit(run_one_subprocess, f, extra_env): f for f in par_tests}
+                        for fut in as_completed(fmap):
+                            f = fmap[fut]
+                            status, secs = fut.result()
+                            global_completed += 1
+                            print(f"[{global_completed}/{total_count}] {f.stem} ... {status} ({secs:.1f}s)", flush=True)
+                            results_by_name[f.stem] = (status, secs)
+                for f in ser_tests:
+                    global_completed += 1
+                    print(f"[{global_completed}/{total_count}] {f.stem} ... ", end="", flush=True)
+                    status, secs = run_one_subprocess(f, extra_env=extra_env)
+                    print(f"{status} ({secs:.1f}s)")
+                    results_by_name[f.stem] = (status, secs)
+        else:
+            real_stdout = sys.stdout
+            sys.stdout = _ThreadLocalStdout(real_stdout)
+            completed = global_completed
+            completed_lock = threading.Lock()
+            sessions_to_close: list[c.WorkflowSession] = []
+            sessions_lock = threading.Lock()
 
-                    def _worker_loop(worker_id: int) -> None:
-                        nonlocal completed, reusable_serial_session
-                        if worker_id > 1:
-                            time.sleep(0.4 * (worker_id - 1))
-                        sess = None
-                        dl_dir = c.cfg.active_download_dir(f"worker_{worker_id}")
-                        while True:
-                            try:
-                                f = work_q.get_nowait()
-                            except queue.Empty:
-                                break
+            def _log_line(msg: str) -> None:
+                with _PRINT_LOCK:
+                    real_stdout.write(msg + "\n")
+                    real_stdout.flush()
+
+            try:
+                if workers == 1:
+                    worker_session = None
+                    dl_dir = c.cfg.active_download_dir("worker_1")
+                    for file in tests:
+                        status, secs, outcome, worker_session = _run_in_process_one(
+                            file,
+                            worker_session,
+                            dl_dir,
+                            fresh_browser=args.fresh_browser,
+                            no_excel=args.no_excel,
+                        )
+                        completed += 1
+                        results_by_name[file.stem] = (status, secs)
+                        if outcome is not None:
+                            outcomes.append(outcome)
+                        _log_line(f"[{completed}/{total_count}] {file.stem} ... {status} ({secs:.1f}s)")
+                    if worker_session is not None:
+                        sessions_to_close.append(worker_session)
+                else:
+                    par_tests = [t for t in tests if not is_serial_test(t)]
+                    ser_tests = [t for t in tests if is_serial_test(t)]
+                    reusable_serial_session = None
+
+                    if par_tests:
+                        n_workers = min(workers, len(par_tests))
+                        _log_line(
+                            f"Phase 1: Running {len(par_tests)} independent test(s) "
+                            f"with {n_workers} persistent worker(s)..."
+                        )
+                        work_q: queue.Queue[Path] = queue.Queue()
+                        for f in par_tests:
+                            work_q.put(f)
+
+                        def _worker_loop(worker_id: int) -> None:
+                            nonlocal completed, reusable_serial_session
+                            if worker_id > 1:
+                                time.sleep(0.4 * (worker_id - 1))
+                            sess = None
+                            dl_dir = c.cfg.active_download_dir(f"worker_{worker_id}")
+                            while True:
+                                try:
+                                    f = work_q.get_nowait()
+                                except queue.Empty:
+                                    break
+                                status, secs, outcome, sess = _run_in_process_one(
+                                    f,
+                                    sess,
+                                    dl_dir,
+                                    fresh_browser=args.fresh_browser,
+                                    no_excel=args.no_excel,
+                                )
+                                with completed_lock:
+                                    completed += 1
+                                    idx_now = completed
+                                    results_by_name[f.stem] = (status, secs)
+                                    if outcome is not None:
+                                        outcomes.append(outcome)
+                                _log_line(f"[{idx_now}/{total_count}] {f.stem} ... {status} ({secs:.1f}s)")
+                                work_q.task_done()
+                            if sess is not None:
+                                with sessions_lock:
+                                    if ser_tests and reusable_serial_session is None and not args.fresh_browser:
+                                        reusable_serial_session = sess
+                                    else:
+                                        sessions_to_close.append(sess)
+
+                        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                            futs = [pool.submit(_worker_loop, wid) for wid in range(1, n_workers + 1)]
+                            for fut in futs:
+                                fut.result()
+
+                        # Close excess parallel browsers before Phase 2 to free memory
+                        with sessions_lock:
+                            while sessions_to_close:
+                                s = sessions_to_close.pop()
+                                try:
+                                    s.driver.quit()
+                                except Exception:
+                                    pass
+
+                    if ser_tests:
+                        _log_line(f"\nPhase 2: Running {len(ser_tests)} state-mutating test(s) serially...")
+                        sess = reusable_serial_session
+                        dl_dir = c.cfg.active_download_dir("serial")
+                        for f in ser_tests:
                             status, secs, outcome, sess = _run_in_process_one(
                                 f,
                                 sess,
@@ -452,64 +586,25 @@ def main(argv: list[str] | None = None) -> int:
                                 fresh_browser=args.fresh_browser,
                                 no_excel=args.no_excel,
                             )
-                            with completed_lock:
-                                completed += 1
-                                idx_now = completed
-                                results_by_name[f.stem] = (status, secs)
-                                if outcome is not None:
-                                    outcomes.append(outcome)
-                            _log_line(f"[{idx_now}/{len(tests)}] {f.stem} ... {status} ({secs:.1f}s)")
-                            work_q.task_done()
+                            completed += 1
+                            results_by_name[f.stem] = (status, secs)
+                            if outcome is not None:
+                                outcomes.append(outcome)
+                            _log_line(f"[{completed}/{total_count}] {f.stem} ... {status} ({secs:.1f}s)")
                         if sess is not None:
-                            with sessions_lock:
-                                if ser_tests and reusable_serial_session is None and not args.fresh_browser:
-                                    reusable_serial_session = sess
-                                else:
-                                    sessions_to_close.append(sess)
+                            sessions_to_close.append(sess)
+            finally:
+                sys.stdout = real_stdout
+                for sess in sessions_to_close:
+                    try:
+                        sess.driver.quit()
+                    except Exception:
+                        pass
 
-                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                        futs = [pool.submit(_worker_loop, wid) for wid in range(1, n_workers + 1)]
-                        for fut in futs:
-                            fut.result()
+        ordered_results.extend((f.stem, results_by_name[f.stem][0]) for f in tests)
 
-                    # Close excess parallel browsers before Phase 2 to free memory
-                    with sessions_lock:
-                        while sessions_to_close:
-                            s = sessions_to_close.pop()
-                            try:
-                                s.driver.quit()
-                            except Exception:
-                                pass
-
-                if ser_tests:
-                    _log_line(f"\nPhase 2: Running {len(ser_tests)} state-mutating test(s) serially...")
-                    sess = reusable_serial_session
-                    dl_dir = c.cfg.active_download_dir("serial")
-                    for f in ser_tests:
-                        status, secs, outcome, sess = _run_in_process_one(
-                            f,
-                            sess,
-                            dl_dir,
-                            fresh_browser=args.fresh_browser,
-                            no_excel=args.no_excel,
-                        )
-                        completed += 1
-                        results_by_name[f.stem] = (status, secs)
-                        if outcome is not None:
-                            outcomes.append(outcome)
-                        _log_line(f"[{completed}/{len(tests)}] {f.stem} ... {status} ({secs:.1f}s)")
-                    if sess is not None:
-                        sessions_to_close.append(sess)
-        finally:
-            sys.stdout = real_stdout
-            for sess in sessions_to_close:
-                try:
-                    sess.driver.quit()
-                except Exception:
-                    pass
-
-        if not args.no_excel and outcomes:
-            c.write_results_batch(outcomes)
+    if not args.no_excel and outcomes:
+        c.write_results_batch(outcomes)
 
     if LOG_DIR.is_dir() and not any(LOG_DIR.iterdir()):
         try:
@@ -517,7 +612,6 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             pass
 
-    ordered_results = [(f.stem, results_by_name[f.stem][0]) for f in tests]
     passed = sum(1 for _, st in ordered_results if st == "PASS")
     blocked = [(name, st) for name, st in ordered_results if st == "BLOCKED"]
     failed = [(name, st) for name, st in ordered_results if st not in ("PASS", "BLOCKED")]
