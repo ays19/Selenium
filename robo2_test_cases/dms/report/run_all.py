@@ -74,6 +74,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run each script in an isolated Python subprocess (legacy mode).",
     )
+    parser.add_argument(
+        "--base-url",
+        default="",
+        help="Override target application BASE_URL (e.g. https://customer.robo2mation.com).",
+    )
     return parser.parse_args(argv)
 
 
@@ -280,6 +285,14 @@ def partition_round_robin(items: list[tuple[int, Path]], workers: int) -> list[l
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.base_url:
+        from env_config import validate_base_url
+
+        ok, val = validate_base_url(args.base_url)
+        if not ok:
+            print(f"[ERROR] Invalid --base-url: {val}", file=sys.stderr)
+            return 2
+        os.environ["BASE_URL"] = val
     if args.headless:
         os.environ["REPORT_HEADLESS"] = "1"
         os.environ["HEADLESS"] = "1"

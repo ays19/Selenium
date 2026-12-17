@@ -113,7 +113,7 @@ class MasterTablePage(BasePage):
         self._created_method_names.clear()
         self._created_method_ids.clear()
         try:
-            if not (self.driver.current_url or "").startswith(cfg.BASE_URL):
+            if not cfg.same_base_url(self.driver.current_url or "", cfg.BASE_URL):
                 self.open()
             elif "/master-table-method" not in (self.driver.current_url or "").lower():
                 self.driver.get(cfg.MASTER_TABLE_URL)

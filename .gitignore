@@ -3,10 +3,18 @@
 .env.*
 !.env.example
 
-# Python / CPython
+# Python / CPython & Virtual Environments
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+
+# Outputs, Logs & Temp Files
+logs/
+screenshots/
+downloads/
+~$*
 
 # Excel files
 *.xlsx

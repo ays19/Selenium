@@ -28,6 +28,8 @@ IS_WINDOWS = os.name == "nt"
 USE_DOCKER_VNC = bool(os.environ.get("SELENIUM_REMOTE_URL", "").strip())
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 ASSETS_DIR = PROJECT_ROOT / "assets"
 REPORTS_DIR = Path(os.environ.get("WEB_REPORTS_DIR", str(PROJECT_ROOT / "web_reports")))
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -361,6 +363,18 @@ def _find_existing_excel(env: Dict[str, str]) -> Optional[Path]:
     return None
 
 
+def _resolve_default_base_url() -> str:
+    from env_config import resolve_default_base_url
+
+    return resolve_default_base_url(PROJECT_ROOT)
+
+
+def _validate_base_url(raw: str) -> tuple[bool, str]:
+    from env_config import validate_base_url
+
+    return validate_base_url(raw)
+
+
 def _discover_core_tests() -> List[str]:
     """Return ordered runnable test scripts from `core/` (only files exposing `def run_tests`)."""
     import ast
@@ -447,6 +461,7 @@ class TestJob:
     extra_args: List[str] = field(default_factory=list)
     workers: int = 1
     headless: bool = False
+    base_url: str = ""
     status: str = "queued"  # queued | running | passed | failed | stopped
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).strftime("%H:%M:%S UTC"))
     started_ts: Optional[float] = None
@@ -477,6 +492,7 @@ class TestJob:
             "tests": self.tests,
             "workers": self.workers,
             "headless": self.headless,
+            "base_url": self.base_url,
             "status": self.status,
             "created_at": self.created_at,
             "duration_sec": duration,
@@ -509,6 +525,7 @@ class JobManager:
         extra_args: List[str],
         workers: int = 1,
         headless: bool = False,
+        base_url: str = "",
     ) -> TestJob:
         job_id = uuid.uuid4().hex[:10]
         eff_workers = 1 if USE_DOCKER_VNC else max(1, min(4, int(workers or 1)))
@@ -521,6 +538,7 @@ class JobManager:
             extra_args=extra_args,
             workers=eff_workers,
             headless=eff_headless,
+            base_url=base_url,
         )
         with self.lock:
             self.jobs[job_id] = job
@@ -733,9 +751,10 @@ class JobManager:
 
             job.status = "running"
             job.started_ts = time.time()
+            url_note = f" | Base URL: {job.base_url}" if job.base_url else ""
             job.append_log(
                 f"=== Starting Job {job.job_id} | Suite: {job.suite} | Mode: {job.mode} "
-                f"| Workers: {job.workers} | Headless: {job.headless} ==="
+                f"| Workers: {job.workers} | Headless: {job.headless}{url_note} ==="
             )
 
             job_allure_dir = Path(tempfile.gettempdir()) / f"allure_job_{job.job_id}"
@@ -745,6 +764,8 @@ class JobManager:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
+            if job.base_url:
+                env["BASE_URL"] = job.base_url
             existing_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = (
                 f"{PROJECT_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(PROJECT_ROOT)
@@ -852,11 +873,12 @@ class RunJobRequest(BaseModel):
     extra_args: List[str] = []
     workers: int = 1
     headless: bool = False
+    base_url: Optional[str] = None
 
 
 @app.get("/api/suites", dependencies=[Depends(verify_auth)])
 def api_suites():
-    return {"suites": discover_suites()}
+    return {"suites": discover_suites(), "default_base_url": _resolve_default_base_url()}
 
 
 @app.post("/api/jobs", dependencies=[Depends(verify_auth)])
@@ -867,6 +889,10 @@ def api_create_job(payload: RunJobRequest):
         raise HTTPException(status_code=400, detail="Invalid mode")
     if payload.mode == "tests" and not payload.tests:
         raise HTTPException(status_code=400, detail="Select at least one test case")
+    raw_base_url = (payload.base_url or "").strip() or _resolve_default_base_url()
+    ok_url, resolved_base_url = _validate_base_url(raw_base_url)
+    if not ok_url:
+        raise HTTPException(status_code=400, detail=resolved_base_url)
     job = manager.enqueue(
         payload.suite,
         payload.mode,
@@ -874,6 +900,7 @@ def api_create_job(payload: RunJobRequest):
         payload.extra_args,
         workers=payload.workers,
         headless=payload.headless,
+        base_url=resolved_base_url,
     )
     positions = manager.get_queue_positions()
     return job.to_summary(queue_position=positions.get(job.job_id))
@@ -1230,6 +1257,13 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
     <div class="card">
       <div class="tabs" id="suiteTabs"></div>
       <div class="controls">
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <label for="baseUrlInput" style="font-size:11px;font-weight:600;color:var(--muted);">Target Base URL</label>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="text" id="baseUrlInput" placeholder="https://customer.robo2mation.com" style="flex:1;" />
+            <button type="button" onclick="resetBaseUrl()" title="Restore default Base URL from .env">Reset</button>
+          </div>
+        </div>
         <input type="text" id="searchBox" placeholder="Filter tests (e.g. auth, tc009, con001, rep017, wf002, wf185)..." />
         <div class="btn-row">
           <button onclick="selectAllVisible()">Select Visible</button>
@@ -1280,15 +1314,44 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
 
   <script>
     let suites = {};
+    let defaultBaseUrl = "";
     let currentSuite = "all";
     let selectedTests = {};
     let activeJobId = null;
     let logOffset = 0;
 
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function shortUrlHost(url) {
+      if (!url) return "";
+      try {
+        return new URL(url).host;
+      } catch {
+        return url;
+      }
+    }
+
+    function resetBaseUrl() {
+      const el = document.getElementById("baseUrlInput");
+      if (el) el.value = defaultBaseUrl;
+    }
+
     async function loadSuites() {
       const res = await fetch("/api/suites");
       const data = await res.json();
       suites = data.suites;
+      defaultBaseUrl = data.default_base_url || "";
+      const baseEl = document.getElementById("baseUrlInput");
+      if (baseEl && !baseEl.value.trim() && defaultBaseUrl) {
+        baseEl.value = defaultBaseUrl;
+      }
       for (const k of Object.keys(suites)) selectedTests[k] = new Set();
       renderTabs();
       renderTestList();
@@ -1381,12 +1444,19 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
       }
       const workersEl = document.getElementById("workersSelect");
       const headlessEl = document.getElementById("headlessChk");
+      const baseUrlEl = document.getElementById("baseUrlInput");
       const workers = workersEl ? parseInt(workersEl.value || "1", 10) : 1;
       const headless = headlessEl ? Boolean(headlessEl.checked) : false;
+      const base_url = baseUrlEl ? baseUrlEl.value.trim() : "";
+      if (!base_url) {
+        alert("Enter a Target Base URL first (e.g. https://customer.robo2mation.com).");
+        if (baseUrlEl) baseUrlEl.focus();
+        return;
+      }
       const res = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ suite: currentSuite, mode, tests, workers, headless })
+        body: JSON.stringify({ suite: currentSuite, mode, tests, workers, headless, base_url })
       });
       if (!res.ok) {
         const err = await res.json();
@@ -1394,6 +1464,9 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
         return;
       }
       const job = await res.json();
+      if (baseUrlEl && job.base_url) {
+        baseUrlEl.value = job.base_url;
+      }
       selectJob(job.job_id);
       refreshJobs();
     }
@@ -1438,13 +1511,14 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
         const suiteLabel = j.suite === "all" ? "ALL" : j.suite;
         const desc = j.mode === "suite" ? `${suiteLabel} (full suite)` : `${suiteLabel} (${j.tests.length} tests)`;
         const qInfo = j.queue_position ? ` #${j.queue_position}` : "";
+        const hostTag = j.base_url ? ` • ${escapeHtml(shortUrlHost(j.base_url))}` : "";
         const stats = j.total_tests ? ` • ${j.passed_count}P/${j.blocked_count}B/${j.failed_count}F of ${j.total_tests}` : "";
         row.innerHTML = `
           <div>
-            <strong>${desc}</strong>
-            <div style="color:var(--muted);font-size:11px;">${j.job_id} • ${j.created_at}${j.duration_sec !== null ? ` • ${j.duration_sec}s` : ""}${stats}</div>
+            <strong>${escapeHtml(desc)}</strong>
+            <div style="color:var(--muted);font-size:11px;">${escapeHtml(j.job_id)} • ${escapeHtml(j.created_at)}${hostTag}${j.duration_sec !== null ? ` • ${j.duration_sec}s` : ""}${stats}</div>
           </div>
-          <span class="badge ${j.status}">${j.status}${qInfo}</span>
+          <span class="badge ${escapeHtml(j.status)}">${escapeHtml(j.status)}${escapeHtml(qInfo)}</span>
         `;
         el.appendChild(row);
       }
@@ -1459,8 +1533,9 @@ DASHBOARD_TEMPLATE = """<!DOCTYPE html>
       const counts = job.total_tests
         ? ` • ${job.completed_tests}/${job.total_tests} (${job.passed_count} Pass, ${job.blocked_count} Blocked, ${job.failed_count} Fail)`
         : "";
+      const hostInfo = job.base_url ? ` • ${shortUrlHost(job.base_url)}` : "";
       document.getElementById("activeJobTitle").textContent =
-        `Job ${job.job_id} (${job.suite.toUpperCase()} • ${job.status.toUpperCase()}${counts})`;
+        `Job ${job.job_id} (${job.suite.toUpperCase()}${hostInfo} • ${job.status.toUpperCase()}${counts})`;
 
       const stopBtn = document.getElementById("stopBtn");
       stopBtn.style.display = (job.status === "running" || job.status === "queued") ? "inline-block" : "none";

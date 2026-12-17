@@ -352,11 +352,24 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Run each wf185..wf247 test in its own isolated Python subprocess (legacy mode).",
     )
+    parser.add_argument(
+        "--base-url",
+        default="",
+        help="Override target application BASE_URL (e.g. https://customer.robo2mation.com).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    if args.base_url:
+        from env_config import validate_base_url
+
+        ok, val = validate_base_url(args.base_url)
+        if not ok:
+            print(f"[ERROR] Invalid --base-url: {val}", file=sys.stderr)
+            return 2
+        os.environ["BASE_URL"] = val
     sanity_tests = [] if args.skip_sanity else find_sanity_tests(args.filters)
     tests = [] if args.sanity_only else find_tests(args.filters)
     total_count = len(sanity_tests) + len(tests)

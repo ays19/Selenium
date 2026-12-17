@@ -12,7 +12,16 @@ from selenium.common.exceptions import NoSuchElementException, TimeoutException
 load_dotenv()
 
 EXCEL_FILE = os.getenv("EXCEL_FILE")
-URL = os.getenv("SITE_URL")
+_RAW_SITE_URL = (os.getenv("SITE_URL") or "").strip()
+_RAW_BASE_URL = (os.getenv("BASE_URL") or "").strip()
+if _RAW_SITE_URL:
+    URL = _RAW_SITE_URL
+elif _RAW_BASE_URL:
+    if "://" not in _RAW_BASE_URL:
+        _RAW_BASE_URL = "https://" + _RAW_BASE_URL
+    URL = _RAW_BASE_URL.rstrip("/") + "/login/"
+else:
+    URL = None
 VALID_USER = os.getenv("VALID_USER")
 VALID_PASS = os.getenv("VALID_PASS")
 INVALID_USER = os.getenv("INVALID_USER", "wrong_user")

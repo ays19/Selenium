@@ -22,15 +22,15 @@ logs/
 **/logs/
 build/
 dist/
-core/
 allure-results/
 web_reports/
 allure-report/
-workflow/SanityTestingWorkflow/results/
-workflow/SanityTestingWorkflow/downloads/
-workflow/SanityTestingWorkflow/.cph/
 cloudflared.exe
 Robo2mation_V6_Automation_System_Guide.docx
+
+# External / Embedded Test Suites
+core/
+workflow/SanityTestingWorkflow/
 
 # Temporary & Lock files
 ~$*

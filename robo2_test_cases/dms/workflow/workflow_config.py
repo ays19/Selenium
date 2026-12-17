@@ -22,6 +22,7 @@ from env_config import (  # noqa: E402
     env_secret,
     env_str,
     load_suite_env,
+    normalize_base_url,
     require_env as _require_env,
     resolve_dir,
     shared_admin_credentials,
@@ -72,7 +73,7 @@ class WorkflowConfigError(EnvConfigError):
 
 
 # Shared environment & runner settings
-BASE_URL: str = env_str("BASE_URL").rstrip("/")
+BASE_URL: str = normalize_base_url(env_str("BASE_URL"))
 TESTER_NAME: str = env_str("TESTER_NAME")
 SHEET_NAME: str = env_str("WORKFLOW_SHEET_NAME", default="Workflow")
 EXCEL_PATH: str = env_str("EXCEL_PATH")

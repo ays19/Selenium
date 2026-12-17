@@ -1322,7 +1322,7 @@ class UploadPage(BasePage):
             return
         targets = list(dict.fromkeys(self._created_watermarks))
         self._created_watermarks.clear()
-        if not (self.driver.current_url or "").startswith(cfg.BASE_URL):
+        if not cfg.same_base_url(self.driver.current_url or "", cfg.BASE_URL):
             self.driver.get(cfg.PENDING_URL)
         self.driver.set_script_timeout(20)
         errors = self.driver.execute_async_script("""

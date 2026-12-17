@@ -447,6 +447,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Skip Excel validation and updates (useful for quick local benchmarking).",
     )
+    parser.add_argument(
+        "--base-url",
+        default="",
+        help="Override target application BASE_URL (e.g. https://customer.robo2mation.com).",
+    )
     return parser.parse_args(argv)
 
 
@@ -462,6 +467,8 @@ def _run_delegate_suite(suite_name: str, args: argparse.Namespace) -> int:
         cmd.append("--headless")
     if args.no_excel:
         cmd.append("--no-excel")
+    if getattr(args, "base_url", ""):
+        cmd.extend(["--base-url", args.base_url])
     if args.workers > 1 and suite_name in ("workflow", "report"):
         cmd.extend(["--workers", str(args.workers)])
     if args.filters and args.suite != "all":
@@ -472,6 +479,16 @@ def _run_delegate_suite(suite_name: str, args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.base_url:
+        from env_config import validate_base_url
+
+        ok, val = validate_base_url(args.base_url)
+        if not ok:
+            print(f"[ERROR] Invalid --base-url: {val}", file=sys.stderr)
+            return 2
+        args.base_url = val
+        os.environ["BASE_URL"] = val
 
     if args.suite in ("workflow", "report", "configurable"):
         return _run_delegate_suite(args.suite, args)
@@ -485,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
             dms_argv.append("--no-excel")
         if args.isolated:
             dms_argv.append("--isolated")
+        if args.base_url:
+            dms_argv.extend(["--base-url", args.base_url])
         if args.workers > 1:
             dms_argv.extend(["--workers", str(args.workers)])
         print(f"\n{'=' * 68}\n>>> Running Suite: DMS (run_all.py)\n{'=' * 68}\n", flush=True)

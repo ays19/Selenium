@@ -12,8 +12,10 @@ from env_config import (
     env_bool,
     env_str,
     load_suite_env,
+    normalize_base_url,
     require_env as _require_env,
     resolve_dir,
+    same_base_url,
     shared_admin_credentials,
     shared_general_credentials,
 )
@@ -30,7 +32,7 @@ class DmsConfigError(EnvConfigError):
 
 
 # Core credentials & runner settings
-BASE_URL: str = env_str("BASE_URL").rstrip("/")
+BASE_URL: str = normalize_base_url(env_str("BASE_URL"))
 USERNAME, PASSWORD = shared_admin_credentials(
     user_keys=("DMS_USERNAME",),
     pass_keys=("DMS_PASSWORD",),

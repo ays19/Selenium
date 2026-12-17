@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 from typing import Callable, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 SANITY_DIR_NAME = "SanityTestingWorkflow"
 SANITY_REL_PREFIX = f"workflow/{SANITY_DIR_NAME}/"
@@ -428,6 +429,23 @@ def _read_dotenv_keys(env_path: Path) -> dict[str, str]:
     return vals
 
 
+def _normalize_base_url(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        cleaned = "https://" + cleaned
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith("/login"):
+        path = path[: -len("/login")].rstrip("/")
+    if not netloc:
+        return cleaned.rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", "")).rstrip("/")
+
+
 def _extract_short_error(report) -> str:
     """Extract a concise one-line error/assertion summary from a pytest TestReport."""
     longrepr = getattr(report, "longrepr", None)
@@ -645,6 +663,25 @@ def run_pytest_child_entrypoint(
 
     # Check SanityTestingWorkflow/.env for workbook & credentials; provide safe fallbacks for Docker/CI
     sanity_env = _read_dotenv_keys(sanity_dir / ".env")
+
+    # Honor caller-supplied BASE_URL (from GUI, Web Runner, CLI --base-url, or OS env).
+    # When pointing at a different customer host than SanityTestingWorkflow/.env, also align
+    # BASE_URL_MASTER_TABLE unless the caller explicitly configured BASE_URL_MASTER_TABLE.
+    raw_env_base = os.environ.get("BASE_URL")
+    if raw_env_base is not None and not raw_env_base.strip():
+        os.environ.pop("BASE_URL", None)
+        raw_env_base = None
+    if raw_env_base:
+        norm_env_base = _normalize_base_url(raw_env_base)
+        if norm_env_base:
+            os.environ["BASE_URL"] = norm_env_base
+            sanity_default_base = _normalize_base_url(sanity_env.get("BASE_URL", ""))
+            raw_mt = (os.environ.get("BASE_URL_MASTER_TABLE") or "").strip()
+            if not raw_mt and sanity_default_base and norm_env_base != sanity_default_base:
+                os.environ["BASE_URL_MASTER_TABLE"] = norm_env_base
+            elif raw_mt:
+                os.environ["BASE_URL_MASTER_TABLE"] = _normalize_base_url(raw_mt)
+
     env_wb_raw = sanity_env.get("WORKBOOK_PATH", "")
     native_wb = (sanity_dir / env_wb_raw).resolve() if env_wb_raw else (sanity_dir / "input" / "workbook.xlsx")
 

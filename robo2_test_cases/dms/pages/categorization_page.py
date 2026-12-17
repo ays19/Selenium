@@ -768,7 +768,7 @@ class CategorizationPage(BasePage):
         if not items:
             return
         try:
-            if not (self.driver.current_url or "").startswith(cfg.BASE_URL):
+            if not cfg.same_base_url(self.driver.current_url or "", cfg.BASE_URL):
                 self.open_root()
             self.driver.set_script_timeout(30)
             result = self.driver.execute_async_script("""

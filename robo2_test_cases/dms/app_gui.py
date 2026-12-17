@@ -91,6 +91,16 @@ def _resolve_default_excel() -> str:
     return env_raw or str(local_excel)
 
 
+def _resolve_default_base_url() -> str:
+    """Resolve the default BASE_URL from OS env or APP_DIR/.env."""
+    try:
+        from env_config import resolve_default_base_url
+
+        return resolve_default_base_url(APP_DIR)
+    except Exception:
+        return (os.getenv("BASE_URL", "") or "").strip().rstrip("/")
+
+
 # SUBPROCESS WORKER DISPATCHER
 
 def run_as_worker():
@@ -177,6 +187,7 @@ def run_as_worker():
         test_module_name = sys.argv[2]
         sheet_name = sys.argv[3] if len(sys.argv) > 3 else "DMS"
         gui_excel_path = os.environ.get("EXCEL_PATH")
+        gui_base_url = os.environ.get("BASE_URL")
         os.environ["SHEET_NAME"] = sheet_name
 
         try:
@@ -223,6 +234,13 @@ def run_as_worker():
 
             if gui_excel_path:
                 os.environ["EXCEL_PATH"] = gui_excel_path
+            if gui_base_url and gui_base_url.strip():
+                try:
+                    from env_config import normalize_base_url
+
+                    os.environ["BASE_URL"] = normalize_base_url(gui_base_url)
+                except Exception:
+                    os.environ["BASE_URL"] = gui_base_url.strip().rstrip("/")
             os.environ["SHEET_NAME"] = sheet_name
 
             # Check whether the script has a __main__ guard or direct common.run() call
@@ -2082,9 +2100,43 @@ class AutomationRunnerGUI(tk.Tk):
             width=7,
         ).grid(row=0, column=5, sticky=tk.W, pady=4)
 
-        # Row 1: Speed & Execution Controls (matches terminal run_all.py)
+        # Row 1: Target Base URL (overrides .env for customer-specific deployments)
+        ttk.Label(
+            bar,
+            text="Base URL:",
+            font=("Segoe UI", 9, "bold"),
+            background=self.card_bg,
+        ).grid(row=1, column=0, sticky=tk.W, padx=(0, 6), pady=4)
+        self._default_base_url = _resolve_default_base_url()
+        self.base_url_var = tk.StringVar(value=self._default_base_url)
+        self.base_url_entry = ttk.Entry(
+            bar, textvariable=self.base_url_var, font=("Segoe UI", 9)
+        )
+        self.base_url_entry.grid(
+            row=1, column=1, columnspan=3, sticky=tk.EW, padx=(0, 8), pady=4
+        )
+
+        self.save_url_btn = ttk.Button(
+            bar,
+            text="Save",
+            command=self._save_base_url,
+            style="Tool.TButton",
+            width=9,
+        )
+        self.save_url_btn.grid(row=1, column=4, sticky=tk.W, padx=(0, 6), pady=4)
+
+        self.reset_url_btn = ttk.Button(
+            bar,
+            text="Reset",
+            command=self._reset_base_url,
+            style="Tool.TButton",
+            width=7,
+        )
+        self.reset_url_btn.grid(row=1, column=5, sticky=tk.W, pady=4)
+
+        # Row 2: Speed & Execution Controls (matches terminal run_all.py)
         opts_row = ttk.Frame(bar, style="White.TFrame")
-        opts_row.grid(row=1, column=0, columnspan=6, sticky=tk.EW, pady=(6, 0))
+        opts_row.grid(row=2, column=0, columnspan=6, sticky=tk.EW, pady=(6, 0))
 
         self.headless_var = tk.BooleanVar(value=False)
         self.headless_chk = ttk.Checkbutton(
@@ -2110,6 +2162,14 @@ class AutomationRunnerGUI(tk.Tk):
             font=("Segoe UI", 9),
         )
         self.workers_dropdown.pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Label(
+            opts_row,
+            text="Tip: Enter any customer Base URL (e.g. https://customer.robo2mation.com). Click Save to persist in .env.",
+            font=("Segoe UI", 8, "italic"),
+            foreground="#64748B",
+            background=self.card_bg,
+        ).pack(side=tk.RIGHT)
 
         bar.columnconfigure(3, weight=1)
 
@@ -2931,6 +2991,37 @@ class AutomationRunnerGUI(tk.Tk):
         except Exception as e:
             messagebox.showerror("Cannot Open", str(e))
 
+    def _validate_base_url_input(self) -> str | None:
+        raw = self.base_url_var.get().strip()
+        from env_config import validate_base_url
+
+        ok, result = validate_base_url(raw)
+        if not ok:
+            messagebox.showerror("Invalid Base URL", result)
+            return None
+        self.base_url_var.set(result)
+        return result
+
+    def _save_base_url(self):
+        base_url = self._validate_base_url_input()
+        if not base_url:
+            return
+        try:
+            from env_config import save_env_key
+
+            save_env_key(APP_DIR / ".env", "BASE_URL", base_url)
+            os.environ["BASE_URL"] = base_url
+            self._default_base_url = base_url
+            self._append_log(f"[INFO] Saved default Base URL to {APP_DIR / '.env'}: {base_url}")
+            self._set_status_text(f"Saved Base URL: {base_url}", "#059669")
+        except Exception as exc:
+            messagebox.showerror("Save Failed", f"Could not save Base URL to .env:\n{exc}")
+
+    def _reset_base_url(self):
+        self.base_url_var.set(self._default_base_url)
+        if self._default_base_url:
+            self._set_status_text(f"Reset Base URL to: {self._default_base_url}")
+
     def _clear_logs(self):
         self.log_text.delete("1.0", tk.END)
 
@@ -3009,6 +3100,10 @@ class AutomationRunnerGUI(tk.Tk):
             )
             return
 
+        base_url = self._validate_base_url_input()
+        if not base_url:
+            return
+
         excel_path = self.excel_var.get().strip()
         if not os.path.isfile(excel_path):
             messagebox.showerror(
@@ -3051,12 +3146,15 @@ class AutomationRunnerGUI(tk.Tk):
         self.run_btn.configure(state=tk.DISABLED)
         self.stop_btn.configure(state=tk.NORMAL)
         self.module_dropdown.configure(state=tk.DISABLED)
+        self.base_url_entry.configure(state=tk.DISABLED)
+        self.save_url_btn.configure(state=tk.DISABLED)
+        self.reset_url_btn.configure(state=tk.DISABLED)
         self.headless_chk.configure(state=tk.DISABLED)
         self.workers_dropdown.configure(state=tk.DISABLED)
 
         threading.Thread(
             target=self._run_suite_thread,
-            args=(selected_tests, excel_path, selected_mode, workers, headless),
+            args=(selected_tests, excel_path, selected_mode, workers, headless, base_url),
             daemon=True,
         ).start()
 
@@ -3129,10 +3227,18 @@ class AutomationRunnerGUI(tk.Tk):
         self.destroy()
 
     def _run_suite_thread(
-        self, selected_tests, excel_path, selected_mode, workers: int = 1, headless: bool = False
+        self,
+        selected_tests,
+        excel_path,
+        selected_mode,
+        workers: int = 1,
+        headless: bool = False,
+        base_url: str = "",
     ):
         resolved_excel = str(Path(excel_path).resolve())
         os.environ["EXCEL_PATH"] = resolved_excel
+        if base_url:
+            os.environ["BASE_URL"] = base_url
 
         total = len(selected_tests)
         done = 0
@@ -3154,6 +3260,8 @@ class AutomationRunnerGUI(tk.Tk):
             f"Starting {total} test(s) | Selection: {selected_mode} | "
             f"Workers: {workers} | Headless: {headless} | Persistent Session + Batched Excel"
         )
+        if base_url:
+            self._log(f"Base URL:   {base_url}")
         self._log(f"Excel Path: {resolved_excel}")
         self._log("=" * 70 + "\n")
 
@@ -3228,6 +3336,7 @@ class AutomationRunnerGUI(tk.Tk):
                     excel_path=resolved_excel,
                     workers=workers,
                     headless=headless,
+                    base_url=base_url,
                     on_event=_on_event,
                 )
 
@@ -3275,6 +3384,9 @@ class AutomationRunnerGUI(tk.Tk):
         self.run_btn.configure(state=tk.NORMAL)
         self.stop_btn.configure(state=tk.DISABLED)
         self.module_dropdown.configure(state="readonly")
+        self.base_url_entry.configure(state=tk.NORMAL)
+        self.save_url_btn.configure(state=tk.NORMAL)
+        self.reset_url_btn.configure(state=tk.NORMAL)
         self.headless_chk.configure(state=tk.NORMAL)
         self.workers_dropdown.configure(state="readonly")
         self.is_running = False
@@ -3289,6 +3401,7 @@ class AutomationRunnerGUI(tk.Tk):
         workers: int,
         headless: bool,
         on_event,
+        base_url: str = "",
     ) -> int:
         """Spawn ONE persistent-browser worker process for all selected tests of `module_name`."""
         import allure_viewer
@@ -3306,6 +3419,8 @@ class AutomationRunnerGUI(tk.Tk):
             "CONFIGURABLE_ALLURE_RESULTS_DIR": allure_dir,
             "WORKFLOW_ALLURE_RESULTS_DIR": allure_dir,
         }
+        if base_url:
+            env["BASE_URL"] = base_url
 
         worker_args = [
             "--worker-module",

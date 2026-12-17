@@ -4,8 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 SUITE_ROOT = Path(__file__).resolve().parent
 SHARED_ENV_FILE = SUITE_ROOT / ".env"
@@ -67,6 +68,110 @@ def env_bool(*keys: str, default: bool = False) -> bool:
     if not raw:
         return default
     return raw.lower() in {"1", "true", "yes", "on"}
+
+
+def normalize_base_url(raw: str) -> str:
+    """Normalize a user-supplied base URL into canonical 'scheme://host[:port][/path]' form.
+
+    Examples:
+        'ecmv6.robo2mation.com/'       -> 'https://ecmv6.robo2mation.com'
+        'https://client.com/login/'    -> 'https://client.com'
+        'http://192.168.1.50:8000/'    -> 'http://192.168.1.50:8000'
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        cleaned = "https://" + cleaned
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith("/login"):
+        path = path[: -len("/login")].rstrip("/")
+    if not netloc:
+        return cleaned.rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", "")).rstrip("/")
+
+
+def validate_base_url(raw: str) -> tuple[bool, str]:
+    """Validate and normalize a Base URL.
+
+    Returns ``(True, normalized_url)`` on success, or ``(False, error_message)`` on failure.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return False, "Base URL cannot be empty. Enter a URL such as https://ecmv6.robo2mation.com"
+    if any(ch.isspace() for ch in cleaned):
+        return False, f"Base URL must not contain spaces: {cleaned!r}"
+    normalized = normalize_base_url(cleaned)
+    parsed = urlsplit(normalized)
+    if parsed.scheme not in ("http", "https"):
+        return False, f"Base URL must use http:// or https:// (got '{parsed.scheme}://')."
+    if not parsed.netloc or not parsed.hostname:
+        return False, f"Base URL must include a valid host name: {cleaned!r}"
+    if parsed.hostname.lower() == "your_base_url":
+        return False, "Replace placeholder 'your_base_url' with a real customer Base URL."
+    return True, normalized
+
+
+def same_base_url(current_url: str, base_url: str) -> bool:
+    """Return True when ``current_url`` belongs to ``base_url`` (tolerant of casing and http->https)."""
+    if not current_url or not base_url:
+        return False
+    cur = urlsplit(current_url.strip())
+    base = urlsplit(normalize_base_url(base_url))
+    if not cur.netloc or not base.netloc:
+        return current_url.strip().lower().startswith(base_url.strip().lower())
+    if cur.netloc.lower() != base.netloc.lower():
+        return False
+    base_path = base.path.rstrip("/")
+    if not base_path:
+        return True
+    cur_path = cur.path.rstrip("/")
+    return cur_path == base_path or cur_path.startswith(base_path + "/")
+
+
+def resolve_default_base_url(base_dir: Path = SUITE_ROOT) -> str:
+    """Resolve the default Base URL from OS environment first, then ``<base_dir>/.env``."""
+    env_val = (os.environ.get("BASE_URL") or "").strip()
+    if env_val:
+        return normalize_base_url(env_val)
+    env_file = Path(base_dir) / ".env"
+    if env_file.is_file():
+        try:
+            vals = dotenv_values(env_file)
+            file_val = (vals.get("BASE_URL") or "").strip()
+            if file_val:
+                return normalize_base_url(file_val)
+        except Exception:
+            pass
+    return ""
+
+
+def save_env_key(env_file: Path, key: str, value: str) -> None:
+    """Update or append ``KEY=VALUE`` in a dotenv file while preserving comments and other keys."""
+    env_path = Path(env_file)
+    lines: list[str] = []
+    if env_path.is_file():
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.lstrip()
+        if not stripped.startswith("#") and "=" in stripped and stripped.split("=", 1)[0].strip() == key:
+            if not updated:
+                new_lines.append(f"{key}={value}")
+                updated = True
+            continue
+        new_lines.append(line)
+
+    if not updated:
+        new_lines.append(f"{key}={value}")
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
 def resolve_dir(

@@ -141,7 +141,7 @@ class DmsSession:
         if self.current_user_role == role:
             # Verify browser didn't silently expire back to /login
             cur_url = (self.driver.current_url or "").lower()
-            if cur_url.startswith(cfg.BASE_URL.lower()) and "/login" not in cur_url:
+            if cfg.same_base_url(cur_url, cfg.BASE_URL) and "/login" not in cur_url:
                 return
 
         if role == "primary":

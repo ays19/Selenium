@@ -107,6 +107,30 @@ def _skip_excel_requested() -> bool:
     return os.environ.get("ROBO2_SKIP_EXCEL", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _normalize_env_base_url() -> str:
+    """Normalize BASE_URL in os.environ (or drop blank overrides so .env fallback works)."""
+    raw = os.environ.get("BASE_URL")
+    if raw is None:
+        return ""
+    if not raw.strip():
+        os.environ.pop("BASE_URL", None)
+        return ""
+    try:
+        from env_config import normalize_base_url
+
+        normalized = normalize_base_url(raw)
+    except Exception:
+        cleaned = raw.strip()
+        if "://" not in cleaned:
+            cleaned = "https://" + cleaned
+        normalized = cleaned.rstrip("/")
+    if normalized:
+        os.environ["BASE_URL"] = normalized
+    else:
+        os.environ.pop("BASE_URL", None)
+    return normalized
+
+
 def _resolve_worker_download_dir(default_dir: Path) -> tuple[Path, bool]:
     """Return `(download_dir, cleanup_after)` supporting shared Docker VNC volumes cleanly."""
     remote_url = os.environ.get("SELENIUM_REMOTE_URL", "").strip()
@@ -251,6 +275,7 @@ def run_dms_chunk_entrypoint(
 ) -> int:
     """Child process entrypoint for parallel DMS chunks (frozen-safe, isolated DOWNLOAD_DIR)."""
     _prioritize_paths(bundle_dir, app_dir)
+    _normalize_env_base_url()
     pairs = []
     for rel in rel_scripts:
         p = _resolve_script(rel, app_dir, bundle_dir)
@@ -959,6 +984,7 @@ def _run_core_batch(
         pass
 
     # Safe fallbacks for containerized runs where core/.env is not present
+    _normalize_env_base_url()
     if not os.environ.get("APP_USERNAME") and os.environ.get("ADMIN_USERNAME"):
         os.environ["APP_USERNAME"] = os.environ["ADMIN_USERNAME"]
     if not os.environ.get("APP_PASSWORD") and os.environ.get("ADMIN_PASSWORD"):
@@ -1126,6 +1152,8 @@ def run_module_worker(
     gui_entry_script: Path,
 ) -> int:
     os.environ["SHEET_NAME"] = sheet_name
+    _prioritize_paths(bundle_dir, app_dir)
+    _normalize_env_base_url()
     pairs: list[tuple[str, Path]] = []
     for rel in rel_scripts:
         p = _resolve_script(rel, app_dir, bundle_dir)
