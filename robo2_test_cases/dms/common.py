@@ -348,7 +348,7 @@ def attach_failure_diagnostics(
 def short(error: BaseException) -> str:
     lines = str(error).splitlines()
     first = lines[0].strip()[:140] if lines else ""
-    if not first:
+    if not first or first.lower() in ("message:", "message"):
         try:
             frames = [
                 f for f in traceback.extract_tb(error.__traceback__)

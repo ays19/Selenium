@@ -23,25 +23,55 @@ import common as c
 TEST_CASE_ID = "DMS-TC032"
 
 
+def _has_distinct_other_user() -> bool:
+    u1 = (c.cfg.USERNAME or "").strip().lower()
+    u2 = (c.cfg.OTHER_USERNAME or "").strip().lower()
+    return bool(u2 and c.cfg.OTHER_PASSWORD and u2 != u1)
+
+
+def _matches_expected_share_type(kind: str, persisted: list[str]) -> bool:
+    low = kind.lower()
+    if low == "all users":
+        return "all-2" in persisted
+    if low == "users":
+        return any(val.startswith("u-") for val in persisted)
+    if low == "groups":
+        return any(val.startswith("g-") for val in persisted)
+    return bool(persisted)
+
+
 def share_with(kind: str):
     def _scenario(session: c.DmsSession) -> tuple[bool, str]:
         main_tab = session.driver.current_window_handle
-        info = session.upload_document("pdf", share=kind)
+        info = session.new_document("pdf")
         name = info["name"]
+
+        try:
+            ok, share_msg, _ = session.document.share_on_document_view(kind)
+            if not ok:
+                return False, f"Document '{name}' share ({kind}) failed: {share_msg}"
+            persisted = session.document.shared_participants_values()
+        finally:
+            session.document.close_extra_tabs(main_tab)
+
+        type_ok = _matches_expected_share_type(kind, persisted)
         icons = session.explorer.explorer_doc_icons(info["doc_type"], name)
-        session.explorer.open_document(name)
-        persisted = session.document.shared_participants_values()
-        session.document.close_extra_tabs(main_tab)
 
+        other_ok = True
+        other_note = ""
         if kind.lower() == "all users":
-            target_ok = "all-2" in persisted
-        else:
-            target_ok = bool(persisted)
+            if _has_distinct_other_user():
+                other_ok = session.as_other_user(
+                    lambda: session.explorer.search_finds(name, tries=2)
+                )
+                other_note = f", other user access={'yes' if other_ok else 'NO'}"
+            else:
+                other_note = ", other user access=skipped (no distinct OTHER_USERNAME in .env)"
 
-        passed = target_ok and icons["found"] and icons["shared"]
+        passed = type_ok and icons["found"] and icons["shared"] and other_ok
         return passed, (
-            f"Document '{name}' shared with '{info['shared_with']}' "
-            f"(persisted={persisted}, Explorer shared icon={'yes' if icons['shared'] else 'NO'})"
+            f"Document '{name}' shared via Document View Share button ({kind}): {share_msg} "
+            f"(persisted={persisted}, Explorer shared icon={'yes' if icons['shared'] else 'NO'}{other_note})"
         )
 
     return _scenario
