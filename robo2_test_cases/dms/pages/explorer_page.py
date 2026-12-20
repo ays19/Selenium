@@ -299,21 +299,21 @@ class ExplorerPage(BasePage):
             self.wait_for_ajax_idle(timeout=5)
 
     def advanced_finds(self, name: str, **options) -> bool:
-        self.driver.get(cfg.EXPLORER_URL)
+        if cfg.EXPLORER_URL.rstrip("/") not in (self.driver.current_url or ""):
+            self.driver.get(cfg.EXPLORER_URL)
         self.advanced_search(name, **options)
         return bool(self.find_in_search_result_pages([name], max_pages=10))
 
     def advanced_search_result_names(self, max_pages: int = 10) -> list[str]:
-        """Collect ordered filenames from `#search_modal tbody tr` across pages."""
+        """Collect ordered row texts from `#search_modal tbody tr` across pages."""
+        row_js = (
+            "return Array.from(document.querySelectorAll('#search_modal tbody tr'))"
+            ".map(r => (r.innerText || '').trim()).filter(Boolean);"
+        )
         names: list[str] = []
         seen_pages: set[str] = set()
         for page in range(1, max_pages + 1):
-            rows_js = self.driver.execute_script(
-                "return Array.from(document.querySelectorAll('#search_modal tbody tr')).map(r => {"
-                "  var tds = r.querySelectorAll('td');"
-                "  return tds.length >= 3 ? tds[2].innerText.trim() : r.innerText.trim();"
-                "});"
-            ) or []
+            rows_js = self.driver.execute_script(row_js) or []
             sig = "|".join(rows_js)
             if not rows_js or sig in seen_pages:
                 break
@@ -326,16 +326,9 @@ class ExplorerPage(BasePage):
                 break
             self.click(next_links[0])
             try:
-                WebDriverWait(self.driver, 15).until(
+                WebDriverWait(self.driver, 15, poll_frequency=0.15).until(
                     lambda _d: not self.visible("#search_modal .loader")
-                    and "|".join(
-                        self.driver.execute_script(
-                            "return Array.from(document.querySelectorAll('#search_modal tbody tr')).map(r => {"
-                            "  var tds = r.querySelectorAll('td');"
-                            "  return tds.length >= 3 ? tds[2].innerText.trim() : r.innerText.trim();"
-                            "});"
-                        ) or []
-                    ) != sig
+                    and "|".join(self.driver.execute_script(row_js) or []) != sig
                 )
             except TimeoutException:
                 break

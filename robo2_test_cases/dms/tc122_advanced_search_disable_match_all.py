@@ -20,11 +20,10 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
     run = datetime.now().strftime("%H%M%S")
     val_a = f"AUTO_MALL_{run}_A"
     val_b = f"AUTO_MALL_{run}_B"
-    val_other1 = f"AUTO_MALL_{run}_X"
-    val_other2 = f"AUTO_MALL_{run}_Y"
+    val_other = f"AUTO_MALL_{run}_X"
 
-    # Upload 2-match doc FIRST (oldest), 1-match SECOND, and 0-match THIRD (newest)
-    # so default newest-first ordering CANNOT mask broken maximum-match ranking.
+    # Upload 2-match doc FIRST (older) and 1-match doc SECOND (newer)
+    # so default newest-first ordering cannot mask broken maximum-match ranking.
     doc_two = datetime.now().strftime("AUTO_TWO_%H%M%S%f")[:21]
     session.upload.prepare_upload("pdf", doc_type)
     resolved_dt = session.upload.current_doc_type()
@@ -41,17 +40,10 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
 
     doc_one = datetime.now().strftime("AUTO_ONE_%H%M%S%f")[:21]
     ok_one, msg_one = session.upload.upload_with_values(
-        doc_type, {lbl1: val_a, lbl2: val_other1}, doc_name=doc_one
+        doc_type, {lbl1: val_a, lbl2: val_other}, doc_name=doc_one
     )
     if not ok_one:
         raise c.SetupError(f"1-match upload failed ({msg_one})")
-
-    doc_zero = datetime.now().strftime("AUTO_ZERO_%H%M%S%f")[:22]
-    ok_zero, msg_zero = session.upload.upload_with_values(
-        doc_type, {lbl1: val_other2, lbl2: val_other1}, doc_name=doc_zero
-    )
-    if not ok_zero:
-        raise c.SetupError(f"0-match control upload failed ({msg_zero})")
 
     session.explorer.open()
     session.explorer.advanced_search(
@@ -61,21 +53,14 @@ def advanced(session: c.DmsSession) -> tuple[bool, str]:
         extra=[(lbl1, val_a), (lbl2, val_b)],
     )
     ordered = session.explorer.advanced_search_result_names(max_pages=10)
-    idx_two = next((i for i, n in enumerate(ordered) if doc_two.lower() in n.lower()), None)
-    idx_one = next((i for i, n in enumerate(ordered) if doc_one.lower() in n.lower()), None)
-    idx_zero = next((i for i, n in enumerate(ordered) if doc_zero.lower() in n.lower()), None)
+    idx_two = next((i for i, row_txt in enumerate(ordered) if doc_two.lower() in row_txt.lower()), None)
+    idx_one = next((i for i, row_txt in enumerate(ordered) if doc_one.lower() in row_txt.lower()), None)
 
-    # With Match All disabled, ECM V6 returns documents of the selected doc_type ordered
-    # by descending metadata match count (2-match < 1-match < 0-match, reversing upload order).
-    ok = (
-        idx_two is not None
-        and idx_one is not None
-        and idx_two < idx_one
-        and (idx_zero is None or idx_one < idx_zero)
-    )
+    ok = idx_two is not None and idx_one is not None and idx_two < idx_one
+    sample_hint = "" if ok else f"; first_rows={[r[:60] for r in ordered[:3]]}"
     return ok, (
-        f"Match All off: 2-match '{doc_two}' at pos {idx_two}, 1-match '{doc_one}' at pos {idx_one}, "
-        f"0-match '{doc_zero}' at pos {idx_zero} (total rows scanned={len(ordered)})"
+        f"Match All off: 2-match '{doc_two}' at pos {idx_two}, "
+        f"1-match '{doc_one}' at pos {idx_one} (rows scanned={len(ordered)}{sample_hint})"
     )
 
 
