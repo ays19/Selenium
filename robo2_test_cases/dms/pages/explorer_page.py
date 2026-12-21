@@ -120,23 +120,36 @@ class ExplorerPage(BasePage):
         return False, count
 
     def search_finds(self, name: str, tries: int = 1, expect_present: bool = True) -> bool:
-        """Return True if Quick Search lists `name`. Set `expect_present=False` for fast negative checks."""
+        """Return True if Quick Search lists `name`. Set `expect_present=False` for negative checks."""
         for attempt in range(tries):
             if attempt > 0 or cfg.EXPLORER_URL.rstrip("/") not in (self.driver.current_url or ""):
                 self.driver.get(cfg.EXPLORER_URL)
             box = self.wait.until(EC.element_to_be_clickable(self.SEARCH_BOX))
+            old_els = self.driver.find_elements(*self.SEARCH_RESULTS)
+            old_txt = (old_els[0].text or "") if old_els else ""
             box.clear()
             box.send_keys(name)
 
             if not expect_present:
-                # Wait briefly for quick search AJAX to kick off and settle instead of burning 10s
-                time.sleep(0.35)
-                self.wait_for_ajax_idle(timeout=5)
+                # Wait for keyup debounce to trigger AJAX (or results DOM to update), then wait for AJAX to finish
                 try:
-                    if name.lower() in (self.driver.find_element(*self.SEARCH_RESULTS).text or "").lower():
-                        return True
-                except StaleElementReferenceException:
+                    WebDriverWait(self.driver, 1.5, poll_frequency=0.1).until(
+                        lambda d: d.execute_script("return !!(window.jQuery && window.jQuery.active > 0);")
+                        or ((d.find_elements(*self.SEARCH_RESULTS) or [None])[0] is not None
+                            and (d.find_element(*self.SEARCH_RESULTS).text or "") != old_txt)
+                    )
+                except TimeoutException:
                     pass
+                self.wait_for_ajax_idle(timeout=5)
+                for _ in range(3):
+                    try:
+                        els = self.driver.find_elements(*self.SEARCH_RESULTS)
+                        txt = (els[0].text or "") if els else ""
+                        if name.lower() in txt.lower():
+                            return True
+                        return False
+                    except StaleElementReferenceException:
+                        time.sleep(0.1)
                 return False
 
             try:
@@ -294,8 +307,8 @@ class ExplorerPage(BasePage):
 
             try:
                 WebDriverWait(self.driver, 15, poll_frequency=0.15).until(_results_loaded)
-            except TimeoutException:
-                pass
+            except TimeoutException as exc:
+                raise TimeoutException("Advanced search modal did not finish loading within 15s") from exc
             self.wait_for_ajax_idle(timeout=5)
 
     def advanced_finds(self, name: str, **options) -> bool:
