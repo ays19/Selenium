@@ -12,6 +12,13 @@ ROUTE = "/workflow/workflow_report/general_report"
 
 
 def test_related_process_custom_report(session: c.ReportSession) -> str:
+    rel_profile = c.get_profile("wf_related_process_user")
+    admin_profile = c.get_profile("wf_admin")
+    if rel_profile.username.strip().casefold() == admin_profile.username.strip().casefold():
+        raise c.BlockedTest(
+            f"Role 'wf_related_process_user' resolved to admin account '{rel_profile.username}'. "
+            "Set REPORT_PROFILE_WF_RELATED_PROCESS_USER_USERNAME / PASSWORD in .env."
+        )
     username = session.login_as_role("wf_related_process_user")
     session.open_custom_report(ROUTE)
     return session.verify_other_user_visible(username)

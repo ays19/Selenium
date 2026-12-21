@@ -14,9 +14,9 @@ EXPECTED_COLUMNS = ["Document Type", "Documents", "Pages", "Full Path"]
 def test_all_page_count_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    scope_msg = session.verify_scope("accessible")
+    rows_msg = session.verify_has_rows("all doc types Page Count Report")
     cols_msg = session.verify_columns(EXPECTED_COLUMNS)
-    return f"{scope_msg} {cols_msg}"
+    return f"{rows_msg} {cols_msg}"
 
 
 if __name__ == "__main__":

@@ -12,8 +12,9 @@ ROUTE = "/dms/dms_report/archived-document-report/"
 
 def test_archived_document_record_report_user_scope(session: c.ReportSession) -> str:
     session.login_as_role("dms_user")
+    session._require_non_manager_account("dms_user")
     session.open_report(ROUTE)
-    return session.verify_document_type_rows()
+    return session.verify_document_type_rows(verify_text=True)
 
 
 if __name__ == "__main__":

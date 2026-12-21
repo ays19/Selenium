@@ -12,9 +12,7 @@ ROUTE = "/workflow/workflow_report/overall_monitor/"
 
 
 def test_related_process_application_activity_report(session: c.ReportSession) -> str:
-    session.login_as_role("wf_related_process_user")
-    session.open_report(ROUTE)
-    return session.verify_scope("all")
+    return session.verify_related_process_scope(ROUTE)
 
 
 if __name__ == "__main__":
