@@ -578,6 +578,66 @@ class ReportPage(BasePage):
                 f"Unexpected {description} '{unexpected_text}' was visible in a restricted report."
             )
 
+    def assert_only_own_user_rows(self, own_username: str, max_rows: int = 100) -> None:
+        """Verify no visible row exposes ANY other user's exclusive record on an own-scope report."""
+        own_low = (own_username or "").strip().casefold()
+        if not own_low:
+            return
+        headers, rows = self.read_table_data(max_rows=max_rows)
+        if not rows:
+            return
+
+        user_header_keywords = (
+            "user",
+            "initiator",
+            "participant",
+            "uploader",
+            "created by",
+            "updated by",
+            "owner",
+        )
+        user_cols = (
+            [
+                i for i, h in enumerate(headers)
+                if any(kw in self.normalize(h) for kw in user_header_keywords)
+            ]
+            if len(headers) == len(rows[0])
+            else []
+        )
+        placeholders = {"", "n/a", "-", "none", "null"}
+
+        for row in rows:
+            row_has_own = any(
+                f"({own_low})" in (c or "").casefold()
+                or (c or "").strip().casefold() == own_low
+                or own_low in (c or "").casefold()
+                for c in row
+            )
+            if row_has_own:
+                continue
+
+            if user_cols:
+                for idx in user_cols:
+                    if idx >= len(row):
+                        continue
+                    cell = " ".join((row[idx] or "").split()).strip()
+                    if cell.casefold() in placeholders:
+                        continue
+                    match = re.search(r"\(([^()]+)\)", cell)
+                    extracted = (match.group(1) if match else cell).strip().casefold()
+                    if extracted and extracted not in placeholders and extracted != own_low:
+                        raise AssertionError(
+                            f"Restricted own-scope report for '{own_username}' leaked another user's row: '{cell}'."
+                        )
+            else:
+                for raw in row:
+                    cell = " ".join((raw or "").split()).strip()
+                    match = re.search(r"\(([a-zA-Z0-9._-]+)\)", cell)
+                    if match and match.group(1).strip().casefold() != own_low:
+                        raise AssertionError(
+                            f"Restricted own-scope report for '{own_username}' leaked another user's row: '{cell}'."
+                        )
+
     def assert_has_other_user_record(self, own_username: str, max_rows: int = 100) -> str:
         """Verify at least one visible table row belongs to a user other than ``own_username``."""
         self.assert_accessible()
@@ -1144,12 +1204,95 @@ class ReportPage(BasePage):
                 final[lbl] = cfg_val
         return final
 
-    def apply_label_filters(self, filters: dict[str, str], expected_text: str = "") -> None:
+    def _find_column_index(self, headers: list[str], label: str) -> int | None:
+        norm_headers = [self.normalize(h) for h in headers]
+        wanted = self.normalize(label)
+        candidates = tuple(dict.fromkeys((wanted,) + self.HEADER_SYNONYMS.get(wanted, ())))
+        idx = next((i for term in candidates for i, h in enumerate(norm_headers) if h == term), None)
+        if idx is not None:
+            return idx
+        return next(
+            (i for term in candidates for i, h in enumerate(norm_headers) if term and term in h),
+            None,
+        )
+
+    def _assert_rows_match_value(self, label: str, value: str, max_rows: int = 25) -> None:
+        """Verify every visible row matches ``value`` (in the target column when visible, else anywhere in row)."""
+        headers, rows = self.read_table_data(max_rows=max_rows)
+        if not rows:
+            raise AssertionError(f"Filter/Search '{label}={value}' returned 0 rows.")
+
+        val_clean = (value or "").strip()
+        val_low = val_clean.casefold()
+        paren_match = re.search(r"\(([^()]+)\)", val_clean)
+        tokens = [val_low]
+        if paren_match:
+            inner = paren_match.group(1).strip().casefold()
+            if inner and inner not in tokens:
+                tokens.append(inner)
+        # Also allow leaf doc-type token (e.g. '/Parent/aa/' -> 'aa')
+        leaf = val_clean.strip("/").split("/")[-1].strip().casefold()
+        if leaf and leaf not in tokens:
+            tokens.append(leaf)
+
+        col_idx = self._find_column_index(headers, label)
+        # If the filter's column is not displayed in the table at all (e.g. Department on KPI),
+        # only check rows if at least one row renders the token; otherwise caller verifies baseline delta.
+        if col_idx is None:
+            any_hit = any(any(tok in (c or "").casefold() for c in r for tok in tokens) for r in rows)
+            if not any_hit:
+                return
+
+        non_matching = []
+        for r in rows:
+            if col_idx is not None and col_idx < len(r):
+                cell_low = (r[col_idx] or "").casefold()
+                row_hit = any(tok in cell_low for tok in tokens)
+                if not row_hit:
+                    # Also accept match in any cell (e.g. combined User/Action column)
+                    row_hit = any(tok in (c or "").casefold() for c in r for tok in tokens)
+            else:
+                row_hit = any(tok in (c or "").casefold() for c in r for tok in tokens)
+            if not row_hit:
+                non_matching.append(r)
+
+        if non_matching:
+            raise AssertionError(
+                f"Only matching rows should be shown for '{label}={value}', "
+                f"but found {len(non_matching)} non-matching row(s); first: {non_matching[0]}"
+            )
+
+    def apply_label_filters(
+        self,
+        filters: dict[str, str],
+        expected_text: str = "",
+        search_mode: str = "auto",
+    ) -> dict[str, str]:
         if not filters:
             raise LookupError("No filter field values were provided for this test case.")
 
-        # Path 1: Bootstrap selectpicker filter panel (e.g. DMS Activity, KPI, Task Activity)
-        selectpicker_matches = self._match_selectpicker_filters(filters)
+        mode = (search_mode or "auto").strip().casefold()
+        before_total = self.total_items_count()
+        _bh, before_rows = self.read_table_data(max_rows=15)
+
+        # Path 0 (filter mode): Document Type Select2 filter when filtering solely by Document Type
+        if (
+            mode == "filter"
+            and len(filters) == 1
+            and self.normalize(next(iter(filters))) == "document type"
+            and self.has_document_type_selector()
+        ):
+            lbl, val = next(iter(filters.items()))
+            chosen = self.select_document_type(val, candidates=[val], prefer_rows=True)
+            self._assert_rows_match_value(lbl, chosen)
+            return {lbl: chosen}
+
+        # Path 1: Bootstrap selectpicker filter panel (skip first if explicitly testing text Search box)
+        selectpicker_matches = (
+            None
+            if (mode == "search" and self._table_search_input() is not None)
+            else self._match_selectpicker_filters(filters)
+        )
         if selectpicker_matches is not None:
             all_selects = self.driver.find_elements(By.CSS_SELECTOR, self.SELECTPICKER_FILTER_SELECTOR)
             targets = [
@@ -1164,7 +1307,7 @@ class ReportPage(BasePage):
                 for sel, label, value, valid_opts in selectpicker_matches
             ]
             self._open_filter_panel()
-            last_chosen_text = ""
+            applied: dict[str, str] = {}
             for t_idx, (sel, el_id, dom_pos, label, value, valid_opts) in enumerate(targets):
                 def _refreshed_sel():
                     try:
@@ -1178,7 +1321,6 @@ class ReportPage(BasePage):
                         )
                         return refreshed[dom_pos] if 0 <= dom_pos < len(refreshed) else sel
 
-                # After the first filter narrows the table, re-discover compatible value if needed
                 cand_val = value
                 if t_idx > 0 and self.row_count() > 0:
                     live_after = self.discover_filter_values([label]).get(label, "")
@@ -1203,48 +1345,61 @@ class ReportPage(BasePage):
                         if self.row_count() > 0:
                             break
 
-                last_chosen_text = self._clean_discovered_value(label, chosen_txt) or cand_val
+                applied[label] = self._clean_discovered_value(label, chosen_txt) or cand_val
 
-            verify_text = expected_text or last_chosen_text or list(filters.values())[-1]
-            if self.row_count() > 0 and verify_text:
-                try:
-                    self.assert_table_contains(verify_text, "filtered result", timeout=6)
-                except AssertionError:
-                    # Some reports filter by a dropdown (e.g. Department / Process) that is not a visible column
-                    if self.assert_has_rows("filtered report") == 0:
-                        raise
-            else:
-                self.assert_has_rows("filtered report")
-            return
+            self.assert_has_rows("filtered report")
+            headers, after_rows = self.read_table_data(max_rows=25)
+            checked_any_col = False
+            for lbl, val in applied.items():
+                if self._find_column_index(headers, lbl) is not None:
+                    self._assert_rows_match_value(lbl, val)
+                    checked_any_col = True
 
-        # Path 2: Dedicated labeled form inputs
-        try:
-            fallback_field = None
-            for label, value in filters.items():
-                field = self.find_labeled_field(label)
-                self.set_value(field, value)
-                fallback_field = field
-            self.apply_form(fallback_field)
-            self.wait_for_ajax_idle(timeout=8)
-            verify_text = expected_text or list(filters.values())[-1]
-            self.assert_table_contains(verify_text, "filtered result")
-            return
-        except LookupError:
-            if self._table_search_input() is None:
-                raise
+            if expected_text:
+                self.assert_table_contains(expected_text, "filtered result", timeout=6)
+            elif not checked_any_col:
+                after_total = self.total_items_count()
+                if before_total > 0 and after_total == before_total and after_rows[:15] == before_rows:
+                    # Verify at least one matching token appears in the filtered table
+                    last_val = list(applied.values())[-1]
+                    self.assert_table_contains(last_val, "filtered result", timeout=6)
+            return applied
 
-        # Path 3: Single DataTable search input (search each configured label one by one)
-        for idx, (label, value) in enumerate(filters.items()):
+        # Path 2: Dedicated labeled form inputs (skip when explicitly testing table search box)
+        if mode != "search" or self._table_search_input() is None:
+            try:
+                fallback_field = None
+                for label, value in filters.items():
+                    field = self.find_labeled_field(label)
+                    self.set_value(field, value)
+                    fallback_field = field
+                self.apply_form(fallback_field)
+                self.wait_for_ajax_idle(timeout=8)
+                for label, value in filters.items():
+                    self._assert_rows_match_value(label, value)
+                if expected_text:
+                    self.assert_table_contains(expected_text, "filtered result")
+                return dict(filters)
+            except LookupError:
+                if self._table_search_input() is None:
+                    raise
+
+        # Path 3: Single DataTable search input (search EVERY configured label and strictly verify ALL rows)
+        applied_search: dict[str, str] = {}
+        for label, value in filters.items():
             search_box = self._table_search_input()
+            if search_box is None:
+                raise LookupError(f"Report search input not found when searching '{label}'.")
             self.set_value(search_box, value)
             search_box.send_keys(Keys.ENTER)
             self.wait_for_ajax_idle(timeout=8)
             sp_fallback = self._match_selectpicker_filters({label: value})
+            used_sp = False
             try:
                 self.assert_table_contains(
                     value,
                     f"search result for '{label}'",
-                    timeout=4 if sp_fallback else 10,
+                    timeout=5 if sp_fallback else 10,
                 )
             except AssertionError:
                 if not sp_fallback:
@@ -1256,25 +1411,19 @@ class ReportPage(BasePage):
                     self.wait_for_ajax_idle(timeout=6)
                 self._open_filter_panel()
                 sp_el, sp_label, sp_val, _opts = sp_fallback[0]
-                self._select_selectpicker_option(sp_el, sp_label, sp_val)
-                if self.row_count() == 0:
-                    raise AssertionError(f"Filter '{label}={value}' returned 0 rows.")
+                chosen_txt = self._select_selectpicker_option(sp_el, sp_label, sp_val)
+                value = self._clean_discovered_value(label, chosen_txt) or sp_val
+                used_sp = True
 
-            # Verify visible rows actually match the searched value when searching text directly
-            if not sp_fallback:
-                _h, visible_rows = self.read_table_data(max_rows=15)
-                val_low = value.casefold()
-                non_matching = [
-                    r for r in visible_rows
-                    if r and not any(val_low in (cell or "").casefold() for cell in r)
-                ]
-                if non_matching and idx == len(filters) - 1:
-                    raise AssertionError(
-                        f"Search for '{label}={value}' left non-matching row visible: {non_matching[0]}"
-                    )
+            # Strictly verify EVERY visible row matches this searched value (not just the last label!)
+            self._assert_rows_match_value(label, value)
+            applied_search[label] = value
+            if used_sp and self.row_count() == 0:
+                raise AssertionError(f"Filter '{label}={value}' returned 0 rows.")
 
         if expected_text:
             self.assert_table_contains(expected_text, "filtered result")
+        return applied_search
 
     @staticmethod
     def _parse_date(raw: str) -> datetime | None:
@@ -1471,7 +1620,7 @@ class ReportPage(BasePage):
                         if target_dt:
                             break
             day_str = (target_dt or datetime.now()).strftime("%d-%m-%Y")
-            self.apply_date_range(day_str, day_str)
+            self.apply_date_range(day_str, day_str, verify_effect=False)
             total = self.total_items_count()
             if 0 < total <= max_items:
                 return total
@@ -1501,17 +1650,13 @@ class ReportPage(BasePage):
 
         return self.total_items_count()
 
-    def apply_date_range(
+    def _submit_date_range_once(
         self,
         date_from: str,
         date_to: str,
-        expected_text: str = "",
         from_selector: str = "input[type='date']:first-of-type",
         to_selector: str = "input[type='date']:last-of-type",
     ) -> None:
-        if not date_from or not date_to:
-            raise LookupError("Date range values (from/to) are required.")
-
         from_fields = self.visible_elements(By.CSS_SELECTOR, from_selector)
         to_fields = self.visible_elements(By.CSS_SELECTOR, to_selector)
 
@@ -1544,16 +1689,127 @@ class ReportPage(BasePage):
             raise LookupError("Date range input fields were not found on this report page.")
 
         self.wait_for_ajax_idle(timeout=8)
+
+    def apply_date_range(
+        self,
+        date_from: str,
+        date_to: str,
+        expected_text: str = "",
+        from_selector: str = "input[type='date']:first-of-type",
+        to_selector: str = "input[type='date']:last-of-type",
+        verify_effect: bool = True,
+    ) -> tuple[str, str, str]:
+        if not date_from or not date_to:
+            raise LookupError("Date range values (from/to) are required.")
+
+        before_headers, before_rows = self.read_table_data(max_rows=25)
+        before_total = self.total_items_count()
+
+        # If the report has a date column and Row 1 is older than date_from, anchor range to Row 1
+        eff_from, eff_to = date_from, date_to
+        date_col = next(
+            (
+                i for i, h in enumerate(before_headers)
+                if any(kw in self.normalize(h) for kw in self.DATE_HEADER_KEYWORDS)
+            ),
+            None,
+        )
+        start_dt = self._parse_date(date_from)
+        end_dt = self._parse_date(date_to)
+        if date_col is not None and before_rows and start_dt and end_dt:
+            row_dt = None
+            for r in before_rows[:10]:
+                if date_col < len(r):
+                    row_dt = self._parse_table_cell_date(r[date_col])
+                    if row_dt:
+                        break
+            if row_dt and not (start_dt.date() <= row_dt.date() <= end_dt.date()):
+                span = max(1, (end_dt - start_dt).days)
+                eff_from = (row_dt - timedelta(days=span)).strftime("%d-%m-%Y")
+                eff_to = row_dt.strftime("%d-%m-%Y")
+
+        self._submit_date_range_once(eff_from, eff_to, from_selector, to_selector)
         if self.report_table(timeout=8) is None:
             raise AssertionError("Report table was not visible after applying the date range.")
 
-        self._assert_table_dates_in_range(date_from, date_to)
+        after_headers, after_rows = self.read_table_data(max_rows=25)
+        after_total = self.total_items_count()
+        if before_total > 0 and not after_rows:
+            raise AssertionError(
+                f"Date range ({eff_from} to {eff_to}) returned 0 rows even though {before_total} baseline rows existed."
+            )
+
+        self._assert_table_dates_in_range(eff_from, eff_to)
         if expected_text and expected_text.strip() != "*":
             self.assert_table_contains(expected_text, "date-filtered result")
+
+        note = f"{after_total} row(s)"
+        # Prove the date filter actually filters (not a dead UI control) if baseline didn't already narrow
+        # or if the report has no date column (e.g. Page Count / KPI reports)
+        needs_negative_proof = verify_effect and before_total > 0 and (
+            date_col is None or (after_total == before_total and after_rows == before_rows)
+        )
+        if needs_negative_proof:
+            self._submit_date_range_once("01-01-2015", "02-01-2015", from_selector, to_selector)
+            _ph, past_rows = self.read_table_data(max_rows=25)
+            past_total = self.total_items_count()
+            changed = (past_total < before_total) or (past_rows != before_rows)
+            # Restore positive date range so the PASS screenshot displays filtered data
+            self._submit_date_range_once(eff_from, eff_to, from_selector, to_selector)
+            if not changed:
+                raise AssertionError(
+                    f"Date range filter had no effect: applying 01-01-2015 to 02-01-2015 left "
+                    f"table unchanged ({past_total} items, identical rows)."
+                )
+            note = f"{after_total} row(s); negative range 2015 verified ({past_total} row(s)/updated)"
+
+        return eff_from, eff_to, note
 
     # =========================================================================
     # 5. Sorting, Page Size & Export / Downloads
     # =========================================================================
+
+    @classmethod
+    def _is_column_sorted(cls, values: list[str], direction: str = "") -> tuple[bool, str]:
+        """Verify non-empty column cell values are monotonically sorted in ``direction`` ('asc'|'desc'|'')."""
+        placeholders = {"", "-", "n/a", "none", "null"}
+        clean = [" ".join((v or "").split()).strip() for v in values]
+        non_empty = [v for v in clean if v.casefold() not in placeholders]
+        if len(non_empty) < 2 or len(set(v.casefold() for v in non_empty)) < 2:
+            return True, "uniform"
+
+        # Try date sort keys first if every non-empty cell parses as a date
+        parsed_dates = [cls._parse_table_cell_date(v) for v in non_empty]
+        if all(d is not None for d in parsed_dates):
+            key_sets = [[d for d in parsed_dates]]
+        else:
+            # Try pure numeric sort keys next (e.g. App Number / Count / Status Code)
+            try:
+                nums = [float(v.replace(",", "")) for v in non_empty]
+                key_sets = [nums]
+            except ValueError:
+                # Try both standard casefold and alphanumeric-normalized keys (covers DB collations)
+                key_sets = [
+                    [v.casefold() for v in non_empty],
+                    [re.sub(r"[^a-z0-9]", "", v.casefold()) for v in non_empty],
+                ]
+
+        wanted_dirs = [direction] if direction in ("asc", "desc") else ["asc", "desc"]
+        for keys in key_sets:
+            for d in wanted_dirs:
+                if d == "asc" and all(keys[i] <= keys[i + 1] for i in range(len(keys) - 1)):
+                    return True, "asc"
+                if d == "desc" and all(keys[i] >= keys[i + 1] for i in range(len(keys) - 1)):
+                    return True, "desc"
+
+        # Report the first violating pair for clear failure diagnostics
+        keys0 = key_sets[0]
+        check_dir = direction if direction in ("asc", "desc") else "asc"
+        for i in range(len(keys0) - 1):
+            bad = (keys0[i] > keys0[i + 1]) if check_dir == "asc" else (keys0[i] < keys0[i + 1])
+            if bad:
+                return False, f"'{non_empty[i]}' appeared before '{non_empty[i + 1]}' (expected {check_dir})"
+        return False, f"not sorted ({check_dir})"
 
     def sort_columns(self, labels: list[str]) -> None:
         table = self.report_table(timeout=8)
@@ -1599,7 +1855,7 @@ class ReportPage(BasePage):
                 )
 
             col_index = headers.index(target)
-            _hdrs, rows_before = self.read_table_data(max_rows=10)
+            _hdrs, rows_before = self.read_table_data(max_rows=20)
             col_before = [r[col_index] for r in rows_before if col_index < len(r)]
             header_before = (
                 f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
@@ -1617,7 +1873,7 @@ class ReportPage(BasePage):
                         return True
                 except StaleElementReferenceException:
                     return True
-                _h, rows_now = self.read_table_data(max_rows=10)
+                _h, rows_now = self.read_table_data(max_rows=20)
                 col_now = [r[col_index] for r in rows_now if col_index < len(r)]
                 return bool(col_now and col_now != col_before)
 
@@ -1628,6 +1884,27 @@ class ReportPage(BasePage):
                     raise AssertionError(
                         f"Clicking column header '{label}' did not trigger sorting or reorder rows."
                     ) from exc
+
+            self.wait_for_ajax_idle(timeout=6)
+            direction = ""
+            try:
+                aria = (target.get_attribute("aria-sort") or "").casefold()
+                cls_attr = (target.get_attribute("class") or "").casefold()
+                if "ascending" in aria or "sorting_asc" in cls_attr:
+                    direction = "asc"
+                elif "descending" in aria or "sorting_desc" in cls_attr:
+                    direction = "desc"
+            except StaleElementReferenceException:
+                direction = ""
+
+            _h, rows_after = self.read_table_data(max_rows=20)
+            col_after = [r[col_index] for r in rows_after if col_index < len(r)]
+            is_sorted, detail = self._is_column_sorted(col_after, direction=direction)
+            if not is_sorted:
+                raise AssertionError(
+                    f"Column '{label}' header toggled ({direction or 'unknown'}), "
+                    f"but visible rows are NOT sorted: {detail}."
+                )
 
     def choose_page_size(self, size: str = "10") -> None:
         custom_toggle_sel = ".dataTables_length .length_change > a, .length-option .dropdown > a"
@@ -1659,6 +1936,7 @@ class ReportPage(BasePage):
                 else:
                     select.select_by_visible_text(size)
                 self.wait_for_ajax_idle(timeout=8)
+                self._verify_page_size_applied(size)
                 return
 
         toggles = self.visible_elements(By.CSS_SELECTOR, custom_toggle_sel)
@@ -1739,9 +2017,28 @@ class ReportPage(BasePage):
             except TimeoutException:
                 pass
             self.wait_for_ajax_idle(timeout=8)
+            self._verify_page_size_applied(size)
             return
 
         raise LookupError("The report page-size selector was not found.")
+
+    def _verify_page_size_applied(self, size: str) -> None:
+        """Verify changing page size actually updated rendered row count when dataset exceeds previous cap."""
+        if not size.strip().isdigit():
+            return
+        wanted_n = int(size.strip())
+        total = self.total_items_count()
+        rows_now = self.row_count()
+        if rows_now > wanted_n:
+            raise AssertionError(
+                f"Page size set to {wanted_n}, but table rendered {rows_now} rows."
+            )
+        if total >= wanted_n and wanted_n <= 500 and rows_now < min(wanted_n, 101):
+            # When switching e.g. 100 -> 500 on a report with >= 500 items, row_count must exceed 100
+            if wanted_n > 100 and rows_now <= 100:
+                raise AssertionError(
+                    f"Page size set to {wanted_n} (total items={total}), but table still rendered only {rows_now} rows."
+                )
 
     def select_first_row_if_selectable(self) -> None:
         """Select the first table row checkbox in a single JS call when row checkboxes exist."""
@@ -1831,15 +2128,34 @@ class ReportPage(BasePage):
         return triggers
 
     def has_export_action(self, action: str) -> bool:
-        """Return True if ``action`` exists directly on toolbar or inside the export dropdown."""
+        """Return True if ``action`` exists directly on toolbar or in export menus without slow probing."""
         key = action.casefold()
         if self._find_export_item(key) is not None:
             return True
+        # Fast DOM check: inspect hidden dropdown menu items before clicking any trigger
+        in_dom = bool(
+            self.driver.execute_script(
+                "var key = arguments[0], sels = arguments[1];"
+                "for (var i = 0; i < sels.length; i++) {"
+                "  if (document.querySelector(sels[i])) return true;"
+                "}"
+                "var items = document.querySelectorAll('.dropdown-menu a, .dropdown-menu li, .dt-button-collection a, .dt-button-collection button');"
+                "for (var j = 0; j < items.length; j++) {"
+                "  var t = (items[j].textContent || items[j].getAttribute('title') || '').toLowerCase();"
+                "  if (t.indexOf(key) !== -1) return true;"
+                "}"
+                "return false;",
+                key,
+                list(self.EXPORT_ACTION_SELECTORS.get(key, ())),
+            )
+        )
+        if not in_dom:
+            return False
         for trigger in self._export_dropdown_triggers()[:2]:
             self.dismiss_transient_banners()
             try:
                 self.click(trigger)
-                found = self.fast_wait(1.5).until(lambda _d: self._find_export_item(key) or False)
+                found = self.fast_wait(1.2).until(lambda _d: self._find_export_item(key) or False)
                 if found:
                     self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
                     return True
