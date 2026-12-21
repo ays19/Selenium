@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
@@ -34,6 +34,47 @@ for _p in (str(PROJECT_ROOT), str(FOLDER)):
 LOG_DIR = FOLDER / "logs"
 TIMEOUT_SECONDS = 600
 _PRINT_LOCK = threading.Lock()
+_STREAM_LOCAL = threading.local()
+
+
+class _ThreadLocalStream:
+    """Thread-safe stdout/stderr proxy so parallel worker threads capture logs without colliding."""
+
+    def __init__(self, fallback):
+        self._fallback = fallback
+
+    def _target(self):
+        return getattr(_STREAM_LOCAL, "buf", None) or self._fallback
+
+    def write(self, s):
+        return self._target().write(s)
+
+    def flush(self):
+        return self._target().flush()
+
+    def __getattr__(self, name):
+        return getattr(self._fallback, name)
+
+
+@contextmanager
+def _install_thread_local_streams():
+    orig_out, orig_err = sys.stdout, sys.stderr
+    sys.stdout = _ThreadLocalStream(orig_out)
+    sys.stderr = _ThreadLocalStream(orig_err)
+    try:
+        yield orig_out
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+
+
+@contextmanager
+def _capture_thread_output(buf: io.StringIO):
+    prev = getattr(_STREAM_LOCAL, "buf", None)
+    _STREAM_LOCAL.buf = buf
+    try:
+        yield
+    finally:
+        _STREAM_LOCAL.buf = prev
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -235,7 +276,7 @@ def _run_worker_batch(
                     raise_exit=False,
                 )
                 c.set_runner_context(ctx)
-                with redirect_stdout(buf), redirect_stderr(buf):
+                with _capture_thread_output(buf):
                     runpy.run_path(str(file), run_name="__main__")
                 outcome = ctx.last_outcome
                 if outcome is not None:
@@ -331,25 +372,26 @@ def main(argv: list[str] | None = None) -> int:
 
         chunks = partition_round_robin(numbered, workers)
         raw_records = []
-        if workers == 1:
-            raw_records.extend(
-                _run_worker_batch(1, chunks[0], len(numbered), args.fresh_browser, args.no_excel)
-            )
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(
-                        _run_worker_batch,
-                        w_idx,
-                        chunk,
-                        len(numbered),
-                        args.fresh_browser,
-                        args.no_excel,
-                    )
-                    for w_idx, chunk in enumerate(chunks, start=1)
-                ]
-                for fut in as_completed(futures):
-                    raw_records.extend(fut.result())
+        with _install_thread_local_streams():
+            if workers == 1:
+                raw_records.extend(
+                    _run_worker_batch(1, chunks[0], len(numbered), args.fresh_browser, args.no_excel)
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(
+                            _run_worker_batch,
+                            w_idx,
+                            chunk,
+                            len(numbered),
+                            args.fresh_browser,
+                            args.no_excel,
+                        )
+                        for w_idx, chunk in enumerate(chunks, start=1)
+                    ]
+                    for fut in as_completed(futures):
+                        raw_records.extend(fut.result())
 
         # Sort outcomes back into canonical rep001..rep102 order for summary & Excel batch save
         by_name = {file.name: (file.stem, st, outcome) for file, st, _sec, outcome in raw_records}
