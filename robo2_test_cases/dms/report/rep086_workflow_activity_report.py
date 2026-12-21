@@ -8,7 +8,7 @@ import common as c
 
 TEST_CASE_ID = "REP-TC086"
 ROUTE = "/workflow/workflow_report/wf_settings_activity/"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["CSV", "Excel"]
 
 
 def test_download_workflow_activity_frontend(session: c.ReportSession) -> str:

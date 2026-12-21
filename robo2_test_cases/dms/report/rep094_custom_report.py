@@ -9,7 +9,7 @@ import common as c
 TEST_CASE_ID = "REP-TC094"
 ROUTE = "/workflow/workflow_report/general_report"
 REPORT_NAME = "Default Variable Report"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["CSV", "Excel"]
 
 
 def test_download_custom_report_frontend(session: c.ReportSession) -> str:

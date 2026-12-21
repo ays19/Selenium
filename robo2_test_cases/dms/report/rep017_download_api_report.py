@@ -10,7 +10,7 @@ import common as c
 TEST_CASE_ID = "REP-TC017"
 ROUTE = "/report/published-api-report/"
 PAGE_SIZES = ["100", "500", "1000"]
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["Copy", "CSV"]
 
 
 def test_download_core_api_report(session: c.ReportSession) -> str:

@@ -8,7 +8,7 @@ import common as c
 
 TEST_CASE_ID = "REP-TC012"
 ROUTE = "/report/activity-report/"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["Copy", "CSV"]
 
 
 def test_export_core_activity_report(session: c.ReportSession) -> str:

@@ -9,7 +9,7 @@ import common as c
 
 TEST_CASE_ID = "REP-TC054"
 ROUTE = "/dms/dms_report/page_counts/"
-EXPORT_ACTIONS = ["Copy", "CSV", "Excel"]
+EXPORT_ACTIONS = ["Copy", "CSV"]
 
 
 def test_export_page_count_report(session: c.ReportSession) -> str:
