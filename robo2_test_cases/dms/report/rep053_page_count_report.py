@@ -14,7 +14,9 @@ FILTER_LABELS = ["Document Type"]
 def test_filter_page_count_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.search_or_filter(FILTER_LABELS, report_key="page_count")
+    return session.search_or_filter(
+        FILTER_LABELS, report_key="page_count", search_mode="filter"
+    )
 
 
 if __name__ == "__main__":

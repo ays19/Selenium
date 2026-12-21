@@ -14,7 +14,9 @@ FILTER_LABELS = ["User", "Department"]
 def test_filter_kpi_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.search_or_filter(FILTER_LABELS, report_key="kpi_filter")
+    return session.search_or_filter(
+        FILTER_LABELS, report_key="kpi_filter", search_mode="filter"
+    )
 
 
 if __name__ == "__main__":

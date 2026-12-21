@@ -14,7 +14,9 @@ FILTER_LABELS = ["User"]
 def test_filter_task_activity_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.search_or_filter(FILTER_LABELS, report_key="task_activity")
+    return session.search_or_filter(
+        FILTER_LABELS, report_key="task_activity", search_mode="filter"
+    )
 
 
 if __name__ == "__main__":

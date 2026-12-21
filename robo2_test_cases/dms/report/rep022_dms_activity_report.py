@@ -14,7 +14,9 @@ FILTER_LABELS = ["All Operation", "All Users"]
 def test_filter_dms_activity_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.search_or_filter(FILTER_LABELS, report_key="dms_activity_filter")
+    return session.search_or_filter(
+        FILTER_LABELS, report_key="dms_activity_filter", search_mode="filter"
+    )
 
 
 if __name__ == "__main__":
