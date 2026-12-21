@@ -18,6 +18,7 @@ def test_filter_auto_approval_report(session: c.ReportSession) -> str:
         FILTER_LABELS,
         report_key="auto_approval",
         fallback_map={"Status": "User"},
+        search_mode="filter",
     )
 
 

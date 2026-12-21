@@ -15,7 +15,9 @@ FILTER_LABELS = ["Status", "Initiator Name"]
 def test_filter_custom_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_custom_report(ROUTE, report_name=REPORT_NAME)
-    return session.search_or_filter(FILTER_LABELS, report_key="custom_report_filter")
+    return session.search_or_filter(
+        FILTER_LABELS, report_key="custom_report_filter", search_mode="filter"
+    )
 
 
 if __name__ == "__main__":
