@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 import traceback
 from typing import Callable, Sequence
 
@@ -308,7 +309,8 @@ class ReportSession:
                 self.report_page.assert_table_not_contains(
                     other_text, "another user's record", allow_with_text=own_text
                 )
-                return f"Role '{role}': sees own record ('{own_text}') and cannot see '{other_text}'."
+                self.report_page.assert_only_own_user_rows(own_text)
+                return f"Role '{role}': sees own record ('{own_text}') and no other user's records."
 
             if visibility == "all":
                 current_user = (self.current_username or get_profile(role).username).strip()
@@ -335,6 +337,58 @@ class ReportSession:
         return (
             f"Role '{self.current_role}': verified another user's record "
             f"('{other_user}') is visible for '{current_user}'."
+        )
+
+    def verify_related_process_scope(
+        self,
+        route: str,
+        role_key: str = "wf_related_process_user",
+        require_own_record: bool = False,
+        check_restricted_vs_admin: bool = True,
+    ) -> str:
+        """
+        Verify a 'Related Process Information' user sees other users' rows from their
+        assigned process(es) while remaining restricted compared to wf_admin's all-process total.
+        """
+        rel_profile = get_profile(role_key)
+        admin_profile = get_profile("wf_admin")
+        if rel_profile.username.strip().casefold() == admin_profile.username.strip().casefold():
+            raise BlockedTest(
+                f"Role '{role_key}' resolved to admin account '{rel_profile.username}'. "
+                f"Set REPORT_PROFILE_{role_key.upper()}_USERNAME / PASSWORD in .env."
+            )
+
+        admin_total = 0
+        if check_restricted_vs_admin:
+            self.login_as_role("wf_admin")
+            self.open_report(route)
+            admin_total = self.report_page.total_items_count()
+            if admin_total == 0:
+                raise AssertionError("Expected wf_admin baseline rows > 0, got 0.")
+
+        username = self.login_as_role(role_key)
+        self.open_report(route)
+        if require_own_record:
+            with self.step(f"Verify own activity record for '{username}' is visible"):
+                self.report_page.assert_table_contains(username, "own activity record")
+
+        other_user = self.report_page.assert_has_other_user_record(username)
+        rel_total = self.report_page.total_items_count()
+        if check_restricted_vs_admin and rel_total >= admin_total:
+            raise AssertionError(
+                f"Expected restricted assigned-process scope for '{username}' ({role_key}), "
+                f"but saw {rel_total} total item(s) vs wf_admin's {admin_total} (unassigned processes may be leaked)."
+            )
+
+        scope_note = (
+            f" ({rel_total} item(s) vs wf_admin's {admin_total})"
+            if check_restricted_vs_admin
+            else f" ({rel_total} item(s))"
+        )
+        own_note = f" + own record '{username}'" if require_own_record else ""
+        return (
+            f"Role '{role_key}' ('{username}'): sees assigned-process record for '{other_user}'"
+            f"{own_note}{scope_note}."
         )
 
     def verify_user_dropdown_scope(self, visibility: str) -> str:
@@ -375,22 +429,40 @@ class ReportSession:
             )
 
     def filter_by_user(self, username: str = "") -> str:
-        """Select a user from the report's user dropdown and verify filtered rows load."""
+        """Select a user from the report's user dropdown and verify filtered rows load and respond."""
         _own, other = expected_scope_texts(self.current_role)
+        # Prefer a non-current user first (e.g. general user 'ahsan') so filtering changes the baseline row set
         candidates = [u.strip() for u in (username, _own, other, self.current_username) if u and u.strip()]
         if not candidates:
             raise BlockedTest("No target username available for user filter.")
 
+        before_total = self.report_page.total_items_count()
+        before_headers, before_rows = self.report_page.read_table_data(max_rows=25)
+
         last_err: Exception | None = None
+        fallback_result: tuple[str, int] | None = None
         for target in dict.fromkeys(candidates):
             try:
                 with self.step(f"Filter report by user '{target}'"):
                     selected = self.report_page.select_user_from_dropdown(target)
                     count = self.report_page.assert_has_rows(f"user '{selected}'")
-                return f"Filtered by user '{selected}' ({count} row(s) visible)."
+                    after_total = self.report_page.total_items_count()
+                    after_headers, after_rows = self.report_page.read_table_data(max_rows=25)
+                    if self.report_page._find_column_index(after_headers, "User") is not None:
+                        self.report_page._assert_rows_match_value("User", target)
+                        return f"Filtered by user '{selected}' ({count} row(s) visible, all matching)."
+                    if before_total == 0 or after_total != before_total or after_rows != before_rows:
+                        return (
+                            f"Filtered by user '{selected}' ({count} row(s) visible; "
+                            f"baseline was {before_total})."
+                        )
+                    fallback_result = (selected, count)
             except (LookupError, AssertionError) as exc:
                 last_err = exc
                 continue
+        if fallback_result is not None:
+            selected, count = fallback_result
+            return f"Filtered by user '{selected}' ({count} row(s) visible)."
         if last_err:
             raise last_err
         raise BlockedTest("Could not filter report by any configured user.")
@@ -402,8 +474,9 @@ class ReportSession:
         expected_text: str = "",
         optional_labels: Sequence[str] = (),
         fallback_map: dict[str, str] | None = None,
+        search_mode: str = "auto",
     ) -> str:
-        """Apply data-driven + live-validated search/filter values and verify matching rows."""
+        """Apply data-driven + live-validated search/filter values and strictly verify matching rows."""
         active_labels = self.report_page.resolve_available_labels(
             labels,
             optional_labels=set(optional_labels),
@@ -422,10 +495,12 @@ class ReportSession:
         ordered_filters = {lbl: validated[lbl] for lbl in active_labels}
         expected_row = (expected_text or data_expected).strip()
 
-        with self.step(f"Search/Filter report by: {', '.join(active_labels)}"):
-            self.report_page.apply_label_filters(ordered_filters, expected_row)
-        summary_pairs = ", ".join(f"{k}='{v}'" for k, v in ordered_filters.items())
-        return f"Searched/Filtered by {summary_pairs} and verified matching rows."
+        with self.step(f"Search/Filter report ({search_mode}) by: {', '.join(active_labels)}"):
+            applied = self.report_page.apply_label_filters(
+                ordered_filters, expected_row, search_mode=search_mode
+            )
+        summary_pairs = ", ".join(f"{k}='{v}'" for k, v in (applied or ordered_filters).items())
+        return f"Searched/Filtered by {summary_pairs} and verified all visible rows match."
 
     def filter_by_date(
         self,
@@ -442,19 +517,49 @@ class ReportSession:
             )
 
         with self.step(f"Filter by date range ({date_from} to {date_to})"):
-            self.report_page.apply_date_range(
+            eff_from, eff_to, note = self.report_page.apply_date_range(
                 date_from,
                 date_to,
                 expected_text=expected_text,
                 from_selector=from_sel,
                 to_selector=to_sel,
             )
-        return f"Applied date range ({date_from} to {date_to}) and verified results."
+        return f"Applied date range ({eff_from} to {eff_to}) and verified results ({note})."
 
     def sort_by(self, columns: list[str]) -> str:
         with self.step(f"Sort report columns: {', '.join(columns)}"):
             self.report_page.sort_columns(columns)
         return f"Verified sorting on columns: {', '.join(columns)}."
+
+    @staticmethod
+    def _verify_downloaded_file(file_path: Path) -> int:
+        """Verify downloaded export file exists, is non-empty, and has valid format bytes."""
+        deadline = time.monotonic() + 3.0
+        size = 0
+        while True:
+            if file_path.is_file():
+                size = file_path.stat().st_size
+                if size > 0:
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        if not file_path.is_file() or size <= 0:
+            raise AssertionError(f"Downloaded export file '{file_path.name}' is empty (0 bytes).")
+        ext = file_path.suffix.lower()
+        if ext == ".xlsx":
+            with open(file_path, "rb") as fh:
+                magic = fh.read(2)
+            if magic != b"PK":
+                raise AssertionError(
+                    f"Downloaded Excel file '{file_path.name}' is not a valid .xlsx archive ({size} bytes)."
+                )
+        elif ext == ".csv":
+            with open(file_path, "rb") as fh:
+                sample = fh.read(512).strip()
+            if not sample:
+                raise AssertionError(f"Downloaded CSV file '{file_path.name}' contains only whitespace.")
+        return size
 
     def export(
         self,
@@ -463,14 +568,15 @@ class ReportSession:
         requested_download: bool = False,
         mode: str = "auto",
         optional_actions: Sequence[str] = (),
+        download_from_queue: bool = False,
     ) -> str:
         """
-        Execute Copy / CSV / Excel / Print export actions.
+        Execute Copy / CSV / Excel / Print export actions with real verification.
 
         ``mode``:
-        - ``"auto"``     -> direct download or queued Requested Downloads (checks Requested Downloads if queued)
-        - ``"frontend"`` -> targets client-side export controls and requires direct file download
-        - ``"backend"``  -> targets backend export controls and verifies Requested Downloads entry
+        - ``"auto"``     -> direct download or queued Requested Downloads (diffs before/after if queued)
+        - ``"frontend"`` -> targets client-side export controls and requires non-empty direct file download
+        - ``"backend"``  -> targets backend export controls and verifies a BRAND-NEW Requested Downloads entry
         """
         self.ensure_rows_for_export()
         if mode == "frontend":
@@ -493,9 +599,14 @@ class ReportSession:
             if opt_act not in effective_actions and self.report_page.has_export_action(opt_act):
                 effective_actions.append(opt_act)
 
-        downloaded: list[Path] = []
-        queued_download = False
         allow_queued = mode != "frontend"
+        # Snapshot Requested Downloads via same-origin fetch BEFORE exporting so stale rows can NEVER false-pass
+        before_req_snapshot: set[str] | None = None
+        if allow_queued and any(a.casefold() in {"csv", "excel"} for a in effective_actions):
+            before_req_snapshot = self.downloads_page.snapshot_existing(REQUESTED_DOWNLOAD_URL)
+
+        downloaded: list[tuple[Path, int]] = []
+        queued_download = False
 
         with self.step(f"Execute export actions ({mode}): {', '.join(effective_actions)}"):
             for action in effective_actions:
@@ -505,6 +616,23 @@ class ReportSession:
                     self.driver.execute_script(
                         "window.__reportPrintCalled=false; "
                         "window.print=function(){window.__reportPrintCalled=true;};"
+                    )
+                elif act_low == "copy":
+                    self.driver.execute_script(
+                        "window.__reportCopyDetected=false;"
+                        "if (!window.__origExecCmd) { window.__origExecCmd = document.execCommand.bind(document); }"
+                        "document.execCommand = function(cmd) {"
+                        "  if (String(cmd || '').toLowerCase() === 'copy') window.__reportCopyDetected = true;"
+                        "  return window.__origExecCmd.apply(document, arguments);"
+                        "};"
+                        "if (navigator.clipboard && navigator.clipboard.writeText && !navigator.clipboard.__wrapped) {"
+                        "  var _origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);"
+                        "  navigator.clipboard.writeText = function() {"
+                        "    window.__reportCopyDetected = true;"
+                        "    return _origWrite.apply(navigator.clipboard, arguments);"
+                        "  };"
+                        "  navigator.clipboard.__wrapped = true;"
+                        "}"
                     )
 
                 self.report_page.click_action(action, mode=mode)
@@ -523,7 +651,8 @@ class ReportSession:
                         if file_path is None:
                             queued_download = True
                         else:
-                            downloaded.append(file_path)
+                            size = self._verify_downloaded_file(file_path)
+                            downloaded.append((file_path, size))
                     except TimeoutError:
                         if requested_download or mode == "backend":
                             queued_download = True
@@ -534,27 +663,58 @@ class ReportSession:
                         lambda d: bool(d.execute_script("return window.__reportPrintCalled === true"))
                     )
                 elif act_low == "copy":
-                    self.report_page.assert_accessible()
+                    def _copy_confirmed(d) -> bool:
+                        return bool(
+                            d.execute_script(
+                                "if (window.__reportCopyDetected) return true;"
+                                "var info = document.querySelector('#datatables_buttons_info, .dt-button-info');"
+                                "if (info && info.getClientRects().length) return true;"
+                                "var toasts = document.querySelectorAll('[data-notify], .toast, .alert, .ant-message');"
+                                "for (var i = 0; i < toasts.length; i++) {"
+                                "  if (!toasts[i].getClientRects().length) continue;"
+                                "  var t = (toasts[i].textContent || '').toLowerCase();"
+                                "  if (t.indexOf('copi') !== -1 || t.indexOf('clipboard') !== -1) return true;"
+                                "}"
+                                "return false;"
+                            )
+                        )
 
-        # Verify Requested Downloads when explicitly testing backend queue or when an export queued
+                    try:
+                        self.report_page.fast_wait(4).until(_copy_confirmed)
+                    except Exception as exc:
+                        raise AssertionError(
+                            "Clicking 'Copy' did not invoke clipboard copy or display a copy confirmation."
+                        ) from exc
+
+        # Verify a BRAND-NEW entry in Requested Downloads when backend/queued export was used
         verify_requested = (mode == "backend") or queued_download or (requested_download and not downloaded)
-        req_entry = ""
+        req_entry_text = ""
         if verify_requested:
-            with self.step("Verify entry in Requested Downloads page"):
-                self.downloads_page.open(REQUESTED_DOWNLOAD_URL)
-                req_entry = self.downloads_page.assert_download_request_visible(EXPECTED_DOWNLOAD_TEXT)
+            with self.step("Verify NEW entry in Requested Downloads page"):
+                new_entry = self.downloads_page.wait_for_new_download_entry(
+                    REQUESTED_DOWNLOAD_URL,
+                    before_snapshot=before_req_snapshot,
+                    expected_text=EXPECTED_DOWNLOAD_TEXT,
+                    timeout=45.0,
+                )
+                req_entry_text = str(new_entry.get("text") or "New Requested Download")
+                if download_from_queue:
+                    with self.step("Download generated report file from Requested Downloads"):
+                        q_path = self.downloads_page.download_entry(new_entry, download_dir, timeout=30.0)
+                        q_size = self._verify_downloaded_file(q_path)
+                        downloaded.append((q_path, q_size))
 
-        downloaded_names = [p.name for p in downloaded]
+        downloaded_labels = [f"{p.name} ({sz} B)" for p, sz in downloaded]
         # Clean up temporary exported report files from worker download dir after verifying size > 0
-        for fp in downloaded:
+        for fp, _sz in downloaded:
             try:
                 if fp.is_file() and fp.parent.resolve() == download_dir.resolve():
                     fp.unlink(missing_ok=True)
             except OSError:
                 pass
 
-        files_info = f" Downloaded: {', '.join(downloaded_names)}." if downloaded_names else ""
-        req_info = f" Verified in Requested Downloads ({req_entry[:60]})." if verify_requested else ""
+        files_info = f" Downloaded: {', '.join(downloaded_labels)}." if downloaded_labels else ""
+        req_info = f" Verified NEW Requested Download ({req_entry_text[:70]})." if verify_requested else ""
         return f"Completed export actions ({', '.join(effective_actions)}).{files_info}{req_info}"
 
 
@@ -668,7 +828,7 @@ def attach_failure_diagnostics(
 def short(error: BaseException) -> str:
     lines = str(error).splitlines()
     first = lines[0].strip()[:140] if lines else ""
-    if not first:
+    if not first or first.lower() in ("message:", "message"):
         try:
             frames = [
                 f for f in traceback.extract_tb(error.__traceback__)
