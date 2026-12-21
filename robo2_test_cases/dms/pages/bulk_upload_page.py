@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from selenium.common.exceptions import TimeoutException, UnexpectedAlertPresentException
+from selenium.common.exceptions import TimeoutException, UnexpectedAlertPresentException, WebDriverException
 from selenium.webdriver import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
@@ -338,9 +338,31 @@ class BulkUploadPage(BasePage):
         try:
             if files:
                 folder = tempfile.mkdtemp(prefix="AUTO_bulk_")
+                copied_files: list[str] = []
                 for path in files:
-                    shutil.copy(path, folder)
-                self.driver.find_element(By.ID, "uploadable_files").send_keys(folder)
+                    dst = os.path.join(folder, os.path.basename(path))
+                    shutil.copy(path, dst)
+                    copied_files.append(dst)
+                upload_input = WebDriverWait(self.driver, 10).until(
+                    EC.presence_of_element_located((By.ID, "uploadable_files"))
+                )
+                self.driver.execute_script(
+                    "arguments[0].value = ''; arguments[0].style.display='block'; arguments[0].style.visibility='visible';",
+                    upload_input,
+                )
+                try:
+                    upload_input.send_keys(folder)
+                except WebDriverException:
+                    # ChromeDriver intermittently fails JS evaluation on webkitdirectory folder paths;
+                    # fall back to standard multi-file selection with the explicit copied file paths.
+                    self.driver.execute_script(
+                        "arguments[0].removeAttribute('webkitdirectory');"
+                        "arguments[0].removeAttribute('directory');"
+                        "arguments[0].removeAttribute('mozdirectory');"
+                        "arguments[0].multiple = true;",
+                        upload_input,
+                    )
+                    upload_input.send_keys("\n".join(copied_files))
                 self.wait_for_ajax_idle(timeout=5)
 
             self.click(self.driver.find_element(By.ID, "start_upload"))
