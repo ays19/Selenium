@@ -35,7 +35,7 @@ from selenium.webdriver.support.ui import WebDriverWait  # noqa: E402
 
 from configurable import configurable_config as cfg  # noqa: E402
 from configurable.pages.login_page import LoginPage  # noqa: E402
-from configurable.pages.user_management_page import UserManagementPage  # noqa: E402
+from configurable.pages.user_management_page import FeatureDisabledError, UserManagementPage  # noqa: E402
 from report.pages.base_page import POLL_INTERVAL  # noqa: E402
 
 ALLURE_DIR = cfg.ALLURE_RESULTS_DIR
@@ -241,6 +241,26 @@ class ConfigurableSession:
         with self.step(f"Open route: {route}"):
             self.user_page.open(self.base_url, route)
 
+    def ensure_maker_checker_enabled(self) -> None:
+        """Verify User Approval Requests is enabled on the server (raises FeatureDisabledError/Blocked if off)."""
+        with self.step("Verify User Approval Requests feature is enabled on server"):
+            self.user_page.open(self.base_url, cfg.APPROVAL_ROUTE)
+
+    def cleanup_pending_request(self, username: str, *, require_update: bool = False, reason: str = "Automated QA cleanup") -> None:
+        """Best-effort cleanup rejecting a temporary pending request so tests remain idempotent."""
+        if not username:
+            return
+        for role in ("user_checker", "admin", "maker_checker"):
+            try:
+                self.login_as_role(role)
+                self.user_page.open(self.base_url, cfg.APPROVAL_ROUTE)
+                self.user_page.search_table(username)
+                self.user_page.select_pending_row_for(username, require_update=require_update)
+                self.user_page.reject_selected_request(reason)
+                return
+            except Exception:
+                continue
+
 
 def start_browser(
     use_sso_profile: bool = False,
@@ -272,15 +292,13 @@ def start_browser(
         if profile_dir:
             opts.add_argument(f"--profile-directory={profile_dir}")
 
-    if cfg.is_headless() and not use_sso_profile:
+    sso_headless = cfg.env_bool("CONFIGURABLE_SSO_HEADLESS", default=False)
+    if (cfg.is_headless() and not use_sso_profile) or (use_sso_profile and sso_headless):
         opts.add_argument("--headless=new")
         opts.add_argument("--window-size=1920,1080")
         opts.add_argument("--disable-gpu")
-    elif not cfg.is_headless():
-        opts.add_argument("--start-maximized")
     else:
-        opts.add_argument("--headless=new")
-        opts.add_argument("--window-size=1920,1080")
+        opts.add_argument("--start-maximized")
 
     prefs = {
         "download.default_directory": str(dl_dir),
@@ -474,6 +492,24 @@ def write_results_batch(outcomes: Sequence[TestOutcome]) -> None:
         wb.close()
 
 
+def short_error(error: BaseException) -> str:
+    lines = str(error).splitlines()
+    first = lines[0].strip()[:220] if lines else ""
+    if not first or first.lower() in ("message:", "message", "message: none"):
+        try:
+            frames = [
+                f for f in traceback.extract_tb(error.__traceback__)
+                if "site-packages" not in f.filename
+                and f.name not in ("run_configurable_test", "<module>", "<lambda>")
+            ]
+            if frames:
+                chain = " > ".join(f.name for f in frames)
+                first = f"happened in {chain} (line {frames[-1].lineno})"
+        except Exception:
+            pass
+    return f"{type(error).__name__}: {first}"
+
+
 def run_configurable_test(
     test_case_id: str,
     route: str,
@@ -512,8 +548,8 @@ def run_configurable_test(
         allure_writer.attach_png(shot, "Pass Evidence")
         status = "passed"
         excel_status = "Pass"
-    except (cfg.ConfigurableConfigError, BlockedTest) as exc:
-        actual = str(exc)
+    except (cfg.ConfigurableConfigError, BlockedTest, FeatureDisabledError) as exc:
+        actual = f"Blocked - {exc}" if not str(exc).startswith("Blocked") else str(exc)
         status = "skipped"
         excel_status = "Blocked"
         if driver:
@@ -524,7 +560,7 @@ def run_configurable_test(
                 pass
         allure_writer.attach_text(actual, "Execution prerequisite")
     except Exception as exc:
-        actual = f"{type(exc).__name__}: {exc}"
+        actual = short_error(exc)
         tb_text = traceback.format_exc()
         status = "failed" if isinstance(exc, AssertionError) else "broken"
         excel_status = "Fail"

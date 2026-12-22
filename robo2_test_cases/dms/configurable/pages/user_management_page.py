@@ -1,7 +1,9 @@
 """Page Object for User Management: Users & User Approval Requests panels (fast atomic-JS POM)."""
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
+import re
 import time
 
 from selenium.common.exceptions import (
@@ -9,6 +11,7 @@ from selenium.common.exceptions import (
     ElementNotInteractableException,
     StaleElementReferenceException,
     TimeoutException,
+    WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -16,6 +19,10 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from report.pages.base_page import POLL_INTERVAL, BasePage
+
+
+class FeatureDisabledError(RuntimeError):
+    """Raised when a configurable server feature (e.g. User Maker-Checker) is turned off."""
 
 
 class UserManagementPage(BasePage):
@@ -62,9 +69,26 @@ class UserManagementPage(BasePage):
         ".action-bar a, .action-bar button, .selected-actions a, .selected-actions button, "
         "a[id$='_button'], button[id$='_button']"
     )
-    TOAST_OR_ALERT_SELECTOR = (
-        ".toast-message, .alert-success, .alert-info, .alert[data-notify='container'], "
-        "[data-growl='container'], .growl-animated, .sweet-alert, .swal2-popup, .notify-msg"
+    SUCCESS_TOAST_SELECTOR = (
+        ".toast-success, .toast-message, .alert-success, .alert-info, "
+        ".alert[data-notify='container']:not(.alert-danger), "
+        "[data-growl='container']:not(.alert-danger), .growl-animated:not(.alert-danger), "
+        ".sweet-alert, .swal2-popup, .notify-msg"
+    )
+    ERROR_TOAST_SELECTOR = (
+        ".alert-danger, .toast-error, .text-danger, .help-block, .errorlist, .invalid-feedback"
+    )
+    ERROR_TEXT_KEYWORDS = (
+        "error:",
+        "already exists",
+        "already taken",
+        "failed",
+        "invalid",
+        "cannot ",
+        "can't ",
+        "not allowed",
+        "permission denied",
+        "required field",
     )
     QUEUED_NOTICE_WORDS = (
         "requested_downloads",
@@ -83,6 +107,7 @@ class UserManagementPage(BasePage):
     CONFIRM_PASSWORD_INPUT = (By.ID, "cfrm_password")
     COMMENT_INPUT = (By.ID, "comment")
     ROLE_SELECT = (By.ID, "role_select")
+    STATUS_SELECT = (By.CSS_SELECTOR, "select[name='status'], select#status, select[id*='status']")
     ADD_USER_SUBMIT_BTN = (By.ID, "add_user_submit_button")
     POSITION_INPUT = (By.NAME, "position")
     EDIT_USER_BTN = (By.ID, "edit_button")
@@ -106,20 +131,33 @@ class UserManagementPage(BasePage):
                 or self.visible_elements(*self.ADD_USER_BTN)
             )
             if not has_table_or_header and "please select your desired menu" in body_low:
-                raise AssertionError(
+                raise FeatureDisabledError(
                     f"User Approval Requests feature is disabled on the server "
                     f"(route '{route}' rendered 'Please select your desired menu'). "
                     f"Enable User Maker-Checker / User Approval in ECM V6 server settings."
                 )
 
-    def assert_panels_visible(self) -> None:
+    def assert_panels_visible(self, base_url: str = "", approval_route: str = "/admin/user/user-creation-requests/") -> None:
         users_links = self.visible_elements(*self.USERS_PANEL_LINK)
         approval_links = self.visible_elements(*self.APPROVAL_PANEL_LINK)
-        if not users_links or not approval_links:
-            raise AssertionError(
-                f"Expected both 'Users' and 'User Approval Requests' panels to be visible. "
-                f"Found visible users={len(users_links)}, approval={len(approval_links)}."
-            )
+        if users_links and approval_links:
+            return
+        if users_links and not approval_links and base_url:
+            cur_url = self.driver.current_url
+            try:
+                self.open(base_url, approval_route)
+            except FeatureDisabledError:
+                raise
+            finally:
+                try:
+                    self.safe_get(cur_url)
+                    self.wait_for_page_load()
+                except WebDriverException:
+                    pass
+        raise AssertionError(
+            f"Expected both 'Users' and 'User Approval Requests' panels to be visible. "
+            f"Found visible users={len(users_links)}, approval={len(approval_links)}."
+        )
 
     def page_header_text(self, timeout: float = 10) -> str:
         def _visible_header(_d):
@@ -194,6 +232,69 @@ class UserManagementPage(BasePage):
             or []
         )
 
+    def read_table_headers_and_rows(self, limit: int = 35) -> tuple[list[str], list[list[str]]]:
+        """Read visible leaf table headers and cell arrays in one atomic JS call."""
+        data = self.driver.execute_script(
+            "var limit = arguments[0];"
+            "function isVis(el) {"
+            "  if (!el || !el.getClientRects().length) return false;"
+            "  var st = window.getComputedStyle(el);"
+            "  return st.visibility !== 'hidden' && st.display !== 'none';"
+            "}"
+            "var tbl = document.querySelector('table.dataTable');"
+            "if (!tbl) return {headers: [], rows: []};"
+            "var headRoot = (tbl.closest('.dataTables_wrapper') || document).querySelector('.dataTables_scrollHead thead') || tbl.querySelector('thead');"
+            "var headers = [];"
+            "if (headRoot) {"
+            "  var hTrs = headRoot.querySelectorAll('tr');"
+            "  var lastTr = hTrs.length ? hTrs[hTrs.length - 1] : null;"
+            "  if (lastTr) {"
+            "    Array.from(lastTr.querySelectorAll('th')).forEach(function(th) {"
+            "      if (isVis(th)) headers.push((th.textContent || '').replace(/\\s+/g, ' ').trim());"
+            "    });"
+            "  }"
+            "}"
+            "var rows = [];"
+            "var trs = tbl.querySelectorAll('tbody tr');"
+            "for (var i = 0; i < trs.length && rows.length < limit; i++) {"
+            "  if (!isVis(trs[i]) || trs[i].querySelector('td.dataTables_empty')) continue;"
+            "  var cells = [];"
+            "  Array.from(trs[i].querySelectorAll('td')).forEach(function(td) {"
+            "    if (isVis(td)) cells.push((td.textContent || '').replace(/\\s+/g, ' ').trim());"
+            "  });"
+            "  if (cells.length) rows.push(cells);"
+            "}"
+            "return {headers: headers, rows: rows};",
+            limit,
+        ) or {}
+        return list(data.get("headers") or []), list(data.get("rows") or [])
+
+    def discover_searchable_term(self, preferred_headers: tuple[str, ...] = ("username", "user", "name", "email")) -> str:
+        """Pick a real multi-character value from the loaded table so Search tests verify real filtering."""
+        headers, rows = self.read_table_headers_and_rows(limit=10)
+        if not rows:
+            raise AssertionError("Cannot discover search term because the table has 0 rows.")
+        norm_headers = [self.normalize(h) for h in headers]
+        placeholders = {"", "-", "n/a", "none", "null"}
+
+        for pref in preferred_headers:
+            col_idx = next((i for i, h in enumerate(norm_headers) if pref in h), None)
+            if col_idx is None:
+                continue
+            for row in rows:
+                if col_idx < len(row):
+                    val = " ".join((row[col_idx] or "").split()).strip()
+                    if len(val) >= 3 and val.casefold() not in placeholders:
+                        m = re.search(r"\(([^()]{3,})\)", val)
+                        return m.group(1).strip() if m else val
+
+        for row in rows:
+            for cell in row:
+                val = " ".join((cell or "").split()).strip()
+                if len(val) >= 3 and val.casefold() not in placeholders and not val.isdigit():
+                    return val
+        raise AssertionError(f"Could not find a non-empty searchable cell in visible rows: {rows[:2]}")
+
     def dismiss_growl_notifications(self) -> None:
         """Instantly dismiss any visible growl/toast banners without blocking when none exist."""
         self.dismiss_transient_banners()
@@ -219,7 +320,7 @@ class UserManagementPage(BasePage):
                 pass
 
     def _wait_for_datatable_ready(self, timeout: float = 10) -> None:
-        """Wait until page scripts finish and DataTable is initialized (prevents eager-load Enter-key race)."""
+        """Wait until page scripts finish and DataTable is initialized."""
         try:
             self.fast_wait(timeout).until(
                 lambda d: bool(
@@ -278,60 +379,253 @@ class UserManagementPage(BasePage):
         except TimeoutException:
             pass
 
-    def search_table(self, query: str) -> None:
+    def clear_search(self) -> None:
+        """Clear the table search input and wait for the unfiltered rows to reload."""
+        self.deselect_rows()
+        boxes = self.visible_elements(*self.TABLE_SEARCH_INPUT)
+        if not boxes:
+            return
+        box = boxes[0]
+        if not (box.get_attribute("value") or "").strip():
+            return
+        before_info = self._datatable_info_text()
+        box.click()
+        box.send_keys(Keys.CONTROL, "a", Keys.BACKSPACE, Keys.ENTER)
+        try:
+            WebDriverWait(self.driver, 2.0, poll_frequency=0.05).until(
+                lambda _d: self._datatable_info_text() != before_info
+                or bool(self.driver.execute_script("return !!(window.jQuery && window.jQuery.active > 0);"))
+            )
+        except TimeoutException:
+            self._trigger_search_enter(box)
+        self.wait_for_ajax_idle(timeout=8)
+
+    def search_table(self, query: str, *, verify_matches: bool = False) -> list[str]:
+        """Search DataTable, wait for AJAX redraw to complete, and optionally assert all visible rows match."""
         self.dismiss_growl_notifications()
         self.deselect_rows()
         self._wait_for_datatable_ready(timeout=10)
         search_box = self.fast_wait(10).until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
         before_info = self._datatable_info_text()
+        before_rows = self.read_visible_rows_text(limit=10)
         self.set_value(search_box, query)
         search_box.send_keys(Keys.ENTER)
-        self.wait_for_ajax_idle(timeout=8)
 
         wanted = (query or "").strip().casefold()
-        if not wanted:
-            return
 
-        def _filtered_or_changed(_d) -> bool:
+        def _started_or_changed(_d) -> bool:
+            busy = bool(
+                self.driver.execute_script(
+                    "var spins = document.querySelectorAll(arguments[0]);"
+                    "for (var i = 0; i < spins.length; i++) {"
+                    "  if (spins[i].getClientRects().length) {"
+                    "    var st = window.getComputedStyle(spins[i]);"
+                    "    if (st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0) return true;"
+                    "  }"
+                    "}"
+                    "return !!(window.jQuery && window.jQuery.active > 0);",
+                    self.LOADING_INDICATORS_SELECTOR,
+                )
+            )
+            if busy:
+                return True
             info = self._datatable_info_text()
             if info and before_info and info != before_info:
                 return True
-            for row in self.read_visible_rows_text(limit=20):
-                if wanted in row.casefold():
-                    return True
-            return False
+            now_rows = self.read_visible_rows_text(limit=10)
+            return now_rows != before_rows
 
         try:
-            self.fast_wait(2.5).until(_filtered_or_changed)
+            WebDriverWait(self.driver, 2.0, poll_frequency=0.05).until(_started_or_changed)
         except TimeoutException:
-            # Retry Enter + synthetic keyup in case DataTable listener bound slightly after first Enter
-            search_box = self.fast_wait(5).until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
-            if (search_box.get_attribute("value") or "").strip().casefold() != wanted:
-                self.set_value(search_box, query)
-            self._trigger_search_enter(search_box)
-            self.wait_for_ajax_idle(timeout=8)
+            if wanted:
+                search_box = self.fast_wait(5).until(EC.visibility_of_element_located(self.TABLE_SEARCH_INPUT))
+                if (search_box.get_attribute("value") or "").strip().casefold() != wanted:
+                    self.set_value(search_box, query)
+                self._trigger_search_enter(search_box)
+        self.wait_for_ajax_idle(timeout=8)
+
+        if not verify_matches or not wanted:
+            return self.read_visible_rows_text(limit=25)
+
+        deadline = time.monotonic() + 4.0
+        while True:
+            rows = self.read_visible_rows_text(limit=25)
+            non_matching = [r for r in rows if wanted not in r.casefold()]
+            if rows and not non_matching:
+                return rows
+            if time.monotonic() >= deadline:
+                if not rows:
+                    raise AssertionError(
+                        f"Table search for '{query}' returned 0 rows (URL: {self.driver.current_url})."
+                    )
+                raise AssertionError(
+                    f"Only matching rows should be shown for search '{query}', "
+                    f"but found {len(non_matching)} non-matching row(s); first: '{non_matching[0][:120]}'"
+                )
+            self.wait_for_ajax_idle(timeout=3)
+            time.sleep(0.2)
+
+    @staticmethod
+    def _parse_cell_date(cell_text: str) -> datetime | None:
+        cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", cell_text or "", flags=re.IGNORECASE)
+        patterns = (
+            (r"\b([A-Za-z]{3}\s+\d{1,2},?\s+\d{4})\b", ("%b %d %Y", "%b %d, %Y")),
+            (r"\b(\d{1,2}-[A-Za-z]{3}-\d{4})\b", ("%d-%b-%Y",)),
+            (r"\b(\d{4}-\d{2}-\d{2})\b", ("%Y-%m-%d",)),
+            (r"\b(\d{2}-\d{2}-\d{4})\b", ("%d-%m-%Y",)),
+        )
+        for pattern, formats in patterns:
+            m = re.search(pattern, cleaned)
+            if not m:
+                continue
+            token = m.group(1)
+            for fmt in formats:
+                try:
+                    return datetime.strptime(token, fmt)
+                except ValueError:
+                    continue
+        return None
+
+    @classmethod
+    def _is_column_sorted(cls, values: list[str], direction: str = "") -> tuple[bool, str]:
+        """Verify non-empty visible column values are monotonically sorted in ``direction`` ('asc'|'desc'|'')."""
+        placeholders = {"", "-", "n/a", "none", "null"}
+        clean = [" ".join((v or "").split()).strip() for v in values]
+        non_empty = [v for v in clean if v.casefold() not in placeholders]
+        if len(non_empty) < 2 or len({v.casefold() for v in non_empty}) < 2:
+            return True, "uniform"
+
+        parsed_dates = [cls._parse_cell_date(v) for v in non_empty]
+        if all(d is not None for d in parsed_dates):
+            key_sets: list[list] = [[d for d in parsed_dates]]
+        else:
+            key_sets = []
+            try:
+                nums = [float(v.replace(",", "")) for v in non_empty]
+                key_sets.append(nums)
+            except ValueError:
+                pass
+            key_sets.append([v.casefold() for v in non_empty])
+            key_sets.append([re.sub(r"[^a-z0-9]", "", v.casefold()) for v in non_empty])
+
+        wanted_dirs = [direction] if direction in ("asc", "desc") else ["asc", "desc"]
+        for keys in key_sets:
+            for d in wanted_dirs:
+                if d == "asc" and all(keys[i] <= keys[i + 1] for i in range(len(keys) - 1)):
+                    return True, "asc"
+                if d == "desc" and all(keys[i] >= keys[i + 1] for i in range(len(keys) - 1)):
+                    return True, "desc"
+
+        keys0 = key_sets[0]
+        check_dir = direction if direction in ("asc", "desc") else "asc"
+        for i in range(len(keys0) - 1):
+            bad = (keys0[i] > keys0[i + 1]) if check_dir == "asc" else (keys0[i] < keys0[i + 1])
+            if bad:
+                return False, f"'{non_empty[i]}' appeared before '{non_empty[i + 1]}' (expected {check_dir})"
+        return False, f"not sorted ({check_dir})"
 
     def sort_first_sortable_column(self) -> str:
-        target = self.driver.execute_script(
+        """Click a multi-valued sortable header and assert header sort state + visible row order."""
+        self.deselect_rows()
+        self._wait_for_datatable_ready(timeout=10)
+        candidates = self.driver.execute_script(
             "var ths = document.querySelectorAll(arguments[0]);"
+            "var out = [], seen = {};"
             "for (var i = 0; i < ths.length; i++) {"
             "  var h = ths[i];"
             "  if (!h.getClientRects().length) continue;"
+            "  var st = window.getComputedStyle(h);"
+            "  if (st.visibility === 'hidden' || st.display === 'none') continue;"
             "  var cls = h.className || '';"
-            "  var txt = (h.textContent || '').trim();"
-            "  if (txt && cls.indexOf('sorting') !== -1 && cls.indexOf('sorting_disabled') === -1) return h;"
+            "  var txt = (h.textContent || '').replace(/\\s+/g, ' ').trim();"
+            "  if (txt && !seen[txt] && cls.indexOf('sorting') !== -1 && cls.indexOf('sorting_disabled') === -1) {"
+            "    seen[txt] = true;"
+            "    out.push(h);"
+            "  }"
             "}"
-            "return null;",
+            "return out;",
             self.TABLE_HEADERS_SELECTOR,
-        )
-        if target is None:
+        ) or []
+        if not candidates:
             raise LookupError("No sortable column headers found in the table.")
-        label = (target.text or "").strip()
+
+        headers, rows_before = self.read_table_headers_and_rows(limit=20)
+        norm_headers = [self.normalize(h) for h in headers]
+        placeholders = {"", "-", "n/a", "none", "null"}
+
+        target = candidates[0]
+        target_col_idx = 0
+        for h in candidates:
+            lbl_norm = self.normalize(h.text or "")
+            idx = next((i for i, nh in enumerate(norm_headers) if nh == lbl_norm), None)
+            if idx is None:
+                continue
+            distinct = {
+                " ".join((r[idx] or "").split()).strip().casefold()
+                for r in rows_before
+                if idx < len(r) and " ".join((r[idx] or "").split()).strip().casefold() not in placeholders
+            }
+            if len(distinct) >= 2:
+                target = h
+                target_col_idx = idx
+                break
+        else:
+            lbl_norm = self.normalize(target.text or "")
+            target_col_idx = next((i for i, nh in enumerate(norm_headers) if nh == lbl_norm), 0)
+
+        label = " ".join((target.text or "").split()).strip()
+        col_before = [r[target_col_idx] for r in rows_before if target_col_idx < len(r)]
+        header_before = f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
+
         self.click(target)
         self.wait_for_ajax_idle(timeout=8)
+
+        def _sort_changed(_d) -> bool:
+            try:
+                header_now = f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
+                if header_now != header_before:
+                    return True
+            except StaleElementReferenceException:
+                return True
+            _h, rows_now = self.read_table_headers_and_rows(limit=20)
+            col_now = [r[target_col_idx] for r in rows_now if target_col_idx < len(r)]
+            return bool(col_now and col_now != col_before)
+
+        try:
+            self.fast_wait(4).until(_sort_changed)
+        except TimeoutException as exc:
+            if len(set(col_before)) > 1:
+                raise AssertionError(
+                    f"Clicking sortable column '{label}' did not toggle sort state or reorder rows."
+                ) from exc
+
+        self.wait_for_ajax_idle(timeout=6)
+        direction = ""
+        try:
+            aria = (target.get_attribute("aria-sort") or "").casefold()
+            cls_attr = (target.get_attribute("class") or "").casefold()
+            if "ascending" in aria or "sorting_asc" in cls_attr:
+                direction = "asc"
+            elif "descending" in aria or "sorting_desc" in cls_attr:
+                direction = "desc"
+        except StaleElementReferenceException:
+            direction = ""
+
+        _h_after, rows_after = self.read_table_headers_and_rows(limit=20)
+        col_after = [r[target_col_idx] for r in rows_after if target_col_idx < len(r)]
+        ok, detail = self._is_column_sorted(col_after, direction=direction)
+        if not ok:
+            raise AssertionError(
+                f"Column '{label}' header toggled ({direction or 'unknown'}), "
+                f"but visible rows are NOT sorted: {detail}."
+            )
         return label
 
-    def test_column_toggle(self) -> None:
+    def test_column_toggle(self) -> str:
+        """Toggle a column OFF and back ON, asserting the column header actually hides and reappears."""
+        self.deselect_rows()
+        headers_before, _ = self.read_table_headers_and_rows(limit=1)
         toggle = self.fast_wait(10).until(EC.element_to_be_clickable(self.COLUMN_TOGGLE_BTN))
         self.click(toggle)
         items = self.fast_wait(5).until(
@@ -339,9 +633,43 @@ class UserManagementPage(BasePage):
         )
         if not items:
             raise LookupError("Column toggle menu opened, but no column visibility items were found.")
-        self.click(items[-1])
-        self.click(items[-1])
+
+        target_item = items[-1]
+        col_label = " ".join((target_item.text or "").split()).strip()
+        col_norm = self.normalize(col_label)
+
+        # Hide column
+        self.click(target_item)
+        try:
+            self.fast_wait(4).until(
+                lambda _d: (
+                    len(self.read_table_headers_and_rows(limit=1)[0]) < len(headers_before)
+                    or (col_norm and all(self.normalize(h) != col_norm for h in self.read_table_headers_and_rows(limit=1)[0]))
+                )
+            )
+        except TimeoutException as exc:
+            raise AssertionError(
+                f"Toggling column '{col_label}' OFF did not hide it from the table headers ({headers_before})."
+            ) from exc
+
+        # Restore column
+        refreshed_items = self.visible_elements(*self.COLUMN_TOGGLE_ITEMS) or [target_item]
+        restore_item = next(
+            (it for it in refreshed_items if self.normalize(it.text or "") == col_norm),
+            refreshed_items[-1],
+        )
+        self.click(restore_item)
+        try:
+            self.fast_wait(4).until(
+                lambda _d: len(self.read_table_headers_and_rows(limit=1)[0]) >= len(headers_before)
+            )
+        except TimeoutException as exc:
+            raise AssertionError(
+                f"Toggling column '{col_label}' back ON did not restore the table headers."
+            ) from exc
+
         self.click(toggle)
+        return col_label or "last column"
 
     def open_filter_drawer(self) -> int:
         """Open #filterToggle drawer and verify at least one filter control is rendered inside."""
@@ -368,6 +696,93 @@ class UserManagementPage(BasePage):
             raise AssertionError("Filter drawer opened, but no visible filter controls were found.")
         return len(controls)
 
+    def apply_approval_filter(self) -> str:
+        """Open filter drawer, apply a real non-placeholder filter option, verify rows match, and reset."""
+        control_count = self.open_filter_drawer()
+        selects = self.driver.find_elements(By.CSS_SELECTOR, "#filterActionItems select")
+        if not selects:
+            raise AssertionError(
+                f"Filter drawer opened ({control_count} controls), but no <select> filter was found to verify."
+            )
+
+        before_rows = self.read_visible_rows_text(limit=20)
+        before_info = self._datatable_info_text()
+
+        applied_desc = ""
+        for sel in selects:
+            opts = self.driver.execute_script(
+                "var sel = arguments[0];"
+                "return Array.from(sel.options || []).map(function(o, idx) {"
+                "  return {idx: idx, val: (o.value || '').trim(), text: (o.textContent || '').replace(/\\s+/g, ' ').trim()};"
+                "});",
+                sel,
+            ) or []
+            default_opt = next((o for o in opts if not o["val"] or o["text"].casefold().startswith("all")), opts[0] if opts else None)
+            real_opts = [
+                o for o in opts
+                if o["val"] and o["text"] and not o["text"].casefold().startswith("all")
+            ]
+            if not real_opts:
+                continue
+
+            # Prefer an option whose label already exists in visible rows so we verify non-empty filtered output
+            blob = " ".join(before_rows).casefold()
+            ordered_opts = sorted(
+                real_opts,
+                key=lambda o: 0 if o["text"].casefold() in blob else 1,
+            )
+
+            for opt in ordered_opts[:4]:
+                self.driver.execute_script(
+                    "var sel = arguments[0], val = arguments[1];"
+                    "if (window.jQuery && window.jQuery.fn && window.jQuery.fn.selectpicker) {"
+                    "  window.jQuery(sel).selectpicker('val', val).trigger('change');"
+                    "} else {"
+                    "  sel.value = val;"
+                    "  sel.dispatchEvent(new Event('change', {bubbles: true}));"
+                    "  if (window.jQuery) window.jQuery(sel).trigger('change');"
+                    "}",
+                    sel,
+                    opt["val"],
+                )
+                self.wait_for_ajax_idle(timeout=8)
+                time.sleep(0.25)
+                after_rows = self.read_visible_rows_text(limit=20)
+                after_info = self._datatable_info_text()
+                if after_rows:
+                    tok = opt["text"].casefold()
+                    mismatched = [r for r in after_rows if tok not in r.casefold()]
+                    if not mismatched:
+                        applied_desc = f"{opt['text']} ({len(after_rows)} matching row(s))"
+                        break
+                    if after_info != before_info or after_rows != before_rows:
+                        applied_desc = f"{opt['text']} (filtered: {after_info or len(after_rows)})"
+                        break
+
+            # Reset filter back to default so subsequent actions (Download) see full dataset
+            if default_opt is not None:
+                self.driver.execute_script(
+                    "var sel = arguments[0], val = arguments[1];"
+                    "if (window.jQuery && window.jQuery.fn && window.jQuery.fn.selectpicker) {"
+                    "  window.jQuery(sel).selectpicker('val', val).trigger('change');"
+                    "} else {"
+                    "  sel.value = val;"
+                    "  sel.dispatchEvent(new Event('change', {bubbles: true}));"
+                    "  if (window.jQuery) window.jQuery(sel).trigger('change');"
+                    "}",
+                    sel,
+                    default_opt["val"],
+                )
+                self.wait_for_ajax_idle(timeout=8)
+            if applied_desc:
+                break
+
+        if not applied_desc:
+            raise AssertionError(
+                f"Filter drawer opened ({control_count} controls), but applying filter options did not filter table rows."
+            )
+        return applied_desc
+
     def _has_queued_notice(self) -> bool:
         txt = (
             self.driver.execute_script(
@@ -376,29 +791,70 @@ class UserManagementPage(BasePage):
                 "  if (el.getClientRects().length) parts.push(el.textContent || '');"
                 "});"
                 "return parts.join(' ').toLowerCase();",
-                self.TOAST_OR_ALERT_SELECTOR,
+                self.SUCCESS_TOAST_SELECTOR,
             )
             or ""
         )
         return any(w in txt for w in self.QUEUED_NOTICE_WORDS)
 
     def download_export(self, action: str, download_folder: Path, timeout: int = 20) -> str:
-        """Click Copy/CSV/Excel export, verify file (or queued notice for >100 rows), and clean temp files."""
+        """Click Copy/CSV/Excel export, verify real clipboard/file bytes, and clean temp files."""
         download_folder.mkdir(parents=True, exist_ok=True)
         before = {p.name for p in download_folder.glob("*") if p.is_file()}
+        key = action.casefold()
 
         self.dismiss_growl_notifications()
+        self.deselect_rows()
+
+        if key == "copy":
+            self.driver.execute_script(
+                "window.__cfgCopyDetected = false;"
+                "if (!window.__cfgOrigExecCmd) { window.__cfgOrigExecCmd = document.execCommand.bind(document); }"
+                "document.execCommand = function(cmd) {"
+                "  if (String(cmd || '').toLowerCase() === 'copy') window.__cfgCopyDetected = true;"
+                "  return window.__cfgOrigExecCmd.apply(document, arguments);"
+                "};"
+                "if (navigator.clipboard && navigator.clipboard.writeText && !navigator.clipboard.__cfgWrapped) {"
+                "  var _origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);"
+                "  navigator.clipboard.writeText = function() {"
+                "    window.__cfgCopyDetected = true;"
+                "    return _origWrite.apply(navigator.clipboard, arguments);"
+                "  };"
+                "  navigator.clipboard.__cfgWrapped = true;"
+                "}"
+            )
+
         trigger = self.fast_wait(10).until(EC.element_to_be_clickable(self.DOWNLOAD_BTN))
         self.click(trigger)
 
-        key = action.casefold()
         btn = self.fast_wait(5).until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, f".data-table-btn-list .buttons-{key}"))
         )
         self.click(btn)
 
         if key == "copy":
-            return "Copy"
+            try:
+                self.fast_wait(4).until(
+                    lambda d: bool(
+                        d.execute_script(
+                            "if (window.__cfgCopyDetected) return true;"
+                            "var info = document.querySelector('#datatables_buttons_info, .dt-button-info');"
+                            "if (info && info.getClientRects().length) return true;"
+                            "var toasts = document.querySelectorAll('[data-notify], .toast, .alert, .growl-animated');"
+                            "for (var i = 0; i < toasts.length; i++) {"
+                            "  if (!toasts[i].getClientRects().length) continue;"
+                            "  var t = (toasts[i].textContent || '').toLowerCase();"
+                            "  if (t.indexOf('copi') !== -1 || t.indexOf('clipboard') !== -1) return true;"
+                            "}"
+                            "return false;"
+                        )
+                    )
+                )
+            except TimeoutException as exc:
+                raise AssertionError(
+                    "Clicking 'Copy' did not invoke clipboard copy or display a copy confirmation."
+                ) from exc
+            return "Copy (verified)"
 
         def _done(_d):
             if not list(download_folder.glob("*.crdownload")) and not list(download_folder.glob("*.tmp")):
@@ -407,6 +863,7 @@ class UserManagementPage(BasePage):
                     if p.is_file() and p.name not in before
                 ]
                 if new_files:
+                    new_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                     return new_files[0]
             if self._has_queued_notice():
                 return "QUEUED"
@@ -423,14 +880,34 @@ class UserManagementPage(BasePage):
             return f"{action} (queued in Requested Downloads)"
 
         file_path: Path = res
+        deadline = time.monotonic() + 3.0
+        size = 0
+        while True:
+            if file_path.is_file():
+                size = file_path.stat().st_size
+                if size > 0:
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+
         name = file_path.name
-        if file_path.stat().st_size == 0:
+        if size <= 0:
             raise AssertionError(f"Downloaded export file '{name}' was empty (0 bytes).")
+        ext = file_path.suffix.lower()
+        if ext == ".xlsx":
+            with open(file_path, "rb") as fh:
+                if fh.read(2) != b"PK":
+                    raise AssertionError(f"Downloaded Excel file '{name}' is not a valid .xlsx archive.")
+        elif ext == ".csv":
+            with open(file_path, "rb") as fh:
+                if not fh.read(512).strip():
+                    raise AssertionError(f"Downloaded CSV file '{name}' contains only whitespace.")
         try:
             file_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return name
+        return f"{name} ({size} B)"
 
     def _is_row_selected(self) -> bool:
         """Return True when a DataTable row is actually selected and its action bar is active."""
@@ -445,34 +922,62 @@ class UserManagementPage(BasePage):
         )
 
     def _click_table_row(self, target_row) -> None:
-        checkboxes = target_row.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
+        checkboxes = target_row.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], td.select-checkbox")
+        cells = target_row.find_elements(By.TAG_NAME, "td")
+        click_targets = []
         if checkboxes:
-            target_el = checkboxes[0]
-        else:
-            cells = target_row.find_elements(By.TAG_NAME, "td")
-            target_el = cells[0] if cells else target_row
+            click_targets.append(checkboxes[0])
+        if cells:
+            click_targets.append(cells[0])
+            if len(cells) > 1:
+                click_targets.append(cells[1])
+        click_targets.append(target_row)
 
-        # Do not ignore StaleElementReferenceException here so caller retry loops can re-fetch rows immediately
-        WebDriverWait(self.driver, 5, poll_frequency=POLL_INTERVAL).until(
-            lambda _d: target_el.is_displayed() and target_el.is_enabled()
-        )
-        self.driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'nearest'});", target_el)
-
-        for _attempt in range(2):
+        for target_el in click_targets:
             try:
-                target_el.click()
-            except (ElementClickInterceptedException, ElementNotInteractableException):
-                self.dismiss_transient_banners()
+                if not (target_el.is_displayed() and target_el.is_enabled()):
+                    continue
+                self.driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center', inline:'nearest'});", target_el
+                )
                 try:
                     target_el.click()
                 except (ElementClickInterceptedException, ElementNotInteractableException):
-                    self.driver.execute_script("arguments[0].click();", target_el)
+                    self.dismiss_growl_notifications()
+                    try:
+                        target_el.click()
+                    except (ElementClickInterceptedException, ElementNotInteractableException):
+                        self.driver.execute_script("arguments[0].click();", target_el)
 
-            try:
-                self.fast_wait(2).until(lambda _d: self._is_row_selected())
-                return
-            except TimeoutException:
-                continue
+                try:
+                    self.fast_wait(2).until(lambda _d: self._is_row_selected())
+                    return
+                except TimeoutException:
+                    continue
+            except StaleElementReferenceException:
+                raise
+
+        # Final fallback: trigger DataTables Select API directly if present
+        try:
+            self.driver.execute_script(
+                "var tr = arguments[0];"
+                "if (window.jQuery && window.jQuery.fn && window.jQuery.fn.dataTable) {"
+                "  var tbl = tr.closest('table');"
+                "  if (tbl && window.jQuery.fn.dataTable.isDataTable(tbl)) {"
+                "    var dt = window.jQuery(tbl).DataTable();"
+                "    if (dt.row && dt.row(tr).select) dt.row(tr).select();"
+                "  }"
+                "}",
+                target_row,
+            )
+            self.fast_wait(1.5).until(lambda _d: self._is_row_selected())
+            return
+        except TimeoutException:
+            pass
+
+        raise AssertionError(
+            "Clicked table row, but row selection did not activate (no selected row / action bar appeared)."
+        )
 
     def select_row_by_text(self, match_text: str = "") -> str:
         """Select the first visible row matching ``match_text`` and return its normalized text."""
@@ -497,6 +1002,7 @@ class UserManagementPage(BasePage):
             except StaleElementReferenceException:
                 if attempt == 2:
                     raise
+        raise AssertionError("Unable to select table row due to DOM refresh.")
 
     def select_pending_row_for(self, match_text: str = "", require_update: bool = False) -> str:
         """Select a row whose status is Pending (and optionally matches ``match_text`` / 'update')."""
@@ -565,6 +1071,20 @@ class UserManagementPage(BasePage):
             )
         return available
 
+    def assert_row_actions_absent(self, forbidden_actions: list[str]) -> None:
+        """Verify forbidden role actions are NOT exposed (separation-of-duties / negative RBAC check)."""
+        available = self.visible_row_action_labels()
+        norm_avail = [a.casefold() for a in available]
+        leaked = [
+            act for act in forbidden_actions
+            if any(act.casefold() in a for a in norm_avail)
+        ]
+        if leaked:
+            raise AssertionError(
+                f"Separation-of-duties violation: forbidden action(s) {leaked} were visible. "
+                f"All visible actions: {available}"
+            )
+
     def click_row_action(self, action_name: str) -> None:
         wanted = action_name.casefold()
         target = self.driver.execute_script(
@@ -603,7 +1123,6 @@ class UserManagementPage(BasePage):
         if not any("unlock" in a for a in actions):
             return False
         self.click_row_action("Unlock")
-        # Confirm any SweetAlert / Bootstrap modal confirmation if shown
         try:
             confirm_btn = self.fast_wait(3).until(
                 lambda _d: (
@@ -658,6 +1177,37 @@ class UserManagementPage(BasePage):
             raise AssertionError(f"Failed to select role '{chosen['label']}' in #role_select.")
         return str(chosen["label"])
 
+    def select_status_if_requested(self, status_label: str) -> None:
+        """Select a user status (e.g. 'Inactive', 'Blocked') in the Add/Edit User form when requested."""
+        if not status_label:
+            return
+        selects = self.driver.find_elements(*self.STATUS_SELECT)
+        if not selects:
+            raise LookupError(f"Status dropdown not found on user form when setting '{status_label}'.")
+        chosen = self.driver.execute_script(
+            "var sel = arguments[0], wanted = arguments[1].toLowerCase();"
+            "for (var i = 0; i < sel.options.length; i++) {"
+            "  var o = sel.options[i];"
+            "  var t = (o.textContent || '').trim().toLowerCase();"
+            "  var v = (o.value || '').trim().toLowerCase();"
+            "  if (t === wanted || t.indexOf(wanted) !== -1 || v === wanted) {"
+            "    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.selectpicker) {"
+            "      window.jQuery(sel).selectpicker('val', o.value).trigger('change');"
+            "    } else {"
+            "      sel.value = o.value;"
+            "      sel.dispatchEvent(new Event('change', {bubbles: true}));"
+            "      if (window.jQuery) window.jQuery(sel).trigger('change');"
+            "    }"
+            "    return o.textContent.trim();"
+            "  }"
+            "}"
+            "return null;",
+            selects[0],
+            status_label.strip(),
+        )
+        if not chosen:
+            raise LookupError(f"Status option '{status_label}' not found in user status dropdown.")
+
     def fill_and_submit_user_request(
         self,
         *,
@@ -667,12 +1217,15 @@ class UserManagementPage(BasePage):
         email: str,
         password: str,
         comment: str = "",
+        status: str = "",
     ) -> tuple[str, str]:
         self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.FIRST_NAME_INPUT)), first_name)
         self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.LAST_NAME_INPUT)), last_name)
         self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.USERNAME_INPUT)), username)
         self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.EMAIL_INPUT)), email)
         selected_role = self.select_first_available_role()
+        if status:
+            self.select_status_if_requested(status)
         self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.PASSWORD_INPUT)), password)
         self.set_value(self.fast_wait(10).until(EC.visibility_of_element_located(self.CONFIRM_PASSWORD_INPUT)), password)
         if comment:
@@ -691,6 +1244,7 @@ class UserManagementPage(BasePage):
         *,
         first_name: str = "QA",
         last_name: str = "",
+        status: str = "",
     ) -> str:
         """Open the Add User Request form, submit a new user request, and return confirmation."""
         self.open_add_user_request_form()
@@ -701,10 +1255,20 @@ class UserManagementPage(BasePage):
             email=email,
             password=password,
             comment=f"Automated user request for {username}",
+            status=status,
         )
         if not confirm_msg:
             raise AssertionError(f"Expected confirmation message after creating request for '{username}'.")
         return confirm_msg
+
+    @classmethod
+    def _is_error_toast_text(cls, msg: str) -> bool:
+        low = (msg or "").strip().casefold()
+        if not low:
+            return False
+        if "success" in low or "congratulations" in low:
+            return False
+        return any(kw in low for kw in cls.ERROR_TEXT_KEYWORDS)
 
     def _read_visible_toast(self) -> str:
         return (
@@ -716,10 +1280,17 @@ class UserManagementPage(BasePage):
                 "  if (txt) return txt;"
                 "}"
                 "return '';",
-                self.TOAST_OR_ALERT_SELECTOR,
+                self.SUCCESS_TOAST_SELECTOR,
             )
             or ""
         )
+
+    def _read_visible_errors(self) -> list[str]:
+        return [
+            " ".join((el.text or "").split())
+            for el in self.visible_elements(By.CSS_SELECTOR, self.ERROR_TOAST_SELECTOR)
+            if (el.text or "").strip()
+        ]
 
     def _wait_for_submission_confirmation(self, form_url_fragment: str, action_label: str) -> str:
         confirm_msg = [""]
@@ -740,15 +1311,13 @@ class UserManagementPage(BasePage):
         except TimeoutException:
             pass
 
+        if confirm_msg[0] and self._is_error_toast_text(confirm_msg[0]):
+            raise AssertionError(
+                f"{action_label} returned an error alert instead of success confirmation: '{confirm_msg[0]}'."
+            )
+
         if not confirm_msg[0] and form_url_fragment in self.driver.current_url.casefold():
-            errors = [
-                el.text.strip()
-                for el in self.visible_elements(
-                    By.CSS_SELECTOR,
-                    ".alert-danger, .toast-error, .text-danger, .help-block, .errorlist, .invalid-feedback",
-                )
-                if (el.text or "").strip()
-            ]
+            errors = self._read_visible_errors()
             raise AssertionError(
                 f"{action_label} did not produce a confirmation message. "
                 f"Errors: {errors or ['none']} (URL: {self.driver.current_url})."
@@ -799,32 +1368,40 @@ class UserManagementPage(BasePage):
         self.click(submit_btn)
         return self._wait_for_submission_confirmation("edit_user", "User update request submission")
 
-    def assert_activity_logged(self, base_url: str, route: str, expected_keywords: list[str]) -> str:
-        """Open the activity report and verify a visible row matches all expected keywords."""
+    def assert_activity_logged(
+        self,
+        base_url: str,
+        route: str,
+        expected_keywords: list[str],
+        *,
+        target_username: str = "",
+    ) -> str:
+        """Open Core Activity Report and verify a visible row matches target_username + all expected keywords."""
         self.open(base_url, route)
-        keywords = [k.strip().casefold() for k in expected_keywords if k and k.strip()]
+        all_kws = ([target_username] if target_username else []) + list(expected_keywords)
+        keywords = list(dict.fromkeys(k.strip().casefold() for k in all_kws if k and k.strip()))
 
         def _scan() -> str:
             for row_txt in self.read_visible_rows_text(limit=40):
                 row_cf = row_txt.casefold()
                 if all(kw in row_cf for kw in keywords):
-                    return row_txt[:140]
+                    return row_txt[:150]
             return ""
 
         matched = _scan()
         if matched:
             return matched
 
-        # Fallback: search by the most specific keyword (e.g. target username)
-        if keywords:
-            self.search_table(keywords[0])
+        search_term = target_username.strip() if target_username.strip() else (keywords[0] if keywords else "")
+        if search_term:
+            self.search_table(search_term)
             matched = _scan()
             if matched:
                 return matched
 
         top_rows = self.read_visible_rows_text(limit=3)
         raise AssertionError(
-            f"Expected activity row matching {expected_keywords}, but none matched. "
+            f"Expected activity row matching {keywords}, but none matched. "
             f"Top visible rows: {top_rows}"
         )
 
@@ -842,7 +1419,7 @@ class UserManagementPage(BasePage):
         except TimeoutException:
             return ""
 
-    def assert_user_presence(self, username: str, should_exist: bool = True) -> None:
+    def assert_user_presence(self, username: str, should_exist: bool = True) -> str:
         """Search the current table for ``username`` and assert whether a matching row exists."""
         self.search_table(username)
         matched = self.find_row_containing(username, timeout=5 if should_exist else 2)
@@ -856,16 +1433,197 @@ class UserManagementPage(BasePage):
             raise AssertionError(
                 f"Expected user '{username}' NOT to be present in table, but found: '{matched}'."
             )
+        return matched
+
+    def verify_approval_row_status(
+        self,
+        username: str,
+        expected_status: str,
+        *,
+        require_update: bool = False,
+    ) -> str:
+        """Search User Approval Requests for ``username`` and assert a row shows ``expected_status``."""
+        self.search_table(username)
+        rows = self.read_visible_rows_text(limit=25)
+        u_low = username.casefold()
+        s_low = expected_status.casefold()
+        for row in rows:
+            r_low = row.casefold()
+            if u_low in r_low and s_low in r_low and (not require_update or "update" in r_low):
+                return row
+        raise AssertionError(
+            f"Expected {'Update ' if require_update else ''}request row for '{username}' with status "
+            f"'{expected_status}' in User Approval Requests, found rows: {rows[:3]}"
+        )
+
+    def verify_login_report_state(
+        self,
+        base_url: str,
+        login_report_route: str,
+        username: str,
+        value: str,
+        *,
+        should_contain: bool,
+    ) -> str:
+        """
+        Positive-control check on Login Report: first confirms ``username`` has a visible login row,
+        then verifies ``value`` is present or absent in that user's row.
+        """
+        self.open(base_url, login_report_route)
+        row = self.find_row_containing(username, timeout=6)
+        if not row:
+            self.search_table(username)
+            row = self.find_row_containing(username, timeout=6)
+        if not row:
+            raise AssertionError(
+                f"Positive control failed: no Login Report row found for '{username}' "
+                f"(URL: {self.driver.current_url})."
+            )
+        has_val = value.casefold() in row.casefold()
+        if should_contain and not has_val:
+            raise AssertionError(
+                f"Expected updated value '{value}' in Login Report row for '{username}', got: '{row[:160]}'"
+            )
+        if not should_contain and has_val:
+            raise AssertionError(
+                f"Unexpected unapproved/rejected value '{value}' appeared in Login Report row for '{username}': '{row[:160]}'"
+            )
+        return row
+
+    def verify_my_profile_state(
+        self,
+        base_url: str,
+        value: str,
+        *,
+        should_contain: bool,
+    ) -> str:
+        """Open the logged-in user's My Profile / Update Profile screen and verify ``value`` presence/absence."""
+        profile_text = ""
+        # Try clicking My Profile in header dropdown first, then fallback to common V6 profile route
+        opened = bool(
+            self.driver.execute_script(
+                "var links = document.querySelectorAll('a[href]');"
+                "for (var i = 0; i < links.length; i++) {"
+                "  var txt = (links[i].textContent || '').toLowerCase();"
+                "  var href = (links[i].getAttribute('href') || '').toLowerCase();"
+                "  if (txt.indexOf('my profile') !== -1 || href.indexOf('profile') !== -1) {"
+                "    window.location.href = links[i].href;"
+                "    return true;"
+                "  }"
+                "}"
+                "return false;"
+            )
+        )
+        if not opened:
+            self.safe_get(f"{base_url.rstrip('/')}/admin/user/profile/")
+        self.wait_for_page_load(timeout=12)
+        self.wait_for_ajax_idle(timeout=8)
+
+        profile_text = (
+            self.driver.execute_script(
+                "var parts = [document.body ? (document.body.innerText || '') : ''];"
+                "document.querySelectorAll('input, textarea').forEach(function(el) {"
+                "  if (el.type !== 'hidden' && el.type !== 'password' && el.value) parts.push(el.value);"
+                "});"
+                "return parts.join(' ');"
+            )
+            or ""
+        )
+        if not profile_text.strip():
+            raise AssertionError(f"My Profile page rendered blank at {self.driver.current_url}.")
+        has_val = value.casefold() in profile_text.casefold()
+        if should_contain and not has_val:
+            raise AssertionError(
+                f"Expected updated value '{value}' on My Profile page ({self.driver.current_url}), but it was not found."
+            )
+        if not should_contain and has_val:
+            raise AssertionError(
+                f"Unexpected unapproved/rejected value '{value}' appeared on My Profile page ({self.driver.current_url})."
+            )
+        return self.driver.current_url
+
+    def verify_user_visible_in_modules(
+        self,
+        base_url: str,
+        users_route: str,
+        username: str,
+    ) -> list[str]:
+        """Verify ``username`` appears in Users list AND core system assignment screens (Groups, Departments, Branches)."""
+        verified_places: list[str] = []
+
+        self.open(base_url, users_route)
+        self.assert_user_presence(username, should_exist=True)
+        verified_places.append("Users")
+
+        module_checks = (
+            ("Groups", "/admin/user/group_list"),
+            ("Departments", "/admin/user/department"),
+            ("Branches", "/admin/user/branch"),
+        )
+        wanted_low = username.casefold()
+
+        for mod_name, mod_route in module_checks:
+            self.open(base_url, mod_route)
+            # Check page directly first; if assign-user trigger exists, select first row/node & open Assign User
+            blob = self._collect_page_and_select_options_text()
+            if wanted_low in blob:
+                verified_places.append(mod_name)
+                continue
+
+            try:
+                rows = self.visible_rows(timeout=3)
+                if rows:
+                    self._click_table_row(rows[0])
+                else:
+                    tree_nodes = self.visible_elements(
+                        By.CSS_SELECTOR, ".jstree-anchor, .tree-node, ul.tree li a"
+                    )
+                    if tree_nodes:
+                        self.click(tree_nodes[0])
+                assign_btns = self.visible_elements(
+                    By.CSS_SELECTOR,
+                    "a[title*='Assign User' i], button[title*='Assign User' i], "
+                    "i[title*='Assign User' i], #assign_user_button, a[id*='assign_user' i]",
+                )
+                if assign_btns:
+                    self.click(assign_btns[0])
+                    self.wait_for_ajax_idle(timeout=6)
+                    time.sleep(0.4)
+                    blob = self._collect_page_and_select_options_text()
+                    if wanted_low in blob:
+                        verified_places.append(mod_name)
+            except Exception:
+                continue
+
+        if len(verified_places) < 2:
+            raise AssertionError(
+                f"Expected user '{username}' to be visible across system modules (Groups/Departments/Branches), "
+                f"but only verified in: {verified_places}."
+            )
+        return verified_places
+
+    def _collect_page_and_select_options_text(self) -> str:
+        return (
+            self.driver.execute_script(
+                "var parts = [document.body ? (document.body.innerText || '') : ''];"
+                "document.querySelectorAll('select option').forEach(function(o) {"
+                "  if (o.textContent) parts.push(o.textContent);"
+                "});"
+                "return parts.join(' ').toLowerCase();"
+            )
+            or ""
+        )
 
     def _submit_checker_modal_action(
         self,
         trigger_locator,
         *,
         comment: str = "",
+        clear_comment: bool = False,
         action_label: str = "Checker action",
         verify_mandatory: bool = False,
     ) -> str:
-        """Open #userActionModal via trigger button (if not already open), fill comment, confirm, and return message."""
+        """Open #userActionModal via trigger button (if not already open), fill/clear comment, confirm, and return message."""
         if not self.visible_elements(*self.USER_ACTION_MODAL):
             trigger = self.fast_wait(10).until(EC.element_to_be_clickable(trigger_locator))
             self.click(trigger)
@@ -882,7 +1640,11 @@ class UserManagementPage(BasePage):
                     "Expected blank reject comment to be blocked by mandatory validation, but modal closed."
                 )
 
-        if comment:
+        if clear_comment and not comment:
+            comment_boxes = self.visible_elements(*self.USER_ACTION_COMMENT)
+            if comment_boxes:
+                comment_boxes[0].clear()
+        elif comment:
             comment_box = self.fast_wait(10).until(EC.visibility_of_element_located(self.USER_ACTION_COMMENT))
             self.set_value(comment_box, comment)
         self.click(confirm_btn)
@@ -906,15 +1668,12 @@ class UserManagementPage(BasePage):
             pass
 
         self.wait_for_ajax_idle(timeout=8)
+        if confirm_msg[0] and self._is_error_toast_text(confirm_msg[0]):
+            raise AssertionError(
+                f"{action_label} returned an error alert instead of success confirmation: '{confirm_msg[0]}'."
+            )
         if not confirm_msg[0]:
-            errors = [
-                " ".join((el.text or "").split())
-                for el in self.visible_elements(
-                    By.CSS_SELECTOR,
-                    ".alert-danger, .toast-error, .text-danger, .help-block",
-                )
-                if (el.text or "").strip()
-            ]
+            errors = self._read_visible_errors()
             raise AssertionError(
                 f"{action_label} did not produce a confirmation message. "
                 f"Errors: {errors or ['none']} (URL: {self.driver.current_url})."
@@ -929,11 +1688,12 @@ class UserManagementPage(BasePage):
             action_label="Approve user request",
         )
 
-    def reject_selected_request(self, comment: str, verify_mandatory: bool = False) -> str:
-        """Reject the currently selected user approval request via #userActionModal."""
+    def reject_selected_request(self, comment: str = "", verify_mandatory: bool = False) -> str:
+        """Reject the currently selected user approval request via #userActionModal (empty comment supported)."""
         return self._submit_checker_modal_action(
             self.REJECT_REQUEST_BTN,
             comment=comment,
+            clear_comment=(comment == ""),
             action_label="Reject user request",
             verify_mandatory=verify_mandatory,
         )

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from urllib.parse import urlparse
 
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
@@ -9,6 +10,7 @@ from selenium.common.exceptions import (
     NoSuchElementException,
     StaleElementReferenceException,
     TimeoutException,
+    WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -56,15 +58,34 @@ class LoginPage(BasePage):
         except Exception:
             pass
 
-    def open_login(self, base_url: str) -> None:
+    def dismiss_login_alerts(self) -> None:
+        """Remove or close any stale growl/alert banners on /login/ before a fresh login attempt."""
+        try:
+            self.driver.execute_script(
+                "document.querySelectorAll(arguments[0]).forEach(function(el) {"
+                "  var btn = el.querySelector('.close, [data-growl=\"dismiss\"], [data-dismiss=\"alert\"]');"
+                "  if (btn) { try { btn.click(); } catch(e) {} }"
+                "  if (el.matches(\"[data-growl='container'], .growl-animated, .toast-error\")) {"
+                "    el.remove();"
+                "  }"
+                "});",
+                self.ERROR_CONTAINER_SELECTOR,
+            )
+        except WebDriverException:
+            pass
+
+    def open_login(self, base_url: str, *, fresh: bool = False) -> None:
+        """Navigate to /login/. When ``fresh=True``, always clear session & reload to eliminate stale growl toasts."""
         base = base_url.rstrip("/")
-        if self.active_username:
+        if fresh or self.active_username:
             self.clear_session()
             self.safe_get(f"{base}/login/")
             self.wait_for_page_load(timeout=12)
+            self.dismiss_login_alerts()
             return
         self.active_username = ""
         if self._has_username_box():
+            self.dismiss_login_alerts()
             return
         self.safe_get(base)
         self.wait_for_page_load(timeout=12)
@@ -75,6 +96,7 @@ class LoginPage(BasePage):
                 self.clear_session()
                 self.safe_get(f"{base}/login/")
                 self.wait_for_page_load(timeout=12)
+        self.dismiss_login_alerts()
 
     def logout_if_needed(self, base_url: str) -> None:
         self.active_username = ""
@@ -98,34 +120,40 @@ class LoginPage(BasePage):
         self.wait_for_page_load(timeout=12)
 
     def login_expect_success(self, base_url: str, username: str, password: str) -> None:
-        self.open_login(base_url)
-        self.submit_credentials(username, password)
-        try:
-            self.fast_wait(15).until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
-            self.active_username = username
-        except TimeoutException as exc:
-            self.active_username = ""
-            raise AssertionError(
-                f"Login as '{username}' failed (still on login page: {self.driver.current_url}). "
-                f"Page message: {self.read_error_text()[:250]}"
-            ) from exc
+        for attempt in range(2):
+            self.open_login(base_url, fresh=(attempt > 0))
+            self.submit_credentials(username, password)
+            try:
+                self.fast_wait(15).until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
+                self.active_username = username
+                return
+            except TimeoutException as exc:
+                self.active_username = ""
+                err_txt = self._visible_error_text()
+                if not err_txt and attempt == 0:
+                    continue
+                raise AssertionError(
+                    f"Login as '{username}' failed (still on login page: {self.driver.current_url}). "
+                    f"Page message: {(err_txt or self.body_text())[:250]}"
+                ) from exc
+
+    def _visible_error_messages(self) -> list[str]:
+        raw = self.driver.execute_script(
+            "var parts = [];"
+            "document.querySelectorAll(arguments[0]).forEach(function(el) {"
+            "  if (!el.getClientRects().length) return;"
+            "  var st = window.getComputedStyle(el);"
+            "  if (st.visibility === 'hidden' || st.display === 'none') return;"
+            "  var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+            "  if (txt && parts.indexOf(txt) === -1) parts.push(txt);"
+            "});"
+            "return parts;",
+            self.ERROR_CONTAINER_SELECTOR,
+        )
+        return [str(p) for p in (raw or []) if p]
 
     def _visible_error_text(self) -> str:
-        return (
-            self.driver.execute_script(
-                "var parts = [];"
-                "document.querySelectorAll(arguments[0]).forEach(function(el) {"
-                "  if (!el.getClientRects().length) return;"
-                "  var st = window.getComputedStyle(el);"
-                "  if (st.visibility === 'hidden' || st.display === 'none') return;"
-                "  var txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
-                "  if (txt) parts.push(txt);"
-                "});"
-                "return parts.join(' | ');",
-                self.ERROR_CONTAINER_SELECTOR,
-            )
-            or ""
-        )
+        return " | ".join(self._visible_error_messages())
 
     def read_error_text(self) -> str:
         err = self._visible_error_text()
@@ -138,58 +166,98 @@ class LoginPage(BasePage):
         password: str,
         expected_substring: str | tuple[str, ...] | list[str],
     ) -> str:
+        """Load a clean /login/ page, submit credentials, verify login is denied, and assert fresh error text."""
         expected_list = (
             [expected_substring]
             if isinstance(expected_substring, str)
             else list(expected_substring)
         )
-        self.open_login(base_url)
+        self.open_login(base_url, fresh=True)
         self.submit_credentials(username, password)
 
         last_error = [""]
 
         def _matched(_driver):
-            combined = self._visible_error_text()
-            if combined:
+            msgs = self._visible_error_messages()
+            if msgs:
+                combined = " | ".join(msgs)
                 if len(combined) >= len(last_error[0]):
                     last_error[0] = combined
+                for msg in msgs:
+                    if any(exp.casefold() in msg.casefold() for exp in expected_list):
+                        return msg
                 if any(exp.casefold() in combined.casefold() for exp in expected_list):
                     return combined
             return False
 
         try:
-            return str(self.fast_wait(10).until(_matched))
+            matched_msg = str(self.fast_wait(10).until(_matched))
         except TimeoutException:
+            if not self._has_username_box():
+                raise AssertionError(
+                    f"Expected login for '{username}' to be restricted, but user logged in "
+                    f"(URL: {self.driver.current_url})."
+                )
             error_text = last_error[0] or self.read_error_text()
             if any(exp.casefold() in error_text.casefold() for exp in expected_list):
-                return error_text
-            expected_desc = (
-                f"'{expected_list[0]}'"
-                if len(expected_list) == 1
-                else " or ".join(f"'{exp}'" for exp in expected_list)
-            )
-            raise AssertionError(
-                f"Expected login error containing {expected_desc}, "
-                f"but got: '{error_text[:300]}' (URL: {self.driver.current_url})"
-            )
+                matched_msg = error_text
+            else:
+                expected_desc = (
+                    f"'{expected_list[0]}'"
+                    if len(expected_list) == 1
+                    else " or ".join(f"'{exp}'" for exp in expected_list)
+                )
+                raise AssertionError(
+                    f"Expected login error containing {expected_desc}, "
+                    f"but got: '{error_text[:300]}' (URL: {self.driver.current_url})"
+                )
 
-    def trigger_lockout(self, base_url: str, username: str, attempts: int = 5) -> str:
-        """Submit wrong passwords up to ``attempts`` times on /login/, exiting early once locked."""
-        self.open_login(base_url)
-        last_msg = ""
+        if not self._has_username_box():
+            raise AssertionError(
+                f"Login error appeared ('{matched_msg[:120]}'), but session left the login page "
+                f"(URL: {self.driver.current_url})."
+            )
+        return matched_msg
+
+    def trigger_lockout(self, base_url: str, username: str, attempts: int = 5) -> list[str]:
+        """
+        Submit exactly ``attempts`` wrong-password attempts on fresh /login/ reloads so stale
+        growl toasts can never bleed across attempts. Returns the list of per-attempt messages.
+        """
+        messages: list[str] = []
         for i in range(1, attempts + 1):
-            if not self._has_username_box():
-                self.open_login(base_url)
+            self.open_login(base_url, fresh=True)
             self.submit_credentials(username, f"WrongPass!{i}99")
             try:
-                last_msg = str(
-                    self.fast_wait(6).until(lambda _d: self._visible_error_text() or False)
+                msg = str(
+                    self.fast_wait(8).until(lambda _d: self._visible_error_text() or False)
                 )
             except TimeoutException:
-                last_msg = self.read_error_text()
-            if "locked due to unsuccessful login attempts" in last_msg.casefold():
-                return last_msg
-        return last_msg
+                msg = self.read_error_text()
+            if not self._has_username_box():
+                raise AssertionError(
+                    f"Wrong-password attempt #{i} unexpectedly logged in for '{username}' "
+                    f"(URL: {self.driver.current_url})."
+                )
+            messages.append(msg)
+        return messages
+
+    def _is_authenticated_dashboard(self, base_url: str) -> bool:
+        current_url = self.driver.current_url
+        cur_parsed = urlparse(current_url)
+        base_parsed = urlparse(base_url)
+        if base_parsed.netloc and cur_parsed.netloc.casefold() != base_parsed.netloc.casefold():
+            return False
+        if "dashboard" not in cur_parsed.path.casefold():
+            return False
+        if self._has_username_box():
+            return False
+        return bool(
+            self.driver.execute_script(
+                "return document.readyState !== 'loading' && "
+                "!!(document.querySelector('#sidebar, .sidebar, nav, .navbar, .profile-menu, #header, .main-content, main'));"
+            )
+        )
 
     def login_with_microsoft(
         self,
@@ -219,10 +287,10 @@ class LoginPage(BasePage):
         deadline = time.time() + timeout
 
         while time.time() < deadline:
-            current_url = self.driver.current_url.casefold()
-            if "dashboard" in current_url:
+            if self._is_authenticated_dashboard(base):
                 return
 
+            current_url = self.driver.current_url.casefold()
             if "login.microsoft.com" in current_url and "fido" in current_url:
                 if not fido_notified:
                     print(
@@ -263,7 +331,6 @@ class LoginPage(BasePage):
                             time.sleep(0.3)
                             continue
 
-                    # If password is provided in .env and Microsoft offers password switch before FIDO/MFA, click it
                     if password and not password_submitted and not switched_to_password:
                         pwd_switch = self.visible_elements(
                             By.CSS_SELECTOR,
@@ -305,6 +372,6 @@ class LoginPage(BasePage):
             time.sleep(0.25)
 
         raise AssertionError(
-            f"Microsoft SSO login did not redirect to dashboard within {timeout}s "
+            f"Microsoft SSO login did not redirect to authenticated dashboard at '{base}' within {timeout}s "
             f"(current URL: {self.driver.current_url})."
         )
