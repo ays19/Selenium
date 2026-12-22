@@ -24,12 +24,17 @@ def test_maker_and_checker_permissions(session: c.ConfigurableSession) -> str:
         )
 
     session.open_route(ROUTE)
-    with session.step(f"Reject request '{temp_user}' using same Maker & Checker account"):
-        session.user_page.search_table(temp_user)
+    with session.step(f"Verify both Approve & Reject actions are exposed and process '{temp_user}'"):
+        session.user_page.search_table(temp_user, verify_matches=True)
         session.user_page.select_pending_row_for(temp_user)
-        action_msg = session.user_page.reject_selected_request("Maker+Checker self-verification (CON-TC023)")
+        session.user_page.assert_row_actions_present(["Approve User", "Reject User"])
+        action_msg = session.user_page.reject_selected_request("Maker+Checker verification (CON-TC023)")
+        session.user_page.verify_approval_row_status(temp_user, "Rejected")
 
-    return f"Maker & Checker user created ('{create_msg}') and processed ('{action_msg}') request '{temp_user}'."
+    return (
+        f"Maker & Checker user created ('{create_msg}'), verified Approve/Reject actions, "
+        f"and rejected ('{action_msg}') request '{temp_user}'."
+    )
 
 
 if __name__ == "__main__":

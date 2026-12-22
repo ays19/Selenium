@@ -14,18 +14,23 @@ def test_checker_panels_visibility(session: c.ConfigurableSession) -> str:
     session.login_as_role("user_checker")
     session.open_route(ROUTE)
     with session.step("Verify Users & User Approval Requests panels are visible"):
-        session.user_page.assert_panels_visible()
+        session.user_page.assert_panels_visible(session.base_url, cfg.APPROVAL_ROUTE)
         users_header = session.user_page.assert_page_header_contains("Users")
         user_rows = len(session.user_page.assert_table_has_rows("Users"))
 
-    session.open_route(cfg.APPROVAL_ROUTE)
-    with session.step("Verify User Approval Requests panel loads with rows"):
+    with session.step("Open User Approval Requests panel via sidebar link and verify table & statuses load"):
+        session.user_page.open_approval_requests_panel()
         approval_header = session.user_page.assert_page_header_contains("User Approval Requests")
         approval_rows = len(session.user_page.assert_table_has_rows("User Approval Requests"))
+        headers, _rows = session.user_page.read_table_headers_and_rows(limit=5)
+        if not any("status" in h.casefold() for h in headers):
+            raise AssertionError(
+                f"Expected 'Status' column (Approved/Pending/Rejected) in User Approval Requests. Headers: {headers}"
+            )
 
     return (
         f"User Checker verified both panels: '{users_header}' (rows={user_rows}) "
-        f"and '{approval_header}' (rows={approval_rows})."
+        f"and '{approval_header}' (rows={approval_rows}, Status column verified)."
     )
 
 
