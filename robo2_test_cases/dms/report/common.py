@@ -416,16 +416,21 @@ class ReportSession:
                     f"({count} row(s)) and cannot access '{other_text}'."
                 )
 
-            if other_text and other_text.casefold() in dropdown_text:
+            user_options = self.report_page.user_dropdown_options()
+            if other_text and any(other_text.casefold() in opt.casefold() for opt in user_options):
                 return (
                     f"Role '{self.current_role}': accessed report ({count} row(s)) "
                     f"with all-users selector including '{other_text}'."
                 )
-            # Fallback: verify at least 2 non-placeholder user options exist in dropdown
-            if dropdown_text and len(dropdown_text.split()) >= 2:
-                return f"Role '{self.current_role}': accessed report ({count} row(s)) with multi-user dropdown."
+            # Fallback: verify at least 2 distinct non-placeholder user options exist in dropdown
+            if len(user_options) >= 2:
+                return (
+                    f"Role '{self.current_role}': accessed report ({count} row(s)) "
+                    f"with multi-user dropdown ({len(user_options)} users)."
+                )
             raise AssertionError(
-                f"Expected user '{other_text}' in user dropdown for '{self.current_role}'."
+                f"Expected user '{other_text}' or >= 2 users in user dropdown for '{self.current_role}', "
+                f"found {len(user_options)} option(s)."
             )
 
     def filter_by_user(self, username: str = "") -> str:
@@ -898,12 +903,15 @@ def _resolve_latest_screenshot(
     test_case_id: str, shot_paths: Sequence[str] | None = None
 ) -> str | None:
     tc_id = str(test_case_id).strip()
-    with _SHOTS_LOCK:
-        mem_shots = list(_LAST_SAVED_SHOTS.get(tc_id, []))
-    candidates = list(shot_paths or []) or mem_shots
+    if shot_paths is not None:
+        # Caller explicitly provided screenshots from this run; never link stale disk PNGs if empty
+        candidates = list(shot_paths)
+    else:
+        with _SHOTS_LOCK:
+            candidates = list(_LAST_SAVED_SHOTS.get(tc_id, []))
     valid = [str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()]
 
-    if not valid:
+    if not valid and shot_paths is None:
         tc_folder = Path(SCREENSHOT_DIR).resolve() / tc_id
         if tc_folder.is_dir():
             pngs = sorted(tc_folder.glob("*.png"), key=lambda item: item.stat().st_mtime)

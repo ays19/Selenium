@@ -148,7 +148,7 @@ class ReportPage(BasePage):
         "users name": ("users name", "user name", "username", "user", "users"),
         "user": ("user", "users", "users name", "user name", "username", "initiator", "initiator name"),
         "all users": ("all users", "user", "users", "users name", "user name", "username"),
-        "initiator name": ("initiator name", "initiator", "user", "users name", "created by"),
+        "initiator name": ("initiator name", "initiator", "created by"),
         "uploader": ("uploader", "uploaded by", "user", "users name"),
         "ip address": ("ip address", "source ip", "ip"),
         "source ip": ("source ip", "ip address", "ip"),
@@ -403,11 +403,9 @@ class ReportPage(BasePage):
         if self.is_access_denied():
             return
 
-        if self.report_table(timeout=1.5) is None:
-            return
-
         raise AssertionError(
-            f"Expected access to be denied, but the report table was accessible at {self.driver.current_url}."
+            f"Expected access-denied message or redirect, but stayed on {self.driver.current_url} "
+            f"without denial notice (page snippet: {self.body_text()[:200]})."
         )
 
     def assert_page_contains(self, expected_text: str, description: str = "element") -> None:
@@ -819,6 +817,37 @@ class ReportPage(BasePage):
             )
             or ""
         ).casefold()
+
+    def user_dropdown_options(self) -> list[str]:
+        """Return distinct non-placeholder option labels from non-DataTables-length <select> dropdowns."""
+        raw = (
+            self.driver.execute_script(
+                "var out = [];"
+                "document.querySelectorAll('select').forEach(function(sel) {"
+                "  if (sel.closest('.dataTables_length')) return;"
+                "  Array.from(sel.options || []).forEach(function(o) {"
+                "    var val = (o.value || '').trim();"
+                "    var txt = (o.textContent || '').replace(/\\s+/g, ' ').trim();"
+                "    if (!txt) return;"
+                "    var low = txt.toLowerCase();"
+                "    if (!val && (low.indexOf('select') === 0 || low.indexOf('all ') === 0 || low === 'all')) return;"
+                "    if (low === 'select' || low === 'select user' || low === 'all users' || low === 'all') return;"
+                "    out.push(txt);"
+                "  });"
+                "});"
+                "return out;"
+            )
+            or []
+        )
+        seen: set[str] = set()
+        unique: list[str] = []
+        for item in raw:
+            text = str(item).strip()
+            key = text.casefold()
+            if key and key not in seen:
+                seen.add(key)
+                unique.append(text)
+        return unique
 
     def select_user_from_dropdown(self, username: str) -> str:
         """Select a user from the report's user <select> dropdown and return matched label."""
@@ -1236,12 +1265,6 @@ class ReportPage(BasePage):
             tokens.append(leaf)
 
         col_idx = self._find_column_index(headers, label)
-        # If the filter's column is not displayed in the table at all (e.g. Department on KPI),
-        # only check rows if at least one row renders the token; otherwise caller verifies baseline delta.
-        if col_idx is None:
-            any_hit = any(any(tok in (c or "").casefold() for c in r for tok in tokens) for r in rows)
-            if not any_hit:
-                return
 
         non_matching = []
         for r in rows:
@@ -1390,9 +1413,40 @@ class ReportPage(BasePage):
             search_box = self._table_search_input()
             if search_box is None:
                 raise LookupError(f"Report search input not found when searching '{label}'.")
+            prev_total = self.total_items_count()
+            _ph, prev_rows = self.read_table_data(max_rows=10)
             self.set_value(search_box, value)
             search_box.send_keys(Keys.ENTER)
-            self.wait_for_ajax_idle(timeout=8)
+
+            # Wait briefly for DataTables AJAX/redraw to START or table content to change
+            # so subsequent checks never read stale rows from the previous query.
+            def _search_started_or_changed(_d) -> bool:
+                busy = bool(
+                    self.driver.execute_script(
+                        "var spins = document.querySelectorAll(arguments[0]);"
+                        "for (var i = 0; i < spins.length; i++) {"
+                        "  if (spins[i].getClientRects().length) {"
+                        "    var st = window.getComputedStyle(spins[i]);"
+                        "    if (st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0) return true;"
+                        "  }"
+                        "}"
+                        "return !!(window.jQuery && window.jQuery.active > 0);",
+                        self.LOADING_INDICATORS_SELECTOR,
+                    )
+                )
+                if busy:
+                    return True
+                if self.total_items_count() != prev_total:
+                    return True
+                _nh, new_rows = self.read_table_data(max_rows=10)
+                return new_rows != prev_rows
+
+            try:
+                WebDriverWait(self.driver, 2.0, poll_frequency=0.05).until(_search_started_or_changed)
+            except TimeoutException:
+                pass
+            self.wait_for_ajax_idle(timeout=10)
+
             sp_fallback = self._match_selectpicker_filters({label: value})
             used_sp = False
             try:
@@ -1415,8 +1469,18 @@ class ReportPage(BasePage):
                 value = self._clean_discovered_value(label, chosen_txt) or sp_val
                 used_sp = True
 
-            # Strictly verify EVERY visible row matches this searched value (not just the last label!)
-            self._assert_rows_match_value(label, value)
+            # Strictly verify EVERY visible row matches this searched value (allowing async DataTables
+            # redraw to finish if a slow response arrives right after the initial check).
+            match_deadline = time.monotonic() + 4.0
+            while True:
+                try:
+                    self._assert_rows_match_value(label, value)
+                    break
+                except AssertionError:
+                    if time.monotonic() >= match_deadline:
+                        raise
+                    self.wait_for_ajax_idle(timeout=3)
+                    time.sleep(0.2)
             applied_search[label] = value
             if used_sp and self.row_count() == 0:
                 raise AssertionError(f"Filter '{label}={value}' returned 0 rows.")
@@ -1783,16 +1847,16 @@ class ReportPage(BasePage):
         if all(d is not None for d in parsed_dates):
             key_sets = [[d for d in parsed_dates]]
         else:
-            # Try pure numeric sort keys next (e.g. App Number / Count / Status Code)
+            # Pure numeric strings may be sorted numerically (INT/DECIMAL) or lexicographically (VARCHAR App Numbers)
+            key_sets = []
             try:
                 nums = [float(v.replace(",", "")) for v in non_empty]
-                key_sets = [nums]
+                key_sets.append(nums)
             except ValueError:
-                # Try both standard casefold and alphanumeric-normalized keys (covers DB collations)
-                key_sets = [
-                    [v.casefold() for v in non_empty],
-                    [re.sub(r"[^a-z0-9]", "", v.casefold()) for v in non_empty],
-                ]
+                pass
+            # Also accept standard casefold and alphanumeric-normalized keys (covers DB VARCHAR collations)
+            key_sets.append([v.casefold() for v in non_empty])
+            key_sets.append([re.sub(r"[^a-z0-9]", "", v.casefold()) for v in non_empty])
 
         wanted_dirs = [direction] if direction in ("asc", "desc") else ["asc", "desc"]
         for keys in key_sets:
@@ -1832,9 +1896,24 @@ class ReportPage(BasePage):
             candidates = (wanted,) + self.HEADER_SYNONYMS.get(wanted, ())
 
             if wanted == "any":
+                sortable_headers = [
+                    h for h in headers if "sorting" in (h.get_attribute("class") or "").casefold()
+                ] or list(headers)
+                _h_scan, rows_scan = self.read_table_data(max_rows=20)
+                placeholders = {"", "-", "n/a", "none", "null"}
                 target = next(
-                    (h for h in headers if "sorting" in (h.get_attribute("class") or "").casefold()),
-                    headers[0],
+                    (
+                        h for h in sortable_headers
+                        if len(
+                            {
+                                " ".join((r[headers.index(h)] or "").split()).strip().casefold()
+                                for r in rows_scan
+                                if headers.index(h) < len(r)
+                                and " ".join((r[headers.index(h)] or "").split()).strip().casefold() not in placeholders
+                            }
+                        ) >= 2
+                    ),
+                    sortable_headers[0],
                 )
             else:
                 target = next(
@@ -1855,56 +1934,72 @@ class ReportPage(BasePage):
                 )
 
             col_index = headers.index(target)
-            _hdrs, rows_before = self.read_table_data(max_rows=20)
-            col_before = [r[col_index] for r in rows_before if col_index < len(r)]
-            header_before = (
-                f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
-            )
+            target_name = target.text.strip() or label
+            clicks_to_verify = 2 if wanted == "any" else 1
 
-            self.click(target)
-            self.wait_for_ajax_idle(timeout=8)
-
-            def _sort_changed(_driver) -> bool:
-                try:
-                    header_now = (
-                        f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
-                    )
-                    if header_now != header_before:
-                        return True
-                except StaleElementReferenceException:
-                    return True
-                _h, rows_now = self.read_table_data(max_rows=20)
-                col_now = [r[col_index] for r in rows_now if col_index < len(r)]
-                return bool(col_now and col_now != col_before)
-
-            try:
-                self.fast_wait(4).until(_sort_changed)
-            except TimeoutException as exc:
-                if len(set(col_before)) > 1:
-                    raise AssertionError(
-                        f"Clicking column header '{label}' did not trigger sorting or reorder rows."
-                    ) from exc
-
-            self.wait_for_ajax_idle(timeout=6)
-            direction = ""
-            try:
-                aria = (target.get_attribute("aria-sort") or "").casefold()
-                cls_attr = (target.get_attribute("class") or "").casefold()
-                if "ascending" in aria or "sorting_asc" in cls_attr:
-                    direction = "asc"
-                elif "descending" in aria or "sorting_desc" in cls_attr:
-                    direction = "desc"
-            except StaleElementReferenceException:
-                direction = ""
-
-            _h, rows_after = self.read_table_data(max_rows=20)
-            col_after = [r[col_index] for r in rows_after if col_index < len(r)]
-            is_sorted, detail = self._is_column_sorted(col_after, direction=direction)
-            if not is_sorted:
-                raise AssertionError(
-                    f"Column '{label}' header toggled ({direction or 'unknown'}), "
-                    f"but visible rows are NOT sorted: {detail}."
+            for click_num in range(clicks_to_verify):
+                if click_num > 0:
+                    try:
+                        _ = target.tag_name
+                    except StaleElementReferenceException:
+                        refreshed = [
+                            h for h in self.visible_elements(*self.TABLE_HEADER_CELL_LOCATOR)
+                            if h.text.strip()
+                        ]
+                        if col_index < len(refreshed):
+                            target = refreshed[col_index]
+                _hdrs, rows_before = self.read_table_data(max_rows=20)
+                col_before = [r[col_index] for r in rows_before if col_index < len(r)]
+                header_before = (
+                    f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
                 )
+
+                self.click(target)
+                self.wait_for_ajax_idle(timeout=8)
+
+                def _sort_changed(_driver) -> bool:
+                    try:
+                        header_now = (
+                            f"{target.get_attribute('class') or ''}|{target.get_attribute('aria-sort') or ''}"
+                        )
+                        if header_now != header_before:
+                            return True
+                    except StaleElementReferenceException:
+                        return True
+                    _h, rows_now = self.read_table_data(max_rows=20)
+                    col_now = [r[col_index] for r in rows_now if col_index < len(r)]
+                    return bool(col_now and col_now != col_before)
+
+                try:
+                    self.fast_wait(4).until(_sort_changed)
+                except TimeoutException as exc:
+                    if len(set(col_before)) > 1:
+                        raise AssertionError(
+                            f"Clicking column header '{target_name}' did not trigger sorting or reorder rows."
+                        ) from exc
+
+                self.wait_for_ajax_idle(timeout=6)
+                direction = ""
+                try:
+                    aria = (target.get_attribute("aria-sort") or "").casefold()
+                    cls_attr = (target.get_attribute("class") or "").casefold()
+                    if "ascending" in aria or "sorting_asc" in cls_attr:
+                        direction = "asc"
+                    elif "descending" in aria or "sorting_desc" in cls_attr:
+                        direction = "desc"
+                except StaleElementReferenceException:
+                    direction = ""
+
+                _h, rows_after = self.read_table_data(max_rows=20)
+                col_after = [r[col_index] for r in rows_after if col_index < len(r)]
+                is_sorted, detail = self._is_column_sorted(col_after, direction=direction)
+                if not is_sorted:
+                    raise AssertionError(
+                        f"Column '{target_name}' header toggled ({direction or 'unknown'}), "
+                        f"but visible rows are NOT sorted: {detail}."
+                    )
+                if click_num == 0 and detail == "uniform":
+                    break
 
     def choose_page_size(self, size: str = "10") -> None:
         custom_toggle_sel = ".dataTables_length .length_change > a, .length-option .dropdown > a"

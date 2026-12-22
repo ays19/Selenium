@@ -87,25 +87,35 @@ class LoginPage(BasePage):
             raise LoginError("BASE_URL is not configured in .env.")
 
         with self._step(f"Sign in as user '{username}'"):
-            self._ensure_on_login_form()
+            for attempt in range(2):
+                self._ensure_on_login_form()
 
-            user_field = self.fast_wait(12).until(
-                EC.visibility_of_element_located(self.USERNAME_INPUT)
-            )
-            user_field.clear()
-            user_field.send_keys(username)
+                user_field = self.fast_wait(12).until(
+                    EC.visibility_of_element_located(self.USERNAME_INPUT)
+                )
+                user_field.clear()
+                user_field.send_keys(username)
 
-            pass_field = self.driver.find_element(*self.PASSWORD_INPUT)
-            pass_field.clear()
-            pass_field.send_keys(password, Keys.ENTER)
+                pass_field = self.driver.find_element(*self.PASSWORD_INPUT)
+                pass_field.clear()
+                pass_field.send_keys(password, Keys.ENTER)
 
-            try:
-                self.fast_wait(15).until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
-            except TimeoutException as exc:
-                popup = self.get_popup_message() or "no error banner shown"
-                raise LoginError(
-                    f"Login as '{username}' failed. Check .env credentials. Page message: {popup}"
-                ) from exc
+                try:
+                    self.fast_wait(15).until(
+                        EC.invisibility_of_element_located(self.USERNAME_INPUT)
+                    )
+                    return
+                except TimeoutException as exc:
+                    popup = self.get_popup_message()
+                    if not popup and attempt == 0:
+                        self.clear_session()
+                        self.safe_get(self.base_url)
+                        self.wait_for_page_load(timeout=12)
+                        continue
+                    raise LoginError(
+                        f"Login as '{username}' failed. Check .env credentials. "
+                        f"Page message: {popup or 'no error banner shown'}"
+                    ) from exc
 
     def logout(self) -> None:
         with self._step("Log out of current session"):
