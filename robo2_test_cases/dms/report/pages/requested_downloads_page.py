@@ -14,28 +14,6 @@ from .base_page import POLL_INTERVAL, BasePage
 class RequestedDownloadsPage(BasePage):
     """Verifies newly queued report exports on the Requested Downloads screen."""
 
-    _SNAPSHOT_JS = """
-        var url = arguments[0];
-        var cb = arguments[arguments.length - 1];
-        fetch(url, {credentials: 'same-origin'})
-          .then(function(resp) { return resp.ok ? resp.text() : ''; })
-          .then(function(html) {
-            if (!html) { cb({ok: false, keys: []}); return; }
-            var doc = new DOMParser().parseFromString(html, 'text/html');
-            var keys = [];
-            doc.querySelectorAll('table tbody tr').forEach(function(tr) {
-              if (tr.querySelector('td.dataTables_empty')) return;
-              var txt = (tr.textContent || '').replace(/\\s+/g, ' ').trim();
-              if (!txt || txt.toLowerCase().indexOf('no data') !== -1) return;
-              var a = tr.querySelector('a[href]');
-              var href = a ? (a.getAttribute('href') || '') : '';
-              keys.push(href ? ('href:' + href) : ('txt:' + txt.slice(0, 140)));
-            });
-            cb({ok: true, keys: keys});
-          })
-          .catch(function() { cb({ok: false, keys: []}); });
-    """
-
     _READ_ROWS_JS = """
         var rows = [];
         document.querySelectorAll('table tbody tr').forEach(function(tr) {
@@ -57,25 +35,54 @@ class RequestedDownloadsPage(BasePage):
         return rows;
     """
 
+    def _wait_for_table_settled(self, timeout: float = 5.0) -> None:
+        """Wait for DataTables AJAX rows (or empty-table placeholder) to render."""
+        self.wait_for_ajax_idle(timeout=8)
+        try:
+            self.fast_wait(timeout).until(
+                lambda _d: bool(
+                    self.driver.execute_script(
+                        "return document.querySelectorAll('table tbody tr').length > 0;"
+                    )
+                )
+            )
+        except TimeoutException:
+            pass
+        self.wait_for_ajax_idle(timeout=5)
+
     def open(self, url: str) -> None:
         self.safe_get(url)
         self.wait_for_page_load()
-        self.wait_for_ajax_idle(timeout=8)
+        self._wait_for_table_settled(timeout=5.0)
 
     def snapshot_existing(self, url: str) -> set[str] | None:
         """
-        Capture existing Requested Downloads entries via same-origin fetch without leaving
-        the active report page (preserves selected Document Type and filter state).
-        Returns None if fetch failed so callers know whether a baseline was captured.
+        Capture existing Requested Downloads entries in a temporary background tab so
+        DataTables AJAX rows are fully rendered while preserving the active report page
+        (selected Document Type, date range, and filters remain untouched).
         """
+        orig_handle = None
+        temp_handle = None
         try:
-            self.driver.set_script_timeout(15)
-            result = self.driver.execute_async_script(self._SNAPSHOT_JS, url)
-            if isinstance(result, dict) and result.get("ok"):
-                return set(result.get("keys") or [])
+            orig_handle = self.driver.current_window_handle
+            self.driver.switch_to.new_window("tab")
+            temp_handle = self.driver.current_window_handle
+            self.open(url)
+            rows = self._read_rows()
+            return {r["key"] for r in rows if r.get("key")}
         except WebDriverException:
-            pass
-        return None
+            return None
+        finally:
+            if temp_handle and temp_handle != orig_handle:
+                try:
+                    self.driver.close()
+                except WebDriverException:
+                    pass
+            if orig_handle:
+                try:
+                    self.driver.switch_to.window(orig_handle)
+                except WebDriverException:
+                    pass
 
     def _read_rows(self) -> list[dict]:
         rows = self.driver.execute_script(self._READ_ROWS_JS)
@@ -103,7 +110,7 @@ class RequestedDownloadsPage(BasePage):
             else:
                 self.driver.refresh()
                 self.wait_for_page_load()
-                self.wait_for_ajax_idle(timeout=8)
+                self._wait_for_table_settled(timeout=4.0)
             attempt += 1
 
             rows = self._read_rows()

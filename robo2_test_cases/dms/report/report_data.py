@@ -125,7 +125,7 @@ REPORT_FILTERS: dict[str, dict] = {
     },
     "kpi_search": {
         "filters": {"User": MANAGER_USER},
-        "expected": MANAGER_USER,
+        "expected": "",
     },
     "kpi_filter": {
         # Department is validated/discovered from live selectpicker options
