@@ -16,13 +16,24 @@ FEATURE = "Query"
 
 
 def test_query_tab(session: c.WorkflowSession) -> str:
-    approver = session.login_as_role("approver")
-    res = session.verify_summary_tab("Query", queue_keys=("participated", "inbox"), need_content=True)
-    found = res["checked"][0]
-    return (
-        f"User '{approver}' opened Query tab of App ID '{found['app_id']}' ({found['queue']}): "
-        f"{len(found['items'])} query line(s) shown."
+    res = session.verify_summary_tab_role_scope(
+        "Query",
+        admin_role="approver",
+        non_permitted_role="no_search_user",
+        queue_keys=("participated", "inbox"),
     )
+    found = res["admin_found"]
+    msg = (
+        f"Admin '{res['admin_user']}' opened Query tab of App ID '{found['app_id']}' ({found['queue']}): "
+        f"{len(found['items'])} query entry/entries shown."
+    )
+    np = res.get("non_permitted")
+    if np and np.get("app_id"):
+        msg += (
+            f" Non-permitted user '{np['user']}' saw only own thread ({np['count']} entry/entries) "
+            f"on same App ID '{np['app_id']}' ({np['queue']})."
+        )
+    return msg
 
 
 if __name__ == "__main__":

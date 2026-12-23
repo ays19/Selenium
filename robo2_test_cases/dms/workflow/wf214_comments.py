@@ -15,11 +15,11 @@ FEATURE = "Comments"
 
 def test_comments(session: c.WorkflowSession) -> str:
     approver = session.login_as_role("approver")
-    res = session.verify_summary_tab("Comments", queue_keys=("participated", "inbox"), need_content=True)
+    res = session.verify_comments_tab(queue_keys=("participated", "inbox"), tag="WF214")
     found = res["checked"][0]
     return (
         f"User '{approver}' opened Comments of App ID '{found['app_id']}' ({found['queue']}): "
-        f"{len(found['items'])} comment line(s) shown."
+        f"{len(found['items'])} real comment(s) verified."
     )
 
 

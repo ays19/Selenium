@@ -29,9 +29,10 @@ def test_process_map(session: c.WorkflowSession) -> str:
     )
     np = res.get("non_permitted")
     if np and np.get("app_id"):
+        scope_note = "same App ID" if np.get("same_app") else f"App ID '{np['app_id']}'"
         msg += (
             f" Non-permitted user '{np['user']}' saw {np['count']} own participated row(s) "
-            f"on App ID '{np['app_id']}' ({np['queue']})."
+            f"on {scope_note} ({np['queue']})."
         )
     return msg
 

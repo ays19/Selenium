@@ -30,14 +30,20 @@ def test_generated_document(session: c.WorkflowSession) -> str:
             f"Generated document '{opened.get('name') or found['items'][0]}' on App ID '{found['app_id']}' "
             "did not open in a new tab."
         )
-    if opened.get("href") and not opened.get("http_ok"):
+    if opened.get("href") and (not opened.get("http_ok") or int(opened.get("size_bytes") or 0) <= 0):
         raise AssertionError(
-            f"Generated document '{opened.get('name')}' returned HTTP {opened.get('http_status')}."
+            f"Generated document '{opened.get('name')}' failed payload check: "
+            f"HTTP {opened.get('http_status')}, size={opened.get('size_bytes')} bytes."
+        )
+    if str(opened.get("href") or "").lower().endswith(".pdf") and not str(opened.get("header") or "").startswith("%PDF"):
+        raise AssertionError(
+            f"Generated PDF '{opened.get('name')}' does not have a valid %PDF header "
+            f"(got {opened.get('header')!r})."
         )
     return (
         f"User '{approver}' opened Generated Document of App ID '{found['app_id']}' ({found['queue']}): "
         f"{found['items']}. Opened '{opened['name']}' in a new tab "
-        f"(HTTP {opened['http_status']}, {opened['content_type']})."
+        f"(HTTP {opened['http_status']}, {opened['content_type']}, {opened.get('size_bytes', 0)} bytes)."
     )
 
 
