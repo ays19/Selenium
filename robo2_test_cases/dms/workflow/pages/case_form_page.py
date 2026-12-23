@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
@@ -230,21 +231,26 @@ class CaseFormPage(BasePage):
             else:
                 self.safe_send_keys(field, value, clear=True)
 
-    def fill_required_fields_defaults(self, tag: str = "") -> list[str]:
-        """Populate visible enabled eForm inputs and bootstrap-select controls that are currently empty."""
+    def fill_required_fields_defaults(
+        self,
+        tag: str = "",
+        skip_first_text: bool = False,
+    ) -> list[str]:
+        """Populate visible enabled eForm inputs, selects (native/bootstrap-select/Select2), radios, and required checkboxes."""
         filled: list[str] = []
         sample_text = f"Auto {tag}".strip() if tag else "Automated Test"
         new_forms = self.visible_elements(*self.EFORM_LOCATOR)
         containers = new_forms or self.visible_elements(*self.EFORM_CONTAINER_LOCATOR)
         scope = containers[0] if new_forms else (containers[-1] if containers else None)
 
-        # Single-RPC DOM scan identifies only empty, actionable fields to avoid per-element round-trips
+        # Single-RPC DOM scan identifies empty, actionable fields across text, number, email, date, select, radio, checkbox
         candidates = self.driver.execute_script(
             """
             var root = arguments[0] || document;
             var nodes = root.querySelectorAll("input:not([type='hidden']), textarea, select");
-            var skipTypes = {submit:1, button:1, reset:1, file:1, checkbox:1, radio:1, search:1};
+            var skipTypes = {submit:1, button:1, reset:1, file:1, search:1};
             var out = [];
+            var radioGroups = {};
             for (var i = 0; i < nodes.length; i++) {
                 var el = nodes[i];
                 if (el.readOnly || el.disabled) continue;
@@ -260,27 +266,58 @@ class CaseFormPage(BasePage):
                     var curVal = (el.value || '').trim();
                     if (curVal) continue;
                     var firstOpt = '';
+                    var firstVal = '';
                     for (var j = 0; j < el.options.length; j++) {
                         if ((el.options[j].value || '').trim()) {
                             firstOpt = (el.options[j].textContent || '').trim();
+                            firstVal = (el.options[j].value || '').trim();
                             break;
                         }
                     }
                     if (!firstOpt) continue;
-                    out.push({el: el, tag: 'select', id: id, name: name, visible: visible, firstOpt: firstOpt});
+                    var isSelect2 = el.classList.contains('select2-hidden-accessible')
+                        || Boolean(el.parentElement && el.parentElement.querySelector('.select2-container'));
+                    out.push({
+                        el: el, tag: 'select', id: id, name: name, visible: visible,
+                        firstOpt: firstOpt, firstVal: firstVal, isSelect2: isSelect2
+                    });
                 } else {
-                    if (!visible) continue;
                     var itype = (el.getAttribute('type') || 'text').toLowerCase();
                     if (skipTypes[itype]) continue;
+                    if (itype === 'radio') {
+                        if (!visible) continue;
+                        var gkey = name || id || ('radio_' + i);
+                        if (!radioGroups[gkey]) radioGroups[gkey] = {checked: false, first: null, name: gkey};
+                        if (el.checked) radioGroups[gkey].checked = true;
+                        else if (!radioGroups[gkey].first) radioGroups[gkey].first = el;
+                        continue;
+                    }
+                    if (itype === 'checkbox') {
+                        if (!visible || el.checked) continue;
+                        var isReq = el.required || el.getAttribute('aria-required') === 'true'
+                            || (el.className || '').indexOf('required') !== -1;
+                        if (isReq) {
+                            out.push({el: el, tag: 'input', id: id, name: name, itype: 'checkbox', visible: true});
+                        }
+                        continue;
+                    }
+                    if (!visible) continue;
                     if ((el.value || '').trim()) continue;
                     out.push({el: el, tag: tag, id: id, name: name, itype: itype, visible: true});
                 }
             }
+            Object.keys(radioGroups).forEach(function(k) {
+                var grp = radioGroups[k];
+                if (!grp.checked && grp.first) {
+                    out.push({el: grp.first, tag: 'input', id: grp.first.id || '', name: grp.name, itype: 'radio', visible: true});
+                }
+            });
             return out;
             """,
             scope,
         ) or []
 
+        skipped_text = False
         for item in candidates:
             try:
                 elem = item["el"]
@@ -288,25 +325,67 @@ class CaseFormPage(BasePage):
                 elem_name = item.get("name", "")
                 if item.get("tag") == "select":
                     first_opt = item.get("firstOpt", "")
+                    first_val = item.get("firstVal", "")
                     if item.get("visible"):
                         Select(elem).select_by_visible_text(first_opt)
                         filled.append(elem_name or elem_id or "select")
                     elif elem_id and self.visible_elements(By.CSS_SELECTOR, f"button[data-id='{elem_id}']"):
                         self.pick_bootstrap_select(elem_id, first_opt)
                         filled.append(elem_name or elem_id)
+                    elif item.get("isSelect2") and first_val:
+                        self.driver.execute_script(
+                            "var el = arguments[0], v = arguments[1];"
+                            "el.value = v;"
+                            "if (window.jQuery) { window.jQuery(el).val(v).trigger('change'); }"
+                            "else { el.dispatchEvent(new Event('change', {bubbles: true})); }",
+                            elem,
+                            first_val,
+                        )
+                        filled.append(elem_name or elem_id or "select2")
                     continue
 
                 itype = item.get("itype", "text")
+                if itype in ("radio", "checkbox"):
+                    self.click(elem)
+                    filled.append(elem_name or elem_id or itype)
+                    continue
+
+                if skip_first_text and not skipped_text and itype in ("text", "textarea"):
+                    skipped_text = True
+                    continue
+
                 descriptor = f"{elem_id} {elem_name}".lower()
-                is_numeric = itype == "number" or any(
+                if itype == "email" or "email" in descriptor:
+                    val = "auto.qa@example.com"
+                elif itype == "date":
+                    val = "2026-12-23"
+                elif itype == "datetime-local":
+                    val = "2026-12-23T10:00"
+                elif itype == "url":
+                    val = "https://example.com"
+                elif itype == "tel" or any(w in descriptor for w in ("phone", "mobile")):
+                    val = "01700000000"
+                elif itype == "number" or any(
                     w in descriptor for w in ("age", "amount", "price", "qty", "quantity", "count")
-                )
-                val = "25" if is_numeric else sample_text
+                ):
+                    val = "25"
+                else:
+                    val = sample_text
                 self.safe_send_keys(elem, val, clear=True)
                 filled.append(elem_name or elem_id or itype)
             except StaleElementReferenceException:
                 continue
         return filled
+
+    def clear_first_text_field(self) -> str:
+        """Clear the first visible editable text field inside `#new_form` and return its key."""
+        scope = (self.visible_elements(*self.EFORM_LOCATOR) or [self.driver])[0]
+        for elem in scope.find_elements(By.CSS_SELECTOR, "input[type='text'], textarea"):
+            if elem.is_displayed() and elem.is_enabled() and not elem.get_attribute("readonly"):
+                key = (elem.get_attribute("name") or elem.get_attribute("id") or elem.get_attribute("placeholder") or "").strip()
+                self.safe_send_keys(elem, "", clear=True)
+                return key
+        return ""
 
     def update_first_text_field(self, new_value: str) -> str:
         """Overwrite the first visible, editable text field of the eForm and return its name/id."""
@@ -319,27 +398,48 @@ class CaseFormPage(BasePage):
         raise SetupError("No editable text field was found on the eForm.")
 
     def read_eform_field_values(self) -> dict[str, str]:
-        """Read all visible eForm field values in a single atomic JS round-trip."""
+        """Read all eForm field values strictly inside `#new_form` (including selects, radios, checkboxes)."""
+        new_forms = self.visible_elements(*self.EFORM_LOCATOR)
+        containers = new_forms or self.visible_elements(*self.EFORM_CONTAINER_LOCATOR)
+        scope = containers[0] if new_forms else (containers[-1] if containers else None)
         raw = self.driver.execute_script(
             """
+            var root = arguments[0] || document;
             var out = {};
-            var nodes = document.querySelectorAll("input:not([type='hidden']), textarea, select");
+            var nodes = root.querySelectorAll("input:not([type='hidden']), textarea, select");
             for (var i = 0; i < nodes.length; i++) {
                 var el = nodes[i];
-                if (!el.getClientRects().length) continue;
-                var st = window.getComputedStyle(el);
-                if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
-                var key = (el.getAttribute('name') || el.getAttribute('id') || el.getAttribute('placeholder') || '').trim();
+                var id = (el.getAttribute('id') || '').trim();
+                var name = (el.getAttribute('name') || '').trim();
+                if (id === 'search_text' || name.indexOf('init_') === 0 || name === '_tasks_label_') continue;
+                if (el.closest('.bs-searchbox, .select2-search')) continue;
+                var key = (name || id || el.getAttribute('placeholder') || '').trim();
                 if (!key) continue;
-                if (el.tagName.toLowerCase() === 'select') {
+                var tag = el.tagName.toLowerCase();
+                var st = window.getComputedStyle(el);
+                var visible = el.getClientRects().length > 0 && st && st.display !== 'none' && st.visibility !== 'hidden';
+                if (tag === 'select') {
+                    var backed = visible || Boolean(id && document.querySelector("button[data-id='" + id + "']"))
+                        || el.classList.contains('select2-hidden-accessible');
+                    if (!backed) continue;
                     var opt = el.options[el.selectedIndex];
-                    out[key] = opt ? (opt.textContent || '').trim() : '';
+                    out[key] = (opt && (opt.value || '').trim()) ? (opt.textContent || '').trim() : '';
                 } else {
-                    out[key] = (el.value || '').trim();
+                    if (!visible) continue;
+                    var itype = (el.getAttribute('type') || 'text').toLowerCase();
+                    if (itype === 'submit' || itype === 'button' || itype === 'reset' || itype === 'file') continue;
+                    if (itype === 'radio') {
+                        if (el.checked) out[key] = (el.value || 'checked').trim();
+                    } else if (itype === 'checkbox') {
+                        out[key] = el.checked ? (el.value || 'checked').trim() : '';
+                    } else {
+                        out[key] = (el.value || '').trim();
+                    }
                 }
             }
             return out;
-            """
+            """,
+            scope,
         )
         return dict(raw or {})
 
@@ -378,17 +478,30 @@ class CaseFormPage(BasePage):
 
     def save_changes(self) -> tuple[bool, str]:
         def _act():
-            btn = self.find_by_label("Save") or self.find_by_label("Update")
+            primary = self.visible_elements(*self.SAVE_CONTINUE_BTN_LOCATOR)
+            btn = primary[0] if primary else (self.find_by_label("Save") or self.find_by_label("Update"))
             if btn is None:
-                raise LookupError("Could not locate 'Save' button on the eForm.")
+                raise LookupError("Could not locate 'Save' (#save_and_cont) button on the eForm.")
             self.click(btn)
-            self.confirm_any(("yes", "ok", "save", "confirm"))
+            self.confirm_any(("yes", "ok", "save", "confirm"), swal_only=True)
 
         return self.message_after(_act)
 
-    def has_saved_status(self) -> bool:
-        body = self.body_text().casefold()
-        return any(word in body for word in self.SAVED_STATUS_WORDS)
+    def has_saved_status(self, save_message: str = "") -> bool:
+        """Verify genuine saved confirmation (toast/status badge) — never match the global 'Draft' sidebar link."""
+        if save_message and "saved" in save_message.casefold():
+            return True
+        popup = self.popup_text().casefold()
+        if "saved" in popup:
+            return True
+        status_els = self.visible_elements(
+            By.CSS_SELECTOR,
+            ".alert-success, .toast-success, [data-growl='container'], .badge, .label, .status-badge, #save_status",
+        )
+        for el in status_els:
+            if "saved" in (el.text or "").casefold():
+                return True
+        return False
 
     def _has_action_button(
         self,
@@ -433,10 +546,12 @@ class CaseFormPage(BasePage):
         self.click(btn)
 
         wanted_confirms = tuple(lbl.strip().lower() for lbl in confirm_labels if lbl and lbl.strip())
-        confirm_clicked = False
+        last_confirm_ts = 0.0
+        confirm_attempts = 0
 
         def _poll_submit(d):
-            nonlocal confirm_clicked
+            nonlocal last_confirm_ts, confirm_attempts
+            now_t = time.monotonic()
             for modal in d.find_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup, .modal.in, .modal.show"):
                 try:
                     if not modal.is_displayed():
@@ -453,8 +568,9 @@ class CaseFormPage(BasePage):
                         ]
                         if cancel_btns:
                             self.click(cancel_btns[0])
+                            last_confirm_ts = now_t
                             return None
-                    if not confirm_clicked:
+                    if (now_t - last_confirm_ts) >= 0.8:
                         has_err = any(
                             e.is_displayed() for e in modal.find_elements(By.CSS_SELECTOR, ".swal2-error")
                         )
@@ -467,8 +583,12 @@ class CaseFormPage(BasePage):
                             if any(w in (cbtn.text or "").lower() for w in wanted_confirms) or (
                                 "swal2-confirm" in ccls and not has_err
                             ):
-                                self.click(cbtn)
-                                confirm_clicked = True
+                                if confirm_attempts == 0:
+                                    self.click(cbtn)
+                                else:
+                                    self.driver.execute_script("arguments[0].click();", cbtn)
+                                confirm_attempts += 1
+                                last_confirm_ts = now_t
                                 return None
                 except StaleElementReferenceException:
                     continue
@@ -477,6 +597,13 @@ class CaseFormPage(BasePage):
             if result is not None:
                 return result
             if had_new_form and not self.visible_elements(*self.EFORM_LOCATOR):
+                cur_url = (d.current_url or "").lower()
+                body_low = self.body_text().casefold()
+                if "/login" in cur_url:
+                    return False, "Session redirected to /login during submit."
+                for err_w in (*self.SERVER_ERROR_WORDS, *self.GATEWAY_ERROR_WORDS, *self.ACCESS_DENIED_WORDS):
+                    if err_w in body_low:
+                        return False, f"Error page appeared during submit ('{err_w}')."
                 return True, fallback_msg
             return None
 
@@ -603,12 +730,19 @@ class CaseFormPage(BasePage):
         try:
             return self.message_after(_send, timeout=15)
         except TimeoutException:
-            current_val = (
-                self.visible_elements(*self.QUERY_TEXTAREA_LOCATOR)[0].get_attribute("value") or ""
-            ).strip()
+            self.wait_for_ajax_idle(timeout=5)
+            popup = self.popup_text()
+            if popup:
+                classified = self._classify_message(popup)
+                if classified is not None:
+                    return classified
+            tas = self.visible_elements(*self.QUERY_TEXTAREA_LOCATOR)
+            current_val = (tas[0].get_attribute("value") or "").strip() if tas else ""
             if not current_val:
-                return True, f"Query sent to '{chosen}' successfully."
-            raise
+                return True, f"Query form cleared after sending to '{chosen}' (no toast shown)."
+            raise AssertionError(
+                f"Query send to '{chosen}' produced no confirmation and textarea was not cleared."
+            )
 
     def send_query(self, query_text: str, target_user: str = "") -> tuple[bool, str]:
         if self.has_query_composer():
@@ -663,14 +797,22 @@ class CaseFormPage(BasePage):
         try:
             return self.message_after(_submit, timeout=15)
         except TimeoutException:
+            self.wait_for_ajax_idle(timeout=5)
+            popup = self.popup_text()
+            if popup:
+                classified = self._classify_message(popup)
+                if classified is not None:
+                    return classified
             if not self.has_answer_form():
-                return True, "Query answer submitted successfully."
+                return True, "Query answer form closed (no toast shown)."
             remaining = (
                 self.visible_elements(*self.ANSWER_TEXTAREA_LOCATOR)[0].get_attribute("value") or ""
             ).strip()
             if not remaining:
-                return True, "Query answer submitted successfully."
-            raise
+                return True, "Query answer form cleared (no toast shown)."
+            raise AssertionError(
+                "Query answer submission produced no confirmation and answer textarea remained populated."
+            )
 
     def answer_query(self, answer_text: str) -> tuple[bool, str]:
         if self.has_answer_form():

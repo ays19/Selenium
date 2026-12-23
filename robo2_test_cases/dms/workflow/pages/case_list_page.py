@@ -309,11 +309,50 @@ class CaseListPage(BasePage):
             raise SetupError("No application rows are currently visible in the table.")
         return rows[0]
 
-    def assert_app_not_visible(self, app_id: str, timeout: int = 10) -> None:
+    def assert_app_not_visible(
+        self,
+        app_id: str,
+        timeout: int = 10,
+        search_first: bool = True,
+    ) -> None:
+        """Verify `app_id` is absent across the entire queue (searching first when paginated)."""
+        searched = False
+        if search_first and self.row_count() > 0:
+            try:
+                self.search(app_id)
+                searched = True
+            except LookupError:
+                searched = False
         try:
             self.fast_wait(timeout).until(lambda _d: self.find_row(app_id) is None)
         except TimeoutException as exc:
             raise AssertionError(f"Application '{app_id}' is still visible in list, expected it removed.") from exc
+        finally:
+            if searched:
+                try:
+                    self.clear_search()
+                except Exception:
+                    pass
+
+    def datatable_counts(self) -> tuple[int, int]:
+        """Return `(records_filtered, records_total)` from DataTables API, falling back to visible row count."""
+        try:
+            pair = self.driver.execute_script(
+                """
+                if (!window.jQuery || !window.jQuery.fn || !window.jQuery.fn.DataTable) return null;
+                var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
+                if (!tbl || !window.jQuery.fn.dataTable.isDataTable(tbl)) return null;
+                var info = window.jQuery(tbl).DataTable().page.info();
+                if (!info) return null;
+                return [Number(info.recordsDisplay || 0), Number(info.recordsTotal || 0)];
+                """
+            )
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                return int(pair[0]), int(pair[1])
+        except Exception:
+            pass
+        cnt = self.row_count()
+        return cnt, cnt
 
     def discover_row_values(self, columns: Sequence[str]) -> dict[str, str]:
         """Read sample field values from visible rows for data-driven search tests.
@@ -365,40 +404,97 @@ class CaseListPage(BasePage):
             box,
         )
 
+    def _install_dt_draw_counter(self) -> int:
+        """Attach a DataTables `draw.dt` counter on the active table and return the current draw count."""
+        try:
+            return int(
+                self.driver.execute_script(
+                    """
+                    var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
+                    if (!tbl || !window.jQuery) return 0;
+                    var $t = window.jQuery(tbl);
+                    if (!$t.data('__wf_draw_hooked')) {
+                        $t.data('__wf_draw_count', 0);
+                        $t.on('draw.dt.wfhook', function() {
+                            $t.data('__wf_draw_count', Number($t.data('__wf_draw_count') || 0) + 1);
+                        });
+                        $t.data('__wf_draw_hooked', true);
+                    }
+                    return Number($t.data('__wf_draw_count') || 0);
+                    """
+                )
+                or 0
+            )
+        except Exception:
+            return 0
+
+    def _read_dt_draw_counter(self) -> int:
+        try:
+            return int(
+                self.driver.execute_script(
+                    """
+                    var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
+                    if (!tbl || !window.jQuery) return 0;
+                    return Number(window.jQuery(tbl).data('__wf_draw_count') || 0);
+                    """
+                )
+                or 0
+            )
+        except Exception:
+            return 0
+
     def search(self, term: str) -> None:
         self._wait_for_datatable_initialized(timeout=10)
         box = self._search_box()
         before_info = self._datatable_info_text()
+        before_draws = self._install_dt_draw_counter()
         self.safe_send_keys(box, term, clear=True)
         box.send_keys(Keys.ENTER)
-        self.wait_for_ajax_idle()
 
         wanted = (term or "").strip().casefold()
-        if not wanted:
-            return
 
-        def _filtered_or_matched(_d) -> bool:
+        def _table_redrew(_d) -> bool:
+            if self._read_dt_draw_counter() > before_draws:
+                return True
             info = self._datatable_info_text()
             if info and before_info and info != before_info:
                 return True
-            return self.find_row(wanted) is not None
+            return False
 
         try:
-            self.fast_wait(2.5).until(_filtered_or_matched)
+            self.fast_wait(3.5).until(_table_redrew)
         except TimeoutException:
-            # Retry Enter + jQuery keyup in case DataTable listener bound just after first Enter
+            # Retry Enter + jQuery keyup once in case DataTable listener bound after first Enter
             box = self._search_box()
             if (box.get_attribute("value") or "").strip().casefold() != wanted:
                 self.safe_send_keys(box, term, clear=True)
             self._trigger_search_enter(box)
-            self.wait_for_ajax_idle()
+            try:
+                self.fast_wait(3.5).until(_table_redrew)
+            except TimeoutException:
+                pass
+        self.wait_for_ajax_idle()
 
     def clear_search(self) -> None:
         self._wait_for_datatable_initialized(timeout=8)
         box = self._search_box()
+        before_draws = self._install_dt_draw_counter()
         self.safe_send_keys(box, "", clear=True)
         self._trigger_search_enter(box)
+        try:
+            self.fast_wait(3.0).until(lambda _d: self._read_dt_draw_counter() > before_draws)
+        except TimeoutException:
+            pass
         self.wait_for_ajax_idle()
+
+    def assert_search_returns_zero(self, term: str) -> None:
+        """Negative search control: assert searching for a non-existent token returns 0 rows."""
+        self.search(term)
+        cnt = self.row_count()
+        if cnt != 0:
+            raise AssertionError(
+                f"Negative search for non-existent token '{term}' returned {cnt} row(s); expected 0."
+            )
 
     @staticmethod
     def normalize_search_term(column_name: str, raw_value: str) -> str:
@@ -411,14 +507,17 @@ class CaseListPage(BasePage):
                 return match.group(1).strip()
         return cleaned
 
-    def assert_search_results_match_column(self, column_name: str, term: str) -> int:
+    def assert_search_results_match_column(
+        self,
+        column_name: str,
+        term: str,
+        strict_column: bool = False,
+    ) -> int:
         """Verify a search on `column_name`.
 
-        The Robo2mation search box is a GLOBAL (all-column) search, so:
-        - every returned row must contain the term in SOME column, and
-        - at least one row must contain it in the target column.
-        Low-information terms (e.g. Task '1' / '2', which are just step numbers) also hit
-        App IDs and dates, so rows whose Task cell differs are valid results and must not fail.
+        Every returned row must contain `term` in some column (global DataTables search) and at least
+        one row must match in the target column. When `strict_column=True` (e.g., App ID / Process Name / Query),
+        every visible row must match `term` in the target column itself.
         """
         rows = self.get_visible_rows()
         if not rows:
@@ -439,8 +538,15 @@ class CaseListPage(BasePage):
                 raise AssertionError(
                     f"Row {idx} does not contain search term '{term}' in any column: {row}"
                 )
-            if matched_key is not None and needle in row[matched_key].casefold():
-                target_hits += 1
+            if matched_key is not None:
+                in_target = needle in row[matched_key].casefold()
+                if in_target:
+                    target_hits += 1
+                elif strict_column:
+                    raise AssertionError(
+                        f"Row {idx} target column '{matched_key}' ('{row[matched_key]}') "
+                        f"does not match strict search term '{term}'."
+                    )
         if matched_key is not None and target_hits == 0:
             raise AssertionError(
                 f"Search by '{column_name}' = '{term}' returned {len(rows)} row(s), "
@@ -554,6 +660,59 @@ class CaseListPage(BasePage):
         self.wait_for_ajax_idle()
         return chosen
 
+    def list_filter_options(self, label_candidates: Sequence[str]) -> list[str]:
+        """Return non-placeholder option texts for a filter dropdown in the filter panel."""
+        self.open_filter_panel()
+        panel = self.visible_elements(*self.FILTER_PANEL_LOCATOR)
+        root = panel[0] if panel else None
+        for label in label_candidates:
+            field = self.find_field(label, root=root)
+            if field is not None and field.tag_name.lower() == "select":
+                opts = []
+                for o in field.find_elements(By.TAG_NAME, "option"):
+                    val = (o.get_attribute("value") or "").strip()
+                    txt = (o.get_attribute("textContent") or "").strip()
+                    if val and txt and txt.casefold() not in ("all", "select", "select process", "select status"):
+                        opts.append(txt)
+                if opts:
+                    return opts
+        return []
+
+    def reset_filters(self) -> None:
+        """Reset all active selects and toggle switches inside the filter panel so filters never stack."""
+        self.open_filter_panel()
+        panel = self.visible_elements(*self.FILTER_PANEL_LOCATOR)
+        root = panel[0] if panel else None
+        if root is not None:
+            self.driver.execute_script(
+                """
+                var root = arguments[0];
+                root.querySelectorAll('select').forEach(function(sel) {
+                    if (sel.selectedIndex > 0) {
+                        sel.selectedIndex = 0;
+                        if (window.jQuery) {
+                            var $s = window.jQuery(sel);
+                            if (typeof $s.selectpicker === 'function') {
+                                try { $s.selectpicker('val', sel.value); } catch (e) {}
+                            }
+                            $s.trigger('change');
+                        } else {
+                            sel.dispatchEvent(new Event('change', {bubbles: true}));
+                        }
+                    }
+                });
+                """,
+                root,
+            )
+        for sw_id, name in (("filter-flag", "Priority"), ("filter_reminder", "Reminder")):
+            try:
+                cb = self.driver.find_element(By.ID, sw_id)
+                if cb.is_selected():
+                    self._set_filter_switch(sw_id, False, name)
+            except Exception:
+                pass
+        self.wait_for_ajax_idle()
+
     # ------------------------------------------------------------------
     # Row Selection & Opening
     # ------------------------------------------------------------------
@@ -644,7 +803,22 @@ class CaseListPage(BasePage):
     def select_rows(self, identifiers: Sequence[str]) -> list[WebElement]:
         return [self.select_row(ident) for ident in identifiers]
 
+    def select_all_rows(self) -> int:
+        """Toggle the table's Select-All header checkbox and return how many visible rows became selected."""
+        self.wait_for_ajax_idle()
+        boxes = self.visible_elements(By.CSS_SELECTOR, self.SELECT_ALL_CHECKBOX_SELECTOR)
+        if not boxes:
+            raise LookupError("Select-All checkbox was not found on the table header.")
+        cb = boxes[0]
+        if not cb.is_selected():
+            self.click(cb)
+            if not cb.is_selected():
+                self.driver.execute_script("arguments[0].click();", cb)
+        self.wait_for_ajax_idle(timeout=4)
+        return sum(1 for r in self._non_empty_rows() if self._is_row_selected(r))
+
     def double_click_row(self, identifier: str | None = None) -> None:
+        self._wait_for_datatable_initialized(timeout=10)
         row = self._resolve_row(identifier)
         cells = [
             td for td in row.find_elements(By.TAG_NAME, "td")
@@ -653,7 +827,7 @@ class CaseListPage(BasePage):
         ]
         target = cells[1] if len(cells) > 1 else (cells[0] if cells else row)
         self.double_click(target)
-        self.wait_for_page_load()
+        self.wait_for_page_load(complete_only=True)
         self.wait_for_ajax_idle()
 
     def open_application(self, identifier: str | None = None, via: str = "double_click") -> None:
@@ -666,7 +840,7 @@ class CaseListPage(BasePage):
                 self.click(open_btn)
             except TimeoutException:
                 self.click_label("Open Application")
-            self.wait_for_page_load()
+            self.wait_for_page_load(complete_only=True)
             self.wait_for_ajax_idle()
         else:
             self.double_click_row(identifier)
@@ -678,13 +852,22 @@ class CaseListPage(BasePage):
                 btn = WebDriverWait(self.driver, 6, poll_frequency=0.2).until(
                     EC.element_to_be_clickable(self.OPEN_APPLICATION_BTN_LOCATOR)
                 )
-                self.click(btn)
             except TimeoutException:
                 btn = self.find_by_label("Open Application") or self.find_by_label("Edit")
                 if btn is None:
                     raise LookupError("Could not locate 'Open Application' or 'Edit' button on Draft toolbar.")
-                self.click(btn)
-            self.wait_for_page_load()
+            self.click(btn)
+            try:
+                WebDriverWait(self.driver, 3, poll_frequency=0.15).until(
+                    lambda d: bool(
+                        self.visible_elements(By.ID, "new_form")
+                        or self.visible_elements(By.ID, "_approve_")
+                    )
+                )
+            except TimeoutException:
+                # Fallback when Chrome swallows native click on sliding .datatable-popup toolbar
+                self.driver.execute_script("arguments[0].click();", btn)
+            self.wait_for_page_load(complete_only=True)
             self.wait_for_ajax_idle()
         else:
             self.double_click_row(identifier)
@@ -700,15 +883,11 @@ class CaseListPage(BasePage):
             self.click(btn)
         else:
             links = [el for el in row.find_elements(By.CSS_SELECTOR, "a") if el.is_displayed() and el.text.strip()]
-            if links:
-                self.click(links[0])
-            else:
-                self.select_row(identifier)
-                btns = self.visible_elements(*self.SUMMARY_BTN_LOCATOR)
-                btn = btns[0] if btns else (self.find_by_label("Application Summary") or self.find_by_label("Summary"))
-                if btn is None:
-                    raise LookupError("No App ID link or Summary button found for the row.")
-                self.click(btn)
+            if not links:
+                raise AssertionError(
+                    f"Expected clickable App ID link on row '{identifier or 'first'}', but no link was found."
+                )
+            self.click(links[0])
         self.wait_for_page_load()
         self.wait_for_ajax_idle()
 
@@ -770,7 +949,12 @@ class CaseListPage(BasePage):
             return self.message_after(lambda: self.click(button), timeout=10)
         except TimeoutException:
             self.wait_for_ajax_idle()
-            return True, "Priority state toggled."
+            if self.is_row_priority(identifier) == mark:
+                return True, f"Priority state verified as {'marked' if mark else 'unmarked'} (no toast shown)."
+            raise AssertionError(
+                f"Clicking 'Mark as Priority' produced no confirmation and row '{identifier}' "
+                f"did not change to {'priority' if mark else 'normal'}."
+            )
 
     def is_row_reminder_set(self, identifier: str) -> bool:
         row = self._resolve_row(identifier)
@@ -913,21 +1097,24 @@ class CaseListPage(BasePage):
         return self.find_by_label("Delete Reminder") or self.find_by_label("Remove Reminder")
 
     def delete_reminder(self, identifier: str) -> tuple[bool, str]:
-        """Open the Set Reminder window (3 dots, else toolbar) and click 'Remove Reminder'."""
+        """Open the Set Reminder window strictly via the row's 3-dots icon and click 'Remove Reminder'."""
         self.select_row(identifier)
         row = self._resolve_row(identifier)
-        via = "3 dots"
         if not self._open_reminder_modal_via_dots(row):
-            via = "toolbar 'Reminder Settings' (3 dots did not open the window)"
-            self.select_row(identifier)
-            self._open_reminder_modal()
+            raise AssertionError(
+                f"3-dots icon on row '{identifier}' did not open the Set Reminder modal (#dot-modal)."
+            )
+        self.wait_for_ajax_idle(timeout=6)
 
         def _delete():
             control = self.fast_wait(10).until(lambda _d: self._reminder_remove_control())
             self.click(control)
             # If Chrome swallowed the native click during modal fade, fire jQuery/JS click fallback
             def _reacted(d) -> bool:
-                if self.visible_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup, [data-growl='container'], .growl-animated"):
+                if self.visible_elements(
+                    By.CSS_SELECTOR,
+                    ".swal2-modal, .swal2-popup, [data-growl='container'], .growl-animated",
+                ):
                     return True
                 return not self.visible_elements(By.ID, "remove-reminder-time")
 
@@ -941,19 +1128,20 @@ class CaseListPage(BasePage):
                         "else { arguments[0].click(); }",
                         rem,
                     )
-            self.confirm_any(("yes", "ok", "delete", "confirm", "remove"), timeout=2.5)
+            # Confirm ONLY a SweetAlert prompt (swal_only=True, excluding 'remove') so we never
+            # re-click #remove-reminder-time inside #dot-modal or dismiss a result SweetAlert early.
+            self.confirm_any(("yes", "ok", "delete", "confirm"), timeout=2.5, swal_only=True)
 
         try:
             ok, message = self.message_after(_delete, timeout=12)
         except TimeoutException:
-            # Some builds remove the reminder and close #dot-modal cleanly without firing a growl toast
             self.wait_for_ajax_idle(timeout=5)
             modal_still_open = bool(self.visible_elements(By.ID, "remove-reminder-time"))
-            if not modal_still_open:
-                ok, message = True, "Reminder removed (modal closed cleanly)."
+            if not modal_still_open and not self.is_row_reminder_set(identifier):
+                ok, message = True, "Reminder removed (modal closed and icon cleared)."
             else:
                 raise
-        return ok, f"{message} [opened via {via}]"
+        return ok, f"{message} [opened via 3 dots]"
 
     def click_eform_reuse(self, identifier: str | None = None) -> None:
         if identifier:
@@ -1054,12 +1242,40 @@ class CaseListPage(BasePage):
                 raise AssertionError(
                     f"Preview opened unexpected URL: '{self.driver.current_url}'."
                 )
-            return self.body_text().strip()
+            # Extract eForm history content strictly excluding global navbar/sidebar chrome
+            content = str(
+                self.driver.execute_script(
+                    """
+                    var selectors = [
+                        '#eform_history', '.eform-history', '#content .card', 'section#content',
+                        '.container-fluid .card', 'main', 'form', '.tab-content'
+                    ];
+                    for (var i = 0; i < selectors.length; i++) {
+                        var el = document.querySelector(selectors[i]);
+                        if (el && el.getClientRects().length) {
+                            var clone = el.cloneNode(true);
+                            clone.querySelectorAll('nav, header, aside, .sidebar, #sidebar, #header, .main-menu').forEach(
+                                function(n) { n.remove(); }
+                            );
+                            var txt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+                            if (txt) return txt;
+                        }
+                    }
+                    return '';
+                    """
+                )
+                or ""
+            ).strip()
+            return content
 
         self.wait_for_ajax_idle()
         return target.text.strip()
 
-    def bulk_submit_selected(self, timeout: int = 30) -> tuple[bool, str]:
+    def bulk_submit_selected(
+        self,
+        timeout: int = 30,
+        expected_count: int | None = None,
+    ) -> tuple[bool, str]:
         """Click toolbar 'Bulk Submit', confirm the dialog, and wait for the bulk log summary."""
         try:
             bulk_btn = WebDriverWait(
@@ -1126,7 +1342,10 @@ class CaseListPage(BasePage):
                             ]
                             if reasons:
                                 txt = f"{txt} ({'; '.join(dict.fromkeys(reasons))})"
-                        return (fail == 0 and succ == total), txt
+                        count_ok = (expected_count is None) or (total == expected_count)
+                        if not count_ok:
+                            txt = f"{txt} (expected Total Submitted={expected_count}, got {total})"
+                        return (fail == 0 and succ == total and count_ok), txt
             return None
 
         ok, summary = WebDriverWait(
