@@ -17,7 +17,7 @@ def test_general_information(session: c.WorkflowSession) -> str:
     res = session.verify_summary_tab(
         "General Information",
         queue_keys=("inbox", "draft", "participated"),
-        first_queue_only=True,
+        first_queue_only=False,
     )
     queues = [f"{x['queue']} ({x['app_id']})" for x in res["checked"]]
     return (

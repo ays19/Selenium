@@ -18,7 +18,7 @@ def test_process_flowchart(session: c.WorkflowSession) -> str:
     res = session.verify_summary_tab(
         "Process Flowchart",
         queue_keys=("inbox", "draft", "participated"),
-        first_queue_only=True,
+        first_queue_only=False,
     )
     details = "; ".join(f"{x['queue']} ({x['app_id']}): {x['items'][0]}" for x in res["checked"])
     return (
