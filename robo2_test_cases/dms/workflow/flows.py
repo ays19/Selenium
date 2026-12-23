@@ -27,8 +27,14 @@ class PendingEmailWatch:
     timeout: int
     executor: ThreadPoolExecutor
     future: Future[tuple[bool, str]]
+    on_close: Callable[[], None] | None = None
 
     def close(self) -> None:
+        if self.on_close is not None:
+            try:
+                self.on_close()
+            except Exception:
+                pass
         self.executor.shutdown(wait=False, cancel_futures=True)
 
 
@@ -346,7 +352,7 @@ class WorkflowFlowsMixin:
         """Capture current notification IDs, timestamp, and actor so checks only match newly created alerts."""
         return {
             "notif_ids": self.notifications.snapshot_notification_ids(),
-            "epoch": time.time() - 2.0,
+            "epoch": time.time() - 0.5,
             "actor": self.current_username,
         }
 
@@ -378,6 +384,7 @@ class WorkflowFlowsMixin:
             timeout=mail_wait,
             executor=executor,
             future=future,
+            on_close=self.email_checker.terminate_active_polls,
         )
         self._active_email_watches.append(watch)
         return watch
@@ -578,6 +585,8 @@ class WorkflowFlowsMixin:
             raise SetupError(
                 f"Opened application '{app_id}' in Inbox does not expose a '{action_key}' button."
             )
+        # Ensure baseline timestamp is strictly after initiation so action emails cannot collide with initiate mail
+        time.sleep(1.0)
         return app_id, self.snapshot_alert_baseline()
 
     def run_inbox_action_notification_flow(
@@ -1615,14 +1624,14 @@ class WorkflowFlowsMixin:
 
         generated_names = [e["name"] for e in entries]
         if expected_templates:
-            expected_low = {t.casefold() for t in expected_templates}
-            if not any(
-                any(exp in name.casefold() for exp in expected_low)
-                for name in generated_names
-            ):
+            missing_templates = [
+                exp for exp in expected_templates
+                if not any(exp.casefold() in name.casefold() for name in generated_names)
+            ]
+            if missing_templates:
                 raise AssertionError(
-                    f"Generated documents {generated_names} for App ID '{app_id}' did not match "
-                    f"configured template(s) {expected_templates}."
+                    f"Generated documents {generated_names} for App ID '{app_id}' did not include "
+                    f"configured template(s) {missing_templates} (expected all of {expected_templates})."
                 )
 
         with self.step(f"Open & validate generated output document '{entries[0]['name']}'"):
@@ -1686,31 +1695,14 @@ class WorkflowFlowsMixin:
         return app_id
 
     def open_and_verify_inbox_application(self, app_id: str, via: str = "double_click") -> str:
-        """Open `app_id` from Inbox via `'double_click'` or `'button'` and assert the eForm opened."""
+        """Open `app_id` from Inbox strictly via `'double_click'` or `'button'` and assert the eForm opened."""
         self.open_inbox()
         with self.step(f"Open application '{app_id}' from Inbox (via {via})"):
             self.cases.open_application(app_id, via=via)
-            if via == "double_click":
-                try:
-                    WebDriverWait(self.driver, 5, poll_frequency=0.2).until(
-                        lambda _d: bool(
-                            self.form.visible_elements(*self.form.EFORM_LOCATOR)
-                            or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
-                        )
-                    )
-                except TimeoutException:
-                    row = self.cases.find_row(app_id)
-                    if row is not None:
-                        self.driver.execute_script(
-                            "if (window.jQuery) { window.jQuery(arguments[0]).trigger('dblclick'); }",
-                            row,
-                        )
-                        self.cases.wait_for_page_load()
-                        self.cases.wait_for_ajax_idle()
             return self.form.assert_application_opened(expected_app_id=app_id)
 
     def open_and_verify_inbox_summary(self, app_id: str, via: str = "app_id") -> str:
-        """Open Application Summary for `app_id` from Inbox via `'app_id'` link or `'button'` and assert it loaded."""
+        """Open Application Summary for `app_id` from Inbox strictly via `'app_id'` link or `'button'`."""
         self.open_inbox()
         with self.step(f"Open Application Summary for '{app_id}' from Inbox (via {via})"):
             self.cases.open_summary(app_id, via=via)
@@ -1721,7 +1713,7 @@ class WorkflowFlowsMixin:
             return info_text
 
     def verify_inbox_eform_reuse(self, app_id: str) -> dict[str, object]:
-        """Reuse the eForm of Inbox `app_id` and verify a new form opens prefilled with the same data."""
+        """Reuse the eForm of Inbox `app_id` and verify a new form opens prefilled with all source data."""
         with self.step(f"Read eForm data of source application '{app_id}'"):
             self.open_and_verify_inbox_application(app_id, via="double_click")
             source_values = {k: v for k, v in self.form.read_eform_field_values().items() if v}
@@ -1731,26 +1723,49 @@ class WorkflowFlowsMixin:
         self.open_inbox()
         with self.step(f"Click 'eForm Reuse' for application '{app_id}'"):
             self.cases.click_eform_reuse(app_id)
-            self.form.assert_application_opened()
+            reused_app_id = self.form.assert_application_opened()
+            if reused_app_id and reused_app_id.strip().casefold() == app_id.strip().casefold():
+                raise AssertionError(
+                    f"'eForm Reuse' reopened existing App ID '{app_id}' instead of creating a new application."
+                )
             reused_values = {k: v for k, v in self.form.read_eform_field_values().items() if v}
 
-        with self.step("Verify the reused eForm is filled with the source application data"):
+        with self.step("Verify the reused eForm is filled with all source application data"):
             if not reused_values:
                 raise AssertionError("'eForm Reuse' opened a form, but no fields were filled in.")
-            matched = sorted(k for k, v in source_values.items() if reused_values.get(k) == v)
+            common_keys = [k for k in source_values if k in reused_values]
+            matched = sorted(k for k in common_keys if reused_values.get(k) == source_values[k])
+            mismatched = {
+                k: {"source": source_values[k], "reused": reused_values.get(k, "")}
+                for k in source_values
+                if reused_values.get(k) != source_values[k]
+            }
             if not matched:
                 raise AssertionError(
                     f"Reused eForm does not carry any data from application '{app_id}'. "
                     f"Source fields: {sorted(source_values)}; reused fields: {sorted(reused_values)}."
                 )
-        return {"app_id": app_id, "filled": len(reused_values), "matched": matched}
+            if mismatched and len(matched) < len(source_values):
+                # Allow extra read-only/approver-only fields not present on Initiator form,
+                # but fail if any field present on the reused Initiator form lost/altered its value.
+                present_mismatches = {k: v for k, v in mismatched.items() if k in reused_values}
+                if present_mismatches:
+                    raise AssertionError(
+                        f"Reused eForm values did not match source application '{app_id}': {present_mismatches}"
+                    )
+        return {
+            "app_id": app_id,
+            "reused_app_id": reused_app_id,
+            "filled": len(reused_values),
+            "matched": matched,
+        }
 
     def submit_and_verify_inbox_application(
         self,
         process_key: str = "default",
         tag: str = "WF196",
     ) -> dict[str, str]:
-        """Open a fresh Inbox case via double-click, click Submit/Approve, and verify confirmation + routing."""
+        """Open a fresh Inbox case via double-click, click Submit/Approve, and verify confirmation + next-task routing."""
         approver = self.login_as_role("approver")
         app_id, _ = self.open_inbox_case_for_action(
             "approve",
@@ -1771,12 +1786,42 @@ class WorkflowFlowsMixin:
             with self.step(
                 f"Verify application '{app_id}' moved out of '{self.current_username}' Inbox"
             ):
-                self.cases.assert_app_not_visible(app_id, timeout=10)
+                self.cases.assert_app_not_visible(app_id, timeout=10, search_first=True)
         elif not next_task_match:
             raise AssertionError(
                 f"Expected routing or completion confirmation after approving '{app_id}', "
                 f"got: '{approve_msg}'"
             )
+
+        # Verify application actually arrived in the next user's Inbox (or Participated summary reflects next task)
+        if not is_completed and next_user:
+            matched_role = None
+            for rkey in ("approver_2", "approver_3", "initiator", "delegatee", "approver"):
+                try:
+                    prof = cfg.get_profile(rkey)
+                except cfg.WorkflowConfigError:
+                    continue
+                if prof.username.strip().casefold() == next_user.casefold():
+                    matched_role = rkey
+                    break
+            if matched_role is not None:
+                with self.step(f"Verify application '{app_id}' arrived in next user '{next_user}' Inbox"):
+                    found_next = self.as_role(
+                        matched_role,
+                        lambda: self._find_case_in_inbox(app_id, retry_timeout=5.0),
+                    )
+                    if not found_next:
+                        raise AssertionError(
+                            f"Application '{app_id}' did not arrive in next user '{next_user}' Inbox."
+                        )
+            else:
+                with self.step(f"Verify application '{app_id}' summary reflects next user '{next_user}'"):
+                    status_text, cur_task_user = self._inspect_application_status(app_id)
+                    if cur_task_user and next_user.casefold() not in cur_task_user.casefold():
+                        raise AssertionError(
+                            f"Expected Current Task User '{next_user}' on App ID '{app_id}', "
+                            f"got '{cur_task_user}' (status='{status_text}')."
+                        )
 
         return {
             "approver": approver,
@@ -1792,7 +1837,7 @@ class WorkflowFlowsMixin:
         columns: Sequence[str] | None = None,
         ensure_row_fn: Callable[[], None] | None = None,
     ) -> dict[str, object]:
-        """Data-driven search verification across every configured searchable column of `queue_key`."""
+        """Data-driven search verification across every configured searchable column of `queue_key` + negative 0-row control."""
         qkey = queue_key.strip().lower()
         route = data.QUEUE_ROUTES.get(qkey)
         if not route:
@@ -1815,21 +1860,26 @@ class WorkflowFlowsMixin:
                 f"Could not discover sample values for column(s) {missing} on {label} queue."
             )
 
+        strict_cols = {"app id", "process name", "query"}
         results: list[tuple[str, str, int]] = []
         for col in target_columns:
             term = self.cases.normalize_search_term(col, discovered[col])
+            strict = self.cases.normalize(col) in strict_cols
             with self.step(f"Search {qkey} by {col} = '{term}'"):
                 self.cases.search(term)
                 try:
-                    matched = self.cases.assert_search_results_match_column(col, term)
+                    matched = self.cases.assert_search_results_match_column(col, term, strict_column=strict)
                 except AssertionError:
                     # Retry once after clearing search in case a row changed or DataTable lagged
                     self.cases.clear_search()
                     refreshed = self.cases.discover_row_values((col,))
                     term = self.cases.normalize_search_term(col, refreshed.get(col) or discovered[col])
                     self.cases.search(term)
-                    matched = self.cases.assert_search_results_match_column(col, term)
+                    matched = self.cases.assert_search_results_match_column(col, term, strict_column=strict)
                 results.append((col, term, matched))
+
+        with self.step(f"Verify negative search returns 0 rows on {qkey} queue"):
+            self.cases.assert_search_returns_zero("WF_NO_SUCH_RECORD_999999")
 
         with self.step(f"Clear search on {qkey} queue"):
             self.cases.clear_search()
@@ -1861,7 +1911,9 @@ class WorkflowFlowsMixin:
             ensure_row_fn()
             self.open_queue(route, label)
 
+        self.cases.reset_filters()
         total_rows = self.cases.assert_has_rows(qkey)
+        _filt_before, dt_total = self.cases.datatable_counts()
         process_name = self.cases.discover_row_values(("Process Name",)).get("Process Name", "")
         if not process_name:
             raise SetupError(f"Could not discover a Process Name on {label} queue.")
@@ -1869,12 +1921,16 @@ class WorkflowFlowsMixin:
         with self.step(f"Filter {qkey} by Process = '{process_name}'"):
             chosen = self.cases.filter_by_process(process_name)
             shown_rows = self.cases.assert_all_rows_match_column("Process Name", process_name)
+            dt_filtered, _ = self.cases.datatable_counts()
+
+        # Reset process filter cleanly so subsequent tests start unfiltered
+        self.cases.reset_filters()
 
         return {
             "queue": qkey,
             "process": chosen or process_name,
-            "total_rows": total_rows,
-            "shown_rows": shown_rows,
+            "total_rows": max(total_rows, dt_total),
+            "shown_rows": dt_filtered if dt_filtered > 0 else shown_rows,
         }
 
     def set_inbox_priority(self, app_id: str, mark: bool = True) -> dict[str, object]:
@@ -1900,6 +1956,10 @@ class WorkflowFlowsMixin:
                 raise AssertionError(f"Application '{app_id}' was not found in Inbox after setting {state}.")
             if self.cases.is_row_priority(app_id) != mark:
                 raise AssertionError(f"Application '{app_id}' is not shown as {state} after reload.")
+            if not mark:
+                self.cases.filter_by_priority(True)
+                self.cases.assert_app_not_visible(app_id, timeout=5, search_first=True)
+                self.cases.filter_by_priority(False)
 
         return {"app_id": app_id, "state": state, "message": message}
 
@@ -2004,6 +2064,20 @@ class WorkflowFlowsMixin:
                 raise AssertionError(f"Application '{app_id}' has no reminder after the update.")
             if before and after == before:
                 raise AssertionError(f"Reminder time of '{app_id}' did not change (still '{after}').")
+            # Confirm persisted display text matches the requested hour/minute (12h or 24h format)
+            if after:
+                from datetime import datetime as _dt
+                try:
+                    target_dt = _dt.strptime(new_when, "%Y-%m-%d %H:%M")
+                    h12 = target_dt.strftime("%I:%M").lstrip("0").casefold()
+                    h24 = target_dt.strftime("%H:%M").casefold()
+                    after_low = after.casefold()
+                    if h12 not in after_low and h24 not in after_low:
+                        raise AssertionError(
+                            f"Updated reminder display '{after}' does not match requested time '{new_when}'."
+                        )
+                except ValueError:
+                    pass
 
         return {"app_id": app_id, "before": before or "existing reminder", "after": after or new_when, "message": message}
 
@@ -2012,7 +2086,7 @@ class WorkflowFlowsMixin:
     # ------------------------------------------------------------------
 
     def delete_inbox_reminder(self, app_id: str) -> dict[str, object]:
-        """Set a reminder on Inbox `app_id`, delete it via the 3 dots and verify it is gone."""
+        """Set a reminder on Inbox `app_id`, delete it via the 3 dots, and verify icon + Reminder filter removal."""
         with self.step(f"Set a reminder on application '{app_id}' to delete"):
             self.set_inbox_reminder(app_id)
         if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
@@ -2023,16 +2097,21 @@ class WorkflowFlowsMixin:
             if not ok:
                 raise AssertionError(f"Deleting reminder for '{app_id}' failed: '{message}'")
 
-        with self.step(f"Verify application '{app_id}' no longer shows a reminder"):
+        with self.step(f"Verify application '{app_id}' no longer shows a reminder or appears in Reminder filter"):
             if not self._find_case_in_inbox(app_id, retry_timeout=4.0):
                 raise AssertionError(f"Application '{app_id}' was not found in Inbox after deleting the reminder.")
             if self.cases.is_row_reminder_set(app_id):
-                raise AssertionError(f"Application '{app_id}' still shows a reminder after deleting it.")
+                raise AssertionError(f"Application '{app_id}' still shows a reminder icon after deleting it.")
+            self.cases.filter_by_reminder(True)
+            try:
+                self.cases.assert_app_not_visible(app_id, timeout=5, search_first=True)
+            finally:
+                self.cases.filter_by_reminder(False)
 
         return {"app_id": app_id, "message": message}
 
     def save_inbox_application(self, app_id: str, tag: str = "WF207") -> dict[str, str]:
-        """Open Inbox `app_id`, update an eForm field, save, and verify the saved status and persisted value."""
+        """Open Inbox `app_id`, update an eForm field, save, and verify genuine saved status and exact field persistence."""
         self.open_and_verify_inbox_application(app_id, via="double_click")
         new_value = f"Auto {data.unique_tag(tag)}"
         with self.step("Update eForm information"):
@@ -2042,13 +2121,24 @@ class WorkflowFlowsMixin:
             ok, message = self.form.save_changes()
             if not ok:
                 raise AssertionError(f"Saving application '{app_id}' failed: '{message}'")
-            if not self.form.has_saved_status():
-                raise AssertionError(f"Saved status was not shown after saving application '{app_id}'.")
+            if not self.form.has_saved_status(save_message=message):
+                raise AssertionError(
+                    f"Saved status confirmation was not shown after saving application '{app_id}' (msg='{message}')."
+                )
 
-        with self.step(f"Verify the updated value persisted for application '{app_id}'"):
+        with self.step(f"Verify updated field '{field}' persisted for application '{app_id}'"):
             self.open_and_verify_inbox_application(app_id, via="double_click")
-            if new_value not in self.form.read_eform_field_values().values():
-                raise AssertionError(f"Updated value '{new_value}' was not found after reopening '{app_id}'.")
+            reopened = self.form.read_eform_field_values()
+            if field in reopened:
+                if reopened[field] != new_value:
+                    raise AssertionError(
+                        f"Field '{field}' did not persist updated value '{new_value}' after reopening "
+                        f"'{app_id}' (got '{reopened[field]}')."
+                    )
+            elif new_value not in reopened.values():
+                raise AssertionError(
+                    f"Updated value '{new_value}' was not found after reopening '{app_id}'."
+                )
 
         return {"app_id": app_id, "field": field, "value": new_value, "message": message}
 
@@ -2158,51 +2248,160 @@ class WorkflowFlowsMixin:
         non_permitted_role: str = "no_search_user",
         queue_keys: Sequence[str] = ("participated", "inbox"),
     ) -> dict[str, object]:
-        """Verify summary tab (`Process Map` / `Query`) for both Admin/permitted and Non-permitted roles (WF-TC212/215)."""
+        """Verify summary tab (`Process Map` / `Query`) RBAC on the SAME App ID for Admin vs Non-permitted user."""
         admin_user = self.login_as_role(admin_role)
-        admin_res = self.verify_summary_tab(tab_name, queue_keys=queue_keys, need_content=True)
-        admin_found = admin_res["checked"][0]
-        admin_app_id = str(admin_found["app_id"])
-        admin_items = list(admin_found["items"])
-
-        non_perm_info: dict[str, object] | None = None
         try:
             np_profile = cfg.get_profile(non_permitted_role)
         except cfg.WorkflowConfigError:
             np_profile = None
 
-        if np_profile is not None and np_profile.username.strip().casefold() != admin_user.strip().casefold():
-            np_user = self.login_as_role(non_permitted_role)
-            np_queues = ("query", "participated", "inbox") if tab_name == "Query" else ("participated", "inbox")
-            try:
-                np_res = self.verify_summary_tab(
-                    tab_name,
-                    queue_keys=np_queues,
-                    need_content=True,
-                    max_apps=3,
-                    first_queue_only=False,
-                )
-                np_found = np_res["checked"][0]
-                np_items = list(np_found["items"])
-                if str(np_found["app_id"]) == admin_app_id and len(np_items) > len(admin_items):
-                    raise AssertionError(
-                        f"Non-permitted user '{np_user}' saw more '{tab_name}' entries ({len(np_items)}) "
-                        f"than admin '{admin_user}' ({len(admin_items)}) on App ID '{admin_app_id}'."
-                    )
-                non_perm_info = {
-                    "user": np_user,
-                    "app_id": str(np_found["app_id"]),
-                    "queue": str(np_found["queue"]),
-                    "count": len(np_items),
-                }
-            except SetupError:
-                # Non-permitted user has no existing app with content for this tab; verify access to own participated app if any
-                non_perm_info = {"user": np_user, "app_id": "", "queue": "", "count": 0}
+        has_distinct_np = (
+            np_profile is not None
+            and np_profile.username.strip().casefold() != admin_user.strip().casefold()
+        )
+        tab_reader = (
+            self.summary.get_queries if tab_name == "Query" else self.summary.get_process_map_rows
+        )
 
+        # 1. For Query tab (WF-TC215): create a deterministic shared App ID with 2 distinct threads
+        #    (one to non-permitted user, one to admin/approver) when a distinct non-permitted user exists.
+        if tab_name == "Query" and has_distinct_np:
+            np_user = np_profile.username
+            app_id, _ = self.open_inbox_case_for_action("query", fresh=True, tag="WF215")
+            q_np, _ = self.send_query_on_open_case(app_id, target_user=np_user, tag="WF215_NP")
+            q_admin, _ = self.send_query_on_open_case(app_id, target_user=admin_user, tag="WF215_ADM")
+
+            with self.step(f"Admin '{admin_user}' checks all query threads on App ID '{app_id}'"):
+                qkey = self._open_summary_any_queue(app_id, queue_keys=("inbox", "participated", "query"))
+                admin_items = self.summary.get_queries()
+                admin_blob = " ".join(admin_items).casefold()
+                if q_np.casefold() not in admin_blob or q_admin.casefold() not in admin_blob:
+                    raise AssertionError(
+                        f"Admin '{admin_user}' did not see both query threads on App ID '{app_id}'. "
+                        f"Expected '{q_np}' and '{q_admin}', got: {admin_items}"
+                    )
+
+            with self.step(f"Non-permitted user '{np_user}' checks own-thread-only isolation on App ID '{app_id}'"):
+                self.login_as_role(non_permitted_role)
+                np_qkey = self._open_summary_any_queue(app_id, queue_keys=("query", "participated", "inbox"))
+                np_items = self.summary.get_queries()
+                np_blob = " ".join(np_items).casefold()
+                if q_np.casefold() not in np_blob:
+                    raise AssertionError(
+                        f"Non-permitted user '{np_user}' did not see their own query thread '{q_np}' "
+                        f"on App ID '{app_id}'. Got: {np_items}"
+                    )
+                if q_admin.casefold() in np_blob:
+                    raise AssertionError(
+                        f"RBAC violation: Non-permitted user '{np_user}' saw another user's query thread "
+                        f"'{q_admin}' on App ID '{app_id}'!"
+                    )
+
+            return {
+                "admin_user": admin_user,
+                "admin_found": {"queue": qkey, "app_id": app_id, "items": admin_items},
+                "non_permitted": {
+                    "user": np_user,
+                    "app_id": app_id,
+                    "queue": np_qkey,
+                    "count": len(np_items),
+                    "same_app": True,
+                },
+            }
+
+        # 2. For Process Map (WF-TC212): find a shared App ID that BOTH non-permitted user and admin can open
+        if has_distinct_np:
+            np_user = self.login_as_role(non_permitted_role)
+            np_queues = ("participated", "inbox")
+            shared_candidates: list[tuple[str, str, list[str]]] = []
+            for qk in np_queues:
+                route = data.QUEUE_ROUTES[qk]
+                label = qk.replace("_", " ").title()
+                self.open_queue(route, label)
+                for idx, cand_id in enumerate(self._visible_app_ids(5)):
+                    self._open_summary_from_queue(route, label, cand_id, already_on_queue=(idx == 0))
+                    np_rows = [r for r in tab_reader() if r.strip()]
+                    if np_rows:
+                        shared_candidates.append((qk, cand_id, np_rows))
+                        if len(shared_candidates) >= 3:
+                            break
+                if shared_candidates:
+                    break
+
+            self.login_as_role(admin_role)
+            for np_qk, shared_id, np_rows in shared_candidates:
+                try:
+                    adm_qk = self._open_summary_any_queue(shared_id, queue_keys=("participated", "inbox"))
+                except SetupError:
+                    continue
+                adm_rows = [r for r in tab_reader() if r.strip()]
+                if not adm_rows:
+                    continue
+                if len(np_rows) > len(adm_rows):
+                    raise AssertionError(
+                        f"Non-permitted user '{np_user}' saw more '{tab_name}' rows ({len(np_rows)}) "
+                        f"than admin '{admin_user}' ({len(adm_rows)}) on shared App ID '{shared_id}'."
+                    )
+                # Verify if admin sees tasks from other users, non-permitted user sees strictly fewer rows
+                np_tok = np_user.strip().casefold()
+                adm_other_rows = [r for r in adm_rows if np_tok not in r.casefold()]
+                if adm_other_rows and len(np_rows) >= len(adm_rows):
+                    raise AssertionError(
+                        f"RBAC violation on App ID '{shared_id}': admin saw {len(adm_rows)} row(s) "
+                        f"(including {len(adm_other_rows)} non-'{np_user}' task row(s)), "
+                        f"yet non-permitted user '{np_user}' also saw all {len(np_rows)} row(s)."
+                    )
+                return {
+                    "admin_user": admin_user,
+                    "admin_found": {"queue": adm_qk, "app_id": shared_id, "items": adm_rows},
+                    "non_permitted": {
+                        "user": np_user,
+                        "app_id": shared_id,
+                        "queue": np_qk,
+                        "count": len(np_rows),
+                        "same_app": True,
+                    },
+                }
+
+        # Fallback when no distinct non-permitted user is configured or shares an app with admin
+        self.login_as_role(admin_role)
+        admin_res = self.verify_summary_tab(tab_name, queue_keys=queue_keys, need_content=True)
+        admin_found = admin_res["checked"][0]
         return {
             "admin_user": admin_user,
             "admin_found": admin_found,
-            "non_permitted": non_perm_info,
+            "non_permitted": None,
+        }
+
+    def verify_comments_tab(
+        self,
+        queue_keys: Sequence[str] = ("participated", "inbox"),
+        tag: str = "WF214",
+    ) -> dict[str, object]:
+        """Verify real (non-placeholder) comments appear in Summary -> Comments; creates a commented app if none exists."""
+        try:
+            return self.verify_summary_tab("Comments", queue_keys=queue_keys, need_content=True)
+        except SetupError:
+            pass
+
+        # Create a fresh app and approve/recheck with a unique comment so Comments tab is guaranteed populated
+        unique_comment = f"Automated comment {data.unique_tag(tag)}"
+        app_id, _ = self.open_inbox_case_for_action("approve", fresh=True, tag=tag)
+        self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+        ok, msg = self.form.submit_or_approve(comment=unique_comment)
+        if not ok:
+            raise AssertionError(f"Approving app '{app_id}' with comment failed: '{msg}'")
+        qkey = self._open_summary_any_queue(app_id, queue_keys=("participated", "inbox"))
+        items = self.summary.get_comments()
+        if not items or not any(unique_comment.casefold() in line.casefold() for line in items):
+            raise AssertionError(
+                f"Submitted comment '{unique_comment}' did not appear in Comments tab of App ID '{app_id}'. "
+                f"Got: {items}"
+            )
+        return {
+            "checked": [{"queue": qkey, "app_id": app_id, "items": items}],
+            "skipped": [],
+            "opened": None,
         }
 
     def _pick_sample_upload_file(self) -> str:
@@ -2299,8 +2498,14 @@ class WorkflowFlowsMixin:
                 return True
         return False
 
-    def create_draft_application(self, process_key: str = "default", tag: str = "WF") -> dict[str, str]:
-        """Start a new application, fill it, 'Save as Draft', and verify it is listed in the Draft queue."""
+    def create_draft_application(
+        self,
+        process_key: str = "default",
+        tag: str = "WF",
+        leave_required_empty: bool = False,
+        cleanup: bool = False,
+    ) -> dict[str, str]:
+        """Start a new application, fill it (optionally leaving one field empty), 'Save as Draft', and verify it is listed in Draft."""
         target_process = data.get_process_name(process_key).strip()
         if not target_process:
             raise BlockedTest(
@@ -2314,7 +2519,10 @@ class WorkflowFlowsMixin:
             app_id = self.form.extract_app_id()
 
         with self.step("Fill application eForm fields"):
-            self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+            self.form.fill_required_fields_defaults(
+                tag=data.unique_tag(tag),
+                skip_first_text=leave_required_empty,
+            )
 
         with self.step("Save application as draft"):
             ok, message = self.form.save_as_draft()
@@ -2326,50 +2534,44 @@ class WorkflowFlowsMixin:
             if not app_id or not self._find_case_in_draft(app_id):
                 raise AssertionError(f"Draft application '{app_id}' was not found in the Draft queue.")
 
+        if cleanup and app_id:
+            owner_role = self.current_role or "initiator"
+
+            def _cleanup_draft() -> None:
+                self.login_as_role(owner_role)
+                if self._find_case_in_draft(app_id, retry_timeout=2.0):
+                    self.cases.select_row(app_id)
+                    self.cases.delete_selected_drafts()
+
+            self.register_cleanup(f"delete test draft {app_id}", _cleanup_draft)
+
         return {"process_name": target_process, "app_id": app_id, "message": message}
 
     def open_and_verify_draft_application(self, app_id: str, via: str = "double_click") -> str:
-        """Open draft `app_id` via `'double_click'` or the `'button'` (Edit icon) and assert the eForm opened."""
+        """Open draft `app_id` strictly via `'double_click'` or `'button'` (Edit icon) — no dishonest cross-fallback."""
         self.ensure_on_queue(cfg.ROUTE_DRAFT, "Draft")
+        if self.cases.find_row(app_id) is None:
+            self.cases.search(app_id)
         with self.step(f"Open draft '{app_id}' (via {via})"):
             self.cases.edit_draft(app_id, via=via)
-            if via == "double_click":
-                try:
-                    WebDriverWait(self.driver, 4, poll_frequency=0.15).until(
-                        lambda _d: bool(
-                            self.form.visible_elements(*self.form.EFORM_LOCATOR)
-                            or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
-                        )
-                    )
-                except TimeoutException:
-                    row = self.cases.find_row(app_id)
-                    if row is not None:
-                        self.driver.execute_script(
-                            "if (window.jQuery) { window.jQuery(arguments[0]).trigger('dblclick'); }",
-                            row,
-                        )
-                        self.cases.wait_for_page_load()
-                        self.cases.wait_for_ajax_idle()
-                    if not (
-                        self.form.visible_elements(*self.form.EFORM_LOCATOR)
-                        or self.form.visible_elements(*self.form.SUBMIT_BTN_LOCATOR)
-                    ):
-                        self.cases.edit_draft(app_id, via="button")
             return self.form.assert_application_opened(expected_app_id=app_id)
 
     def delete_draft_applications(self, app_ids: Sequence[str]) -> dict[str, object]:
-        """Delete one draft, then the remaining drafts together, and verify they leave the Draft queue."""
+        """Delete one draft, then the remaining drafts together, and verify persistence after reload + search."""
         if len(app_ids) < 3:
             raise ValueError("Provide at least 3 draft App IDs (1 single delete + 2 multiple delete).")
         single, multiple = app_ids[0], list(app_ids[1:])
 
         with self.step(f"Delete single draft '{single}'"):
             self.open_draft()
+            if self.cases.find_row(single) is None:
+                self.cases.search(single)
             self.cases.select_row(single)
             ok, message = self.cases.delete_selected_drafts()
             if not ok:
                 raise AssertionError(f"Deleting draft '{single}' failed: '{message}'")
-            self.cases.assert_app_not_visible(single)
+            self.open_draft()
+            self.cases.assert_app_not_visible(single, search_first=True)
 
         with self.step(f"Delete multiple drafts {multiple}"):
             self.open_draft()
@@ -2377,27 +2579,40 @@ class WorkflowFlowsMixin:
             ok, message = self.cases.delete_selected_drafts()
             if not ok:
                 raise AssertionError(f"Deleting drafts {multiple} failed: '{message}'")
+            # Reload Draft and search each deleted ID to prove deletion persisted across refresh/pagination
+            self.open_draft()
             for app_id in multiple:
-                self.cases.assert_app_not_visible(app_id)
+                self.cases.assert_app_not_visible(app_id, search_first=True)
 
         return {"single": single, "multiple": multiple, "message": message}
 
     def submit_draft_application(self, app_id: str, tag: str = "WF220") -> dict[str, str]:
-        """Open draft `app_id`, fill the required fields, submit, and verify it left the Draft queue."""
+        """Open draft `app_id` via double-click, fill required fields, submit, and verify Draft removal + routing."""
         self.open_and_verify_draft_application(app_id, via="double_click")
         with self.step("Fill required eForm fields"):
-            self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
+            filled = self.form.fill_required_fields_defaults(tag=data.unique_tag(tag))
 
         with self.step(f"Submit draft application '{app_id}'"):
             ok, message = self.form.submit_or_approve()
             if not ok:
                 raise AssertionError(f"Submitting draft '{app_id}' failed: '{message}'")
 
-        with self.step(f"Verify application '{app_id}' is no longer in the Draft queue"):
+        with self.step(f"Verify application '{app_id}' left Draft and appears in Participated/Inbox"):
             self.open_draft()
-            self.cases.assert_app_not_visible(app_id, timeout=10)
+            self.cases.assert_app_not_visible(app_id, timeout=10, search_first=True)
+            self.open_participated()
+            if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
+                try:
+                    self.cases.search(app_id)
+                except LookupError:
+                    pass
+            in_participated = self.cases.find_row(app_id) is not None
+            if not in_participated and not self._find_case_in_inbox(app_id, retry_timeout=4.0):
+                raise AssertionError(
+                    f"Submitted draft '{app_id}' left Draft, but was not found in My Participated or Inbox."
+                )
 
-        return {"app_id": app_id, "message": message}
+        return {"app_id": app_id, "message": message, "filled_count": str(len(filled))}
 
     # ------------------------------------------------------------------
     # WF-TC221 to WF-TC235: Query, At Risk, Overdue and Unclaimed queues
@@ -2426,26 +2641,57 @@ class WorkflowFlowsMixin:
         return False
 
     def send_inbox_query(self, tag: str = "WF221", target_role: str = "initiator") -> dict[str, str]:
-        """Send a query from an open Inbox application and verify it reaches the selected user's Query queue."""
+        """Send a query from an open Inbox application and verify exact query text reaches the target user's Query queue."""
         approver = self.login_as_role("approver")
         app_id, _baseline = self.open_inbox_case_for_action("query", tag=tag)
-        target_user = cfg.get_profile(target_role).username
+        # Prefer a distinct recipient role when initiator == approver
+        resolved_target_role = target_role
+        target_user = cfg.get_profile(resolved_target_role).username
+        if target_user.strip().casefold() == approver.strip().casefold():
+            for alt_role in ("delegatee", "second_user", "approver_2", "no_search_user"):
+                try:
+                    alt_prof = cfg.get_profile(alt_role)
+                except cfg.WorkflowConfigError:
+                    continue
+                if alt_prof.username.strip().casefold() != approver.strip().casefold():
+                    resolved_target_role = alt_role
+                    target_user = alt_prof.username
+                    break
+
         query_text, message = self.send_query_on_open_case(app_id, target_user=target_user, tag=tag)
 
         def _check() -> None:
             if not self._find_case_in_query(app_id):
                 raise AssertionError(f"Query for application '{app_id}' was not found in '{target_user}' Query queue.")
+            row = self.cases.find_row(app_id)
+            if row is not None and query_text.casefold() not in (row.text or "").casefold():
+                # Search by exact query_text to confirm the new query row itself arrived
+                self.cases.search(query_text)
+                if self.cases.find_row(query_text) is None:
+                    raise AssertionError(
+                        f"Query text '{query_text}' for App ID '{app_id}' was not found in '{target_user}' Query queue."
+                    )
 
-        with self.step(f"Verify the query reaches '{target_user}' Query queue"):
-            self.as_role(target_role, _check)
+        with self.step(f"Verify query '{query_text}' reaches '{target_user}' Query queue"):
+            self.as_role(resolved_target_role, _check)
 
         return {"actor": approver, "app_id": app_id, "target_user": target_user, "query": query_text, "message": message}
 
     def answer_query_from_queue(self, tag: str = "WF222") -> dict[str, str]:
-        """Open a pending query from the Query queue (double click), answer it and verify it was sent."""
+        """Open a pending query from Query queue (double-click), answer it, and verify persistence in Summary -> Query."""
         responder = self.current_username
         app_id, _baseline = self.open_query_case_for_answer(tag=tag)
         answer_text, message = self.answer_open_query(app_id, tag=tag)
+
+        with self.step(f"Verify answer '{answer_text}' persisted in Summary -> Query tab for '{app_id}'"):
+            self._open_summary_any_queue(app_id, queue_keys=("query", "participated", "inbox"))
+            queries = self.summary.get_queries()
+            if not any(answer_text.casefold() in item.casefold() for item in queries):
+                raise AssertionError(
+                    f"Submitted query answer '{answer_text}' was not found in Summary -> Query tab "
+                    f"for App ID '{app_id}'. Found: {queries}"
+                )
+
         return {"responder": responder, "app_id": app_id, "answer": answer_text, "message": message}
 
     def create_pending_query(self, tag: str = "WF") -> str:
@@ -2474,8 +2720,8 @@ class WorkflowFlowsMixin:
             )
         return rows
 
-    def verify_queue_list(self, queue_key: str) -> dict[str, object]:
-        """Open a queue and verify its application list (table with columns) is shown."""
+    def verify_queue_list(self, queue_key: str, require_rows: bool = True) -> dict[str, object]:
+        """Open a queue and verify its application list (table columns and rows) is shown."""
         route = data.QUEUE_ROUTES.get(queue_key)
         if not route:
             raise ValueError(f"Unknown workflow queue '{queue_key}'.")
@@ -2486,6 +2732,11 @@ class WorkflowFlowsMixin:
             if not any("app id" in h.casefold() for h in headers):
                 raise AssertionError(f"{label} list was not shown. Table headers found: {headers}")
             rows = self.cases.row_count()
+            if require_rows and rows <= 0:
+                raise BlockedTest(
+                    f"{label} queue has 0 applications for '{self.current_username}'. "
+                    f"Create an application that lands in {label} first, then rerun."
+                )
         return {"queue": queue_key, "headers": headers, "rows": rows}
 
     def _mark_first_row(self, kind: str) -> None:
@@ -2614,6 +2865,15 @@ class WorkflowFlowsMixin:
         claimer_role, claimer = assignees[0]
         others = assignees[1:]
 
+        # Positive control: confirm other assigned user(s) actually see app_id in Unclaimed BEFORE claiming
+        for role, username in others:
+            with self.step(f"Positive control: verify '{app_id}' is in '{username}' Unclaimed list before claim"):
+                self.login_as_role(role)
+                if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
+                    raise AssertionError(
+                        f"Pre-claim positive control failed: App ID '{app_id}' was not in '{username}' Unclaimed queue."
+                    )
+
         self.login_as_role(claimer_role)
         with self.step(f"Claim application '{app_id}' by double click in '{claimer}' Unclaimed queue"):
             if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
@@ -2622,7 +2882,9 @@ class WorkflowFlowsMixin:
             if not ok:
                 raise AssertionError(f"Claiming application '{app_id}' failed: '{message}'")
 
-        with self.step(f"Verify application '{app_id}' appears in '{claimer}' Inbox"):
+        with self.step(f"Verify application '{app_id}' left '{claimer}' Unclaimed list and appears in Inbox"):
+            self.open_unclaimed()
+            self.cases.assert_app_not_visible(app_id, timeout=10, search_first=True)
             if not self._find_case_in_inbox(app_id, retry_timeout=6.0):
                 raise AssertionError(f"Claimed application '{app_id}' was not found in '{claimer}' Inbox.")
 
@@ -2630,7 +2892,7 @@ class WorkflowFlowsMixin:
             with self.step(f"Verify application '{app_id}' is removed from '{username}' Unclaimed list"):
                 self.login_as_role(role)
                 self.open_unclaimed()
-                self.cases.assert_app_not_visible(app_id, timeout=10)
+                self.cases.assert_app_not_visible(app_id, timeout=10, search_first=True)
 
         return {
             "app_id": app_id,
@@ -2684,12 +2946,14 @@ class WorkflowFlowsMixin:
             if not self._find_case_in_inbox(app_id, retry_timeout=6.0):
                 raise SetupError(f"Claimed application '{app_id}' was not found in '{claimer}' Inbox.")
 
+        assignees = self.resolve_unclaimed_assignee_roles()
+        assignee_usernames = [u for _r, u in assignees] or [claimer]
         if process_name:
-            with self.step(f"Ensure '{claimer}' is temporarily assigned to '{process_name}' unclaimed task"):
+            with self.step(f"Ensure {assignee_usernames} are temporarily assigned to '{process_name}' unclaimed task"):
                 self.ensure_temporary_unclaimed_assignments(
                     process_name=process_name,
                     initiator_username=claimer,
-                    assignee_usernames=[claimer],
+                    assignee_usernames=assignee_usernames,
                 )
 
         with self.step(f"Unclaim application '{app_id}' from '{claimer}' Inbox"):
@@ -2701,16 +2965,22 @@ class WorkflowFlowsMixin:
 
         with self.step(f"Verify application '{app_id}' is removed from '{claimer}' Inbox"):
             self.open_inbox()
-            self.cases.assert_app_not_visible(app_id, timeout=10)
+            self.cases.assert_app_not_visible(app_id, timeout=10, search_first=True)
 
-        with self.step(f"Verify application '{app_id}' is back in '{claimer}' Unclaimed list"):
-            if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
-                raise AssertionError(f"Application '{app_id}' was not found in '{claimer}' Unclaimed list.")
+        verified_users: list[str] = []
+        for role_key, username in (assignees or [("unclaimed_user_1", claimer)]):
+            with self.step(f"Verify application '{app_id}' reappears in '{username}' Unclaimed list"):
+                self.login_as_role(role_key)
+                if not self._find_case_in_unclaimed(app_id, retry_timeout=6.0):
+                    raise AssertionError(
+                        f"Unclaimed application '{app_id}' was not found in assigned user '{username}' Unclaimed list."
+                    )
+                verified_users.append(username)
 
-        return {"app_id": app_id, "claimer": claimer, "assignees": [claimer], "message": message}
+        return {"app_id": app_id, "claimer": claimer, "assignees": verified_users, "message": message}
 
     def preview_unclaimed_application(self, tag: str = "WF233") -> dict[str, str]:
-        """Select an Unclaimed application, click Preview and verify the matched eForm history is shown."""
+        """Select an Unclaimed application, click Preview, and verify matched eForm history content renders."""
         _role, username = self.prepare_unclaimed_queue(tag=tag)
         app_ids = self._visible_app_ids(1)
         if not app_ids:
@@ -2718,8 +2988,10 @@ class WorkflowFlowsMixin:
         app_id = app_ids[0]
         with self.step(f"Preview eForm history of application '{app_id}'"):
             preview_text = self.cases.preview_application(app_id)
-            if not preview_text:
-                raise AssertionError(f"Preview of application '{app_id}' shows no eForm history.")
+            if not preview_text or len(preview_text) < 10:
+                raise AssertionError(
+                    f"Preview of application '{app_id}' rendered empty or missing eForm history content."
+                )
         return {"user": username, "app_id": app_id, "preview": preview_text}
 
     # ------------------------------------------------------------------
@@ -2741,7 +3013,10 @@ class WorkflowFlowsMixin:
 
         label = queue_key.replace("_", " ").title()
         self.ensure_on_queue(route, label)
+        # Always clear previous filters so Status and Initiator filters never stack on top of each other
+        self.cases.reset_filters()
         total_rows = self.cases.assert_has_rows(queue_key)
+        _filt_before, dt_total = self.cases.datatable_counts()
         column, value = "", ""
         for candidate in columns:
             value = self.cases.discover_row_values((candidate,)).get(candidate, "")
@@ -2756,38 +3031,49 @@ class WorkflowFlowsMixin:
         with self.step(f"Filter {queue_key} by {filter_name} = '{value}'"):
             chosen = apply_filter(value)
             if filter_name == "Initiator" and self.cases.normalize(column) in ("sent by", "send by"):
-                # My Participated filters by application Initiator, which is not a visible table column:
-                # self-initiated Task 1 rows legitimately have an empty 'Sent By' cell.
+                # My Participated filters by application Initiator, which may appear in DataTables row payload
                 shown_rows = self.cases.assert_has_rows(f"{queue_key} {filter_name}={chosen or value}")
                 token = self.cases.normalize_search_term(column, chosen or value).casefold()
-                mismatches = self.driver.execute_script(
+                check = self.driver.execute_script(
                     """
                     var token = arguments[0];
-                    if (!window.jQuery || !window.jQuery.fn.DataTable) return [];
+                    if (!window.jQuery || !window.jQuery.fn.DataTable) return {checked: 0, bad: []};
                     var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
-                    if (!tbl) return [];
+                    if (!tbl) return {checked: 0, bad: []};
                     var rows = window.jQuery(tbl).DataTable().rows().data().toArray();
                     var bad = [];
+                    var checked = 0;
                     rows.forEach(function(r, idx) {
-                        if (Number(r.index_pos) === 1 || !r.sent_by) {
-                            var who = ((r.user || '') + ' ' + (r.username || '')).toLowerCase();
-                            if (who.trim() && who.indexOf(token) === -1) {
+                        var fields = [r.initiator, r.initiator_name, r.created_by, r.user, r.username];
+                        var who = fields.filter(Boolean).join(' ').toLowerCase().trim();
+                        if (who) {
+                            checked++;
+                            if (who.indexOf(token) === -1) {
                                 bad.push({row: idx + 1, app: r.app_number, who: who});
                             }
                         }
                     });
-                    return bad;
+                    return {checked: checked, total: rows.length, bad: bad};
                     """,
                     token,
-                )
+                ) or {}
+                mismatches = check.get("bad") or []
                 if mismatches:
                     raise AssertionError(
-                        f"Initiator filter '{chosen or value}' returned non-matching Task 1 row(s): {mismatches[:3]}"
+                        f"Initiator filter '{chosen or value}' returned non-matching row(s): {mismatches[:3]}"
                     )
             else:
                 shown_rows = self.cases.assert_all_rows_match_column(column, value)
+            dt_filtered, _ = self.cases.datatable_counts()
 
-        return {"queue": queue_key, "filter": filter_name, "value": chosen or value, "total_rows": total_rows, "shown_rows": shown_rows}
+        self.cases.reset_filters()
+        return {
+            "queue": queue_key,
+            "filter": filter_name,
+            "value": chosen or value,
+            "total_rows": max(total_rows, dt_total),
+            "shown_rows": dt_filtered if dt_filtered > 0 else shown_rows,
+        }
 
     def _open_summary_any_queue(
         self,
@@ -2831,14 +3117,22 @@ class WorkflowFlowsMixin:
 
         with self.step(f"Bulk submit applications {app_ids}"):
             self.cases.select_rows(app_ids)
-            ok, message = self.cases.bulk_submit_selected()
+            ok, message = self.cases.bulk_submit_selected(expected_count=len(app_ids))
             if not ok:
                 raise AssertionError(f"Bulk submission failed: '{message}'")
 
-        with self.step("Verify bulk submitted applications are completed (removed from Inbox)"):
+        with self.step("Verify bulk submitted applications left Inbox and are recorded in My Participated"):
             self.open_inbox()
             for app_id in app_ids:
-                self.cases.assert_app_not_visible(app_id, timeout=20)
+                self.cases.assert_app_not_visible(app_id, timeout=20, search_first=True)
+            self.open_participated()
+            for app_id in app_ids:
+                if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
+                    self.cases.search(app_id)
+                if self.cases.find_row(app_id) is None:
+                    raise AssertionError(
+                        f"Bulk-submitted App ID '{app_id}' left Inbox, but was not found in My Participated."
+                    )
 
         return {"app_ids": app_ids, "message": message}
 
@@ -2864,11 +3158,22 @@ class WorkflowFlowsMixin:
             raise SetupError(f"Could not extract App ID after initiating an application as '{role}'.")
         return initiated["app_id"]
 
+    def _assert_globally_indexed(self, app_id: str, verifier_role: str) -> None:
+        """Positive indexing control: confirm `app_id` is indexed and searchable before running negative search assertions."""
+        def _check() -> None:
+            self.open_inbox()
+            self.global_search.search_workflow(app_id)
+            self.global_search.assert_result_contains(app_id)
+
+        with self.step(f"Positive control: confirm '{app_id}' is indexed in Workflow Global Search as '{verifier_role}'"):
+            self.as_role(verifier_role, _check)
+
     def verify_global_search_involved_only(
         self, searcher_role: str, other_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
         """Global search finds an application the searcher is involved in, but not one they are not involved in."""
         other_id = self._initiate_as(other_role, tag=f"{tag}_other")
+        self._assert_globally_indexed(other_id, other_role)
 
         user = self.login_as_role(searcher_role)
         own_id = ""
@@ -2893,7 +3198,7 @@ class WorkflowFlowsMixin:
     def verify_global_search_assigned(
         self, searcher_role: str, creator_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
-        """Global search finds an application the searcher is involved in and one where the searcher is assigned in a task."""
+        """Global search finds own + assigned-task applications AND hides unassigned process applications."""
         process_name = cfg.env_str("WORKFLOW_PROCESS_RELATED_ASSIGNED")
         if not process_name:
             raise BlockedTest(
@@ -2902,11 +3207,20 @@ class WorkflowFlowsMixin:
             )
         assigned_id = self._initiate_as(creator_role, process_name=process_name, tag=f"{tag}_assigned")
 
+        # Negative RBAC control: initiate an app in an unassigned process when configured & distinct
+        unassigned_process = cfg.env_str("WORKFLOW_PROCESS_RELATED_UNASSIGNED")
+        unassigned_id = ""
+        if unassigned_process and unassigned_process.strip().casefold() != process_name.strip().casefold():
+            unassigned_id = self._initiate_as(
+                creator_role, process_name=unassigned_process, tag=f"{tag}_unassigned"
+            )
+            self._assert_globally_indexed(unassigned_id, creator_role)
+
         user = self.login_as_role(searcher_role)
         own_id = ""
         for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
             self.open_queue(route, label)
-            ids = [i for i in self._visible_app_ids(5) if i != assigned_id]
+            ids = [i for i in self._visible_app_ids(5) if i not in (assigned_id, unassigned_id)]
             if ids:
                 own_id = ids[0]
                 break
@@ -2918,7 +3232,18 @@ class WorkflowFlowsMixin:
             with self.step(f"Global search '{app_id}' ({label} application)"):
                 self.global_search.search_workflow(app_id)
                 self.global_search.assert_result_contains(app_id)
-        return {"user": user, "own_app_id": own_id, "assigned_app_id": assigned_id}
+
+        if unassigned_id:
+            with self.step(f"Negative RBAC: Global search '{unassigned_id}' (unassigned process) must be hidden"):
+                self.global_search.search_workflow(unassigned_id)
+                self.global_search.assert_result_not_contains(unassigned_id)
+
+        return {
+            "user": user,
+            "own_app_id": own_id,
+            "assigned_app_id": assigned_id,
+            "unassigned_app_id": unassigned_id,
+        }
 
     @staticmethod
     def _resolve_distinct_creator_role(searcher_role: str, preferred_creator: str) -> str:
@@ -2945,15 +3270,29 @@ class WorkflowFlowsMixin:
     def verify_global_search_all(
         self, searcher_role: str = "all_search_user", creator_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
-        """Global search finds an application initiated by another user (All Process Information permission)."""
+        """Global search finds an application initiated by a DISTINCT user (All Process Information permission)."""
         actual_creator = self._resolve_distinct_creator_role(searcher_role, creator_role)
+        searcher_uname = cfg.get_profile(searcher_role).username.strip().casefold()
+        creator_uname = cfg.get_profile(actual_creator).username.strip().casefold()
+        if creator_uname == searcher_uname:
+            raise BlockedTest(
+                f"Global All-Process Search requires a distinct creator account different from '{searcher_uname}'. "
+                "Configure WORKFLOW_PROFILE_NO_SEARCH_USER_* or WORKFLOW_PROFILE_DELEGATEE_* in dms/.env."
+            )
+
+        # Collect App IDs already in searcher's own queues so we pick an uninvolved application
+        self.login_as_role(searcher_role)
+        searcher_own_ids: set[str] = set()
+        for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
+            self.open_queue(route, label)
+            searcher_own_ids.update(self._visible_app_ids(20))
+
         app_id = ""
-        # Reuse an existing application from the distinct user's queues first (fast & immune to custom-process eForms)
         try:
             self.login_as_role(actual_creator)
             for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
                 self.open_queue(route, label)
-                ids = self._visible_app_ids(5)
+                ids = [i for i in self._visible_app_ids(10) if i not in searcher_own_ids]
                 if ids:
                     app_id = ids[0]
                     break
@@ -2961,14 +3300,10 @@ class WorkflowFlowsMixin:
             app_id = ""
 
         if not app_id:
-            try:
-                app_id = self._initiate_as(actual_creator, tag=tag)
-            except Exception:
-                actual_creator = creator_role
-                app_id = self._initiate_as(creator_role, tag=tag)
+            app_id = self._initiate_as(actual_creator, tag=tag)
 
         user = self.login_as_role(searcher_role)
-        with self.step(f"Global search '{app_id}' (from '{actual_creator}')"):
+        with self.step(f"Global search '{app_id}' (initiated by distinct user '{actual_creator}')"):
             self.global_search.search_workflow(app_id)
             self.global_search.assert_result_contains(app_id)
         return {"user": user, "app_id": app_id, "creator_role": actual_creator}

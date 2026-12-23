@@ -587,11 +587,16 @@ def _apply_row_update(
         if col:
             ws.cell(row, col).value = values[key]
 
-    if columns["evidence"] and target_link:
+    if columns["evidence"]:
         cell = ws.cell(row, columns["evidence"])
-        cell.value = display_text
-        cell.hyperlink = target_link
-        cell.style = "Hyperlink"
+        if target_link:
+            cell.value = display_text
+            cell.hyperlink = target_link
+            cell.style = "Hyperlink"
+        else:
+            cell.value = display_text
+            cell.hyperlink = None
+            cell.style = "Normal"
 
 
 def write_result(
