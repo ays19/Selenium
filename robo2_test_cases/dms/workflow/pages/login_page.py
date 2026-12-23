@@ -59,6 +59,11 @@ class LoginPage(BasePage):
             )
         except Exception:
             pass
+        # Delete cookies while still on the application origin first (delete_all_cookies only affects current origin)
+        try:
+            self.driver.delete_all_cookies()
+        except Exception:
+            pass
         # Abort any in-flight AJAX requests from the previous user's page so a late
         # `Set-Cookie: sessionid=...` response cannot overwrite the next user's session.
         try:
@@ -67,10 +72,6 @@ class LoginPage(BasePage):
             pass
         try:
             self.driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
-        except Exception:
-            pass
-        try:
-            self.driver.delete_all_cookies()
         except Exception:
             pass
 
@@ -163,9 +164,14 @@ class LoginPage(BasePage):
             return False
 
         path = verify_route if verify_route.startswith("/") else f"/{verify_route}"
-        self.driver.get(f"{self.base_url}{path}")
-        self.wait_for_page_load()
-        if "/login" in (self.driver.current_url or "").lower() or self.visible_elements(*self.USERNAME_INPUT):
+        self.open_url(f"{self.base_url}{path}")
+        cur_low = (self.driver.current_url or "").lower()
+        body_low = self.body_text().casefold()
+        has_error_page = any(
+            w in body_low
+            for w in (*self.GATEWAY_ERROR_WORDS, *self.SERVER_ERROR_WORDS, *self.ACCESS_DENIED_WORDS)
+        )
+        if "/login" in cur_low or self.visible_elements(*self.USERNAME_INPUT) or has_error_page:
             self._cookie_cache.pop(key, None)
             return False
 
@@ -178,51 +184,60 @@ class LoginPage(BasePage):
 
         with self._step(f"Sign in as user '{username}'"):
             login_url = f"{self.base_url}{self.LOGIN_ROUTE}"
-            if "/login" not in (self.driver.current_url or "").lower() or not self.visible_elements(*self.USERNAME_INPUT):
-                self.driver.get(login_url)
-                self.wait_for_page_load()
-                if not self.visible_elements(*self.USERNAME_INPUT) and not self.is_login_page_displayed(timeout=2):
-                    self.clear_session()
-                    self.driver.get(login_url)
-                    self.wait_for_page_load()
+            for attempt in range(2):
+                if (
+                    attempt > 0
+                    or "/login" not in (self.driver.current_url or "").lower()
+                    or not self.visible_elements(*self.USERNAME_INPUT)
+                ):
+                    self.open_url(login_url)
+                    if not self.visible_elements(*self.USERNAME_INPUT) and not self.is_login_page_displayed(timeout=2):
+                        self.clear_session()
+                        self.open_url(login_url)
 
-            try:
-                self.fast_wait(5).until(
-                    EC.invisibility_of_element_located(self.PRELOADER)
-                )
-            except TimeoutException:
-                pass
-
-            user_field = self.wait.until(EC.visibility_of_element_located(self.USERNAME_INPUT))
-            pass_field = self.wait.until(EC.visibility_of_element_located(self.PASSWORD_INPUT))
-            for field, val in ((user_field, username), (pass_field, password)):
-                field.clear()
-                field.send_keys(val)
-                if (field.get_attribute("value") or "") != val:
-                    self.driver.execute_script(
-                        "arguments[0].value = arguments[1];"
-                        "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
-                        "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
-                        field,
-                        val,
+                try:
+                    self.fast_wait(5).until(
+                        EC.invisibility_of_element_located(self.PRELOADER)
                     )
+                except TimeoutException:
+                    pass
 
-            submit_btn = self.wait.until(EC.presence_of_element_located(self.SUBMIT_BTN))
-            self.driver.execute_script(
-                "if (window.jQuery) { window.jQuery(arguments[0]).trigger('click'); } "
-                "else { arguments[0].click(); }",
-                submit_btn,
-            )
+                user_field = self.wait.until(EC.visibility_of_element_located(self.USERNAME_INPUT))
+                pass_field = self.wait.until(EC.visibility_of_element_located(self.PASSWORD_INPUT))
+                for field, val in ((user_field, username), (pass_field, password)):
+                    field.clear()
+                    field.send_keys(val)
+                    if (field.get_attribute("value") or "") != val:
+                        self.driver.execute_script(
+                            "arguments[0].value = arguments[1];"
+                            "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
+                            "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
+                            field,
+                            val,
+                        )
 
-            try:
-                self.wait.until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
-                self.wait.until(lambda d: "/login" not in (d.current_url or "").lower())
-                self.wait_for_page_load()
-            except TimeoutException as exc:
-                popup = self.popup_text() or "no error banner shown"
-                raise LoginError(
-                    f"Login as '{username}' failed. Check dms/.env. Page message: {popup}"
-                ) from exc
+                submit_btn = self.wait.until(EC.presence_of_element_located(self.SUBMIT_BTN))
+                self.driver.execute_script(
+                    "if (window.jQuery) { window.jQuery(arguments[0]).trigger('click'); } "
+                    "else { arguments[0].click(); }",
+                    submit_btn,
+                )
+
+                try:
+                    self.wait.until(EC.invisibility_of_element_located(self.USERNAME_INPUT))
+                    self.wait.until(lambda d: "/login" not in (d.current_url or "").lower())
+                    self.wait_for_page_load()
+                    break
+                except TimeoutException as exc:
+                    popup = self.popup_text()
+                    if not popup and attempt == 0:
+                        # Retry once on transient blank login submit (e.g., stale CSRF token)
+                        self.clear_session()
+                        continue
+                    raise LoginError(
+                        f"Login as '{username}' failed. Check dms/.env. "
+                        f"Page message: {popup or 'no error banner shown'}"
+                    ) from exc
 
             self._save_cookies(username)
 
@@ -242,7 +257,9 @@ class LoginPage(BasePage):
     ) -> None:
         with self._step(f"Switch session to user '{username}'"):
             if previous_username:
-                self._save_cookies(previous_username)
+                cur_url = (self.driver.current_url or "").lower()
+                if "/login" not in cur_url and not self.visible_elements(*self.USERNAME_INPUT):
+                    self._save_cookies(previous_username)
             if self._try_restore_session(username):
                 return
             # Clear local browser cookies WITHOUT hitting /login/logout/ so cached sessions remain valid

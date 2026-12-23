@@ -102,6 +102,7 @@ class BasePage:
         "assigned",
         "revoked",
         "removed",
+        "cleared",
         "downloaded",
     )
     ERROR_WORDS = (
@@ -598,23 +599,55 @@ class BasePage:
         self,
         labels: tuple[str, ...] = ("yes", "ok", "confirm", "submit", "delete"),
         timeout: float = 2.5,
+        swal_only: bool = False,
     ) -> bool:
-        """Wait once (up to `timeout`) for any matching confirmation button inside a modal or SweetAlert2."""
+        """Wait once (up to `timeout`) for any matching confirmation button inside a modal or SweetAlert2.
+
+        Never clicks result-only SweetAlerts (`.swal2-success` / `.swal2-error` without a cancel button)
+        so `message_after()` can capture the result text reliably. When `swal_only=True`, ignores
+        non-SweetAlert Bootstrap modals (e.g., `#dot-modal`) to avoid re-clicking action buttons.
+        """
         wanted = tuple(lbl.strip().lower() for lbl in labels if lbl and lbl.strip())
+        btn_selector = (
+            ".swal2-confirm, .swal2-modal button, .swal2-popup button"
+            if swal_only
+            else ".swal2-confirm, .swal2-modal button, .swal2-popup button, .modal.in button, .modal.show button"
+        )
+
+        def _is_result_only_swal(btn_el: WebElement) -> bool:
+            try:
+                return bool(
+                    self.driver.execute_script(
+                        """
+                        var modal = arguments[0].closest('.swal2-modal, .swal2-popup');
+                        if (!modal) return false;
+                        var hasCancel = Array.from(modal.querySelectorAll('.swal2-cancel, .swal2-question')).some(
+                            function(el) { return el.getClientRects().length > 0; }
+                        );
+                        if (hasCancel) return false;
+                        var hasOutcome = Array.from(
+                            modal.querySelectorAll('.swal2-success, .swal2-error, .swal2-info')
+                        ).some(function(el) { return el.getClientRects().length > 0; });
+                        return hasOutcome;
+                        """,
+                        btn_el,
+                    )
+                )
+            except Exception:
+                return False
 
         def _find_enabled(d: WebDriver):
             has_swal_error = any(
                 e.is_displayed() for e in d.find_elements(By.CSS_SELECTOR, ".swal2-error")
             )
-            for btn in d.find_elements(
-                By.CSS_SELECTOR,
-                ".swal2-confirm, .swal2-modal button, .modal.in button, .modal.show button",
-            ):
+            for btn in d.find_elements(By.CSS_SELECTOR, btn_selector):
                 try:
                     if not (btn.is_displayed() and btn.is_enabled()):
                         continue
                     cls = (btn.get_attribute("class") or "").lower()
                     if "disabled" in cls or "swal2-cancel" in cls:
+                        continue
+                    if _is_result_only_swal(btn):
                         continue
                     btn_text = (btn.text or "").lower()
                     if any(w in btn_text for w in wanted) or (
