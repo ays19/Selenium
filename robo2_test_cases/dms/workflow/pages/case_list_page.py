@@ -480,9 +480,29 @@ class CaseListPage(BasePage):
         box = self._search_box()
         before_draws = self._install_dt_draw_counter()
         self.safe_send_keys(box, "", clear=True)
-        self._trigger_search_enter(box)
+        # Trigger native + jQuery input/keyup/Enter AND DataTables .search('').draw() because
+        # Robo2mation's custom `.search_in_table` listener can ignore Enter on an empty input.
+        self.driver.execute_script(
+            """
+            var box = arguments[0];
+            box.value = '';
+            box.dispatchEvent(new Event('input', {bubbles: true}));
+            box.dispatchEvent(new Event('change', {bubbles: true}));
+            if (window.jQuery) {
+                var $box = window.jQuery(box);
+                $box.val('').trigger('input').trigger('change');
+                var e = window.jQuery.Event('keyup', {which: 13, keyCode: 13});
+                $box.trigger(e);
+                var tbl = document.querySelector('.dataTables_scrollBody table, table.dataTable');
+                if (tbl && window.jQuery.fn && window.jQuery.fn.dataTable && window.jQuery.fn.dataTable.isDataTable(tbl)) {
+                    try { window.jQuery(tbl).DataTable().search('').draw(); } catch (err) {}
+                }
+            }
+            """,
+            box,
+        )
         try:
-            self.fast_wait(3.0).until(lambda _d: self._read_dt_draw_counter() > before_draws)
+            self.fast_wait(3.5).until(lambda _d: self._read_dt_draw_counter() > before_draws)
         except TimeoutException:
             pass
         self.wait_for_ajax_idle()
@@ -827,6 +847,42 @@ class CaseListPage(BasePage):
         ]
         target = cells[1] if len(cells) > 1 else (cells[0] if cells else row)
         self.double_click(target)
+        # If Chrome/ActionChains dropped the dblclick on a DataTables scroll row, dispatch a real
+        # DOM dblclick event on the row/cell itself (never falling back to toolbar buttons).
+        try:
+            WebDriverWait(self.driver, 3.0, poll_frequency=0.15).until(
+                lambda d: bool(
+                    self.visible_elements(By.ID, "new_form")
+                    or self.visible_elements(By.ID, "_approve_")
+                    or self.visible_elements(By.ID, "answer")
+                    or self.visible_elements(By.CSS_SELECTOR, ".swal2-modal, .swal2-popup")
+                )
+            )
+        except TimeoutException:
+            try:
+                fresh_row = self._resolve_row(identifier)
+                fresh_cells = [
+                    td for td in fresh_row.find_elements(By.TAG_NAME, "td")
+                    if td.is_displayed()
+                    and not td.find_elements(By.CSS_SELECTOR, "input[type='checkbox'], a")
+                ]
+                fresh_target = fresh_cells[1] if len(fresh_cells) > 1 else (fresh_cells[0] if fresh_cells else fresh_row)
+                self.driver.execute_script(
+                    """
+                    var cell = arguments[0], tr = arguments[1];
+                    [cell, tr].forEach(function(el) {
+                        if (!el) return;
+                        el.dispatchEvent(new MouseEvent('dblclick', {bubbles: true, cancelable: true, view: window}));
+                    });
+                    if (window.jQuery) {
+                        window.jQuery(tr).trigger('dblclick');
+                    }
+                    """,
+                    fresh_target,
+                    fresh_row,
+                )
+            except Exception:
+                pass
         self.wait_for_page_load(complete_only=True)
         self.wait_for_ajax_idle()
 
@@ -996,21 +1052,62 @@ class CaseListPage(BasePage):
         return len(rows)
 
     def _open_reminder_modal_via_dots(self, row: WebElement) -> bool:
-        """Hover the row, click its 3-dot icon (hidden until hover); return True when the Set Reminder window opens."""
-        dots = row.find_elements(By.CSS_SELECTOR, "i.dot-class")
+        """Hover the row and trigger its 3-dots icon (native click + clickable parent/jQuery click); return True when reminder modal opens."""
+        dots = row.find_elements(
+            By.CSS_SELECTOR,
+            "i.dot-class, .dot-class, [data-target='#dot-modal'], a[title*='Reminder' i], button[title*='Reminder' i]",
+        )
         if not dots:
             return False
-        ActionChains(self.driver).move_to_element(dots[0].find_element(By.XPATH, "../..")).perform()
-        if dots[0].is_displayed():
-            self.click(dots[0])
-        else:
-            self.driver.execute_script("arguments[0].click();", dots[0])
-        try:
-            self.fast_wait(4).until(
-                lambda _d: self.driver.find_element(*self.DOT_MODAL_LOCATOR).is_displayed()
+        dot = dots[0]
+
+        def _modal_visible(_d) -> bool:
+            return bool(
+                self.visible_elements(*self.DOT_MODAL_LOCATOR)
+                or self.visible_elements(*self.REMINDER_INPUT_LOCATOR)
             )
+
+        try:
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", row)
+            ActionChains(self.driver).move_to_element(row).perform()
+            parent = dot.find_element(By.XPATH, "..")
+            ActionChains(self.driver).move_to_element(parent).perform()
+            if dot.is_displayed():
+                self.click(dot)
+            elif parent.is_displayed():
+                self.click(parent)
+            else:
+                self.driver.execute_script("arguments[0].click();", dot)
+        except Exception:
+            try:
+                self.driver.execute_script("arguments[0].click();", dot)
+            except Exception:
+                pass
+
+        try:
+            self.fast_wait(2.0).until(_modal_visible)
             return True
         except TimeoutException:
+            pass
+
+        # Fallback: trigger click on the 3-dots element and its immediate clickable ancestor via JS/jQuery
+        try:
+            self.driver.execute_script(
+                """
+                var dot = arguments[0];
+                var clickable = dot.closest('a, button, span, td') || dot.parentElement;
+                if (window.jQuery) {
+                    window.jQuery(dot).trigger('click');
+                    if (clickable && clickable !== dot) window.jQuery(clickable).trigger('click');
+                }
+                dot.click();
+                if (clickable && clickable !== dot) clickable.click();
+                """,
+                dot,
+            )
+            self.fast_wait(4.0).until(_modal_visible)
+            return True
+        except Exception:
             return False
 
     def _open_reminder_modal(self) -> WebElement:
@@ -1098,7 +1195,7 @@ class CaseListPage(BasePage):
 
     def delete_reminder(self, identifier: str) -> tuple[bool, str]:
         """Open the Set Reminder window strictly via the row's 3-dots icon and click 'Remove Reminder'."""
-        self.select_row(identifier)
+        # Do NOT call select_row() first because opening .datatable-popup toolbar can intercept/hide hover 3-dots
         row = self._resolve_row(identifier)
         if not self._open_reminder_modal_via_dots(row):
             raise AssertionError(

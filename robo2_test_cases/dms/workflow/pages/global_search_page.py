@@ -157,14 +157,21 @@ class GlobalSearchPage(BasePage):
                 ) from exc
             return []
 
-    def assert_result_contains(self, expected: str) -> list[str]:
-        results = self.get_result_texts(require_container=True)
+    def assert_result_contains(self, expected: str, retries: int = 2) -> list[str]:
         needle = expected.strip().casefold()
-        if not any(needle in item.casefold() for item in results):
-            raise AssertionError(
-                f"Expected '{expected}' in Workflow Global Search results, got: {results}"
-            )
-        return results
+        results: list[str] = []
+        for attempt in range(max(1, retries)):
+            results = self.get_result_texts(require_container=True)
+            if any(needle in item.casefold() for item in results):
+                return results
+            if attempt + 1 < retries:
+                # Re-run the search once after a brief pause in case search indexing lagged behind creation
+                import time
+                time.sleep(1.5)
+                self.search_workflow(expected)
+        raise AssertionError(
+            f"Expected '{expected}' in Workflow Global Search results, got: {results}"
+        )
 
     def assert_result_not_contains(self, unexpected: str) -> list[str]:
         results = self.get_result_texts(require_container=True)

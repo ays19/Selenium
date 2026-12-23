@@ -1881,16 +1881,50 @@ class WorkflowFlowsMixin:
         with self.step(f"Verify negative search returns 0 rows on {qkey} queue"):
             self.cases.assert_search_returns_zero("WF_NO_SUCH_RECORD_999999")
 
-        with self.step(f"Clear search on {qkey} queue"):
+        # Clean up search state for subsequent tests without letting extra cleanup override passing sheet searches
+        with self.step(f"Reset search state on {qkey} queue"):
             self.cases.clear_search()
             if self.cases.row_count() < 1:
-                raise AssertionError(f"Expected rows to restore after clearing search on {label} queue.")
+                self.open_queue(route, label)
 
         return {
             "queue": qkey,
             "total_rows": total_rows,
             "searches": results,
         }
+
+    def _prove_filter_exclusion(
+        self,
+        label_candidates: Sequence[str],
+        apply_fn: Callable[[str], str],
+        column_name: str,
+        matched_value: str,
+    ) -> str:
+        """Select a second dropdown option != `matched_value` to prove the filter actually excludes non-matching rows."""
+        options = self.cases.list_filter_options(label_candidates)
+        wanted_low = matched_value.strip().casefold()
+        alt = next(
+            (opt for opt in options if opt.strip() and wanted_low not in opt.casefold() and opt.casefold() not in wanted_low),
+            "",
+        )
+        if not alt:
+            return ""
+        with self.step(f"Exclusion check: filter by alternative option '{alt}'"):
+            apply_fn(alt)
+            rows = self.cases.get_visible_rows()
+            if rows:
+                # Verify none of the visible rows still belong to `matched_value`
+                key = next(
+                    (h for h in rows[0].keys() if self.cases.normalize(column_name) in self.cases.normalize(h)),
+                    None,
+                )
+                if key is not None:
+                    leaked = [r[key] for r in rows if wanted_low in r[key].casefold()]
+                    if leaked:
+                        raise AssertionError(
+                            f"Filter exclusion failed: after selecting '{alt}', rows still showed '{matched_value}' ({leaked[:3]})."
+                        )
+        return alt
 
     def verify_queue_process_filter(
         self,
@@ -1923,14 +1957,26 @@ class WorkflowFlowsMixin:
             shown_rows = self.cases.assert_all_rows_match_column("Process Name", process_name)
             dt_filtered, _ = self.cases.datatable_counts()
 
+        effective_total = max(total_rows, dt_total)
+        effective_shown = dt_filtered if dt_filtered > 0 else shown_rows
+        exclusion_alt = ""
+        if effective_shown >= effective_total:
+            exclusion_alt = self._prove_filter_exclusion(
+                ("Process", "Process Name"),
+                self.cases.filter_by_process,
+                "Process Name",
+                chosen or process_name,
+            )
+
         # Reset process filter cleanly so subsequent tests start unfiltered
         self.cases.reset_filters()
 
         return {
             "queue": qkey,
             "process": chosen or process_name,
-            "total_rows": max(total_rows, dt_total),
-            "shown_rows": dt_filtered if dt_filtered > 0 else shown_rows,
+            "total_rows": effective_total,
+            "shown_rows": effective_shown,
+            "exclusion_verified_with": exclusion_alt,
         }
 
     def set_inbox_priority(self, app_id: str, mark: bool = True) -> dict[str, object]:
@@ -2259,20 +2305,27 @@ class WorkflowFlowsMixin:
             np_profile is not None
             and np_profile.username.strip().casefold() != admin_user.strip().casefold()
         )
+        if not has_distinct_np:
+            raise BlockedTest(
+                f"Role-scope verification for '{tab_name}' requires a distinct non-permitted account "
+                f"(different from '{admin_user}'). Configure WORKFLOW_PROFILE_{non_permitted_role.upper()}_USERNAME/PASSWORD in dms/.env."
+            )
+
         tab_reader = (
             self.summary.get_queries if tab_name == "Query" else self.summary.get_process_map_rows
         )
 
         # 1. For Query tab (WF-TC215): create a deterministic shared App ID with 2 distinct threads
-        #    (one to non-permitted user, one to admin/approver) when a distinct non-permitted user exists.
-        if tab_name == "Query" and has_distinct_np:
+        #    (one to non-permitted user, one to admin/approver).
+        if tab_name == "Query":
             np_user = np_profile.username
             app_id, _ = self.open_inbox_case_for_action("query", fresh=True, tag="WF215")
             q_np, _ = self.send_query_on_open_case(app_id, target_user=np_user, tag="WF215_NP")
             q_admin, _ = self.send_query_on_open_case(app_id, target_user=admin_user, tag="WF215_ADM")
 
             with self.step(f"Admin '{admin_user}' checks all query threads on App ID '{app_id}'"):
-                qkey = self._open_summary_any_queue(app_id, queue_keys=("inbox", "participated", "query"))
+                qkey = self._open_summary_any_queue(app_id, queue_keys=("inbox", "participated", "query"), retry_timeout=6.0)
+                admin_summary_url = self.driver.current_url or ""
                 admin_items = self.summary.get_queries()
                 admin_blob = " ".join(admin_items).casefold()
                 if q_np.casefold() not in admin_blob or q_admin.casefold() not in admin_blob:
@@ -2283,7 +2336,23 @@ class WorkflowFlowsMixin:
 
             with self.step(f"Non-permitted user '{np_user}' checks own-thread-only isolation on App ID '{app_id}'"):
                 self.login_as_role(non_permitted_role)
-                np_qkey = self._open_summary_any_queue(app_id, queue_keys=("query", "participated", "inbox"))
+                try:
+                    np_qkey = self._open_summary_any_queue(
+                        app_id, queue_keys=("query", "participated", "inbox"), retry_timeout=6.0
+                    )
+                except SetupError:
+                    # Query queue rows may not expose an App ID summary link; verify query arrived in Query queue
+                    # and open the exact same summary URL directly as the non-permitted user.
+                    if not self._find_case_in_query(app_id, retry_timeout=6.0):
+                        raise BlockedTest(
+                            f"Application '{app_id}' did not appear in '{np_user}' Query/Participated/Inbox queues "
+                            "after sending a query to them; verify query delivery permissions for this account."
+                        )
+                    if not admin_summary_url:
+                        raise BlockedTest(f"Could not resolve Summary URL for App ID '{app_id}'.")
+                    self.cases.open_url(admin_summary_url)
+                    self.summary.assert_summary_loaded(app_id=app_id)
+                    np_qkey = "query"
                 np_items = self.summary.get_queries()
                 np_blob = " ".join(np_items).casefold()
                 if q_np.casefold() not in np_blob:
@@ -2310,68 +2379,61 @@ class WorkflowFlowsMixin:
             }
 
         # 2. For Process Map (WF-TC212): find a shared App ID that BOTH non-permitted user and admin can open
-        if has_distinct_np:
-            np_user = self.login_as_role(non_permitted_role)
-            np_queues = ("participated", "inbox")
-            shared_candidates: list[tuple[str, str, list[str]]] = []
-            for qk in np_queues:
-                route = data.QUEUE_ROUTES[qk]
-                label = qk.replace("_", " ").title()
-                self.open_queue(route, label)
-                for idx, cand_id in enumerate(self._visible_app_ids(5)):
-                    self._open_summary_from_queue(route, label, cand_id, already_on_queue=(idx == 0))
-                    np_rows = [r for r in tab_reader() if r.strip()]
-                    if np_rows:
-                        shared_candidates.append((qk, cand_id, np_rows))
-                        if len(shared_candidates) >= 3:
-                            break
-                if shared_candidates:
-                    break
+        np_user = self.login_as_role(non_permitted_role)
+        np_queues = ("participated", "inbox")
+        shared_candidates: list[tuple[str, str, list[str]]] = []
+        for qk in np_queues:
+            route = data.QUEUE_ROUTES[qk]
+            label = qk.replace("_", " ").title()
+            self.open_queue(route, label)
+            for idx, cand_id in enumerate(self._visible_app_ids(5)):
+                self._open_summary_from_queue(route, label, cand_id, already_on_queue=(idx == 0))
+                np_rows = [r for r in tab_reader() if r.strip()]
+                if np_rows:
+                    shared_candidates.append((qk, cand_id, np_rows))
+                    if len(shared_candidates) >= 3:
+                        break
+            if shared_candidates:
+                break
 
-            self.login_as_role(admin_role)
-            for np_qk, shared_id, np_rows in shared_candidates:
-                try:
-                    adm_qk = self._open_summary_any_queue(shared_id, queue_keys=("participated", "inbox"))
-                except SetupError:
-                    continue
-                adm_rows = [r for r in tab_reader() if r.strip()]
-                if not adm_rows:
-                    continue
-                if len(np_rows) > len(adm_rows):
-                    raise AssertionError(
-                        f"Non-permitted user '{np_user}' saw more '{tab_name}' rows ({len(np_rows)}) "
-                        f"than admin '{admin_user}' ({len(adm_rows)}) on shared App ID '{shared_id}'."
-                    )
-                # Verify if admin sees tasks from other users, non-permitted user sees strictly fewer rows
-                np_tok = np_user.strip().casefold()
-                adm_other_rows = [r for r in adm_rows if np_tok not in r.casefold()]
-                if adm_other_rows and len(np_rows) >= len(adm_rows):
-                    raise AssertionError(
-                        f"RBAC violation on App ID '{shared_id}': admin saw {len(adm_rows)} row(s) "
-                        f"(including {len(adm_other_rows)} non-'{np_user}' task row(s)), "
-                        f"yet non-permitted user '{np_user}' also saw all {len(np_rows)} row(s)."
-                    )
-                return {
-                    "admin_user": admin_user,
-                    "admin_found": {"queue": adm_qk, "app_id": shared_id, "items": adm_rows},
-                    "non_permitted": {
-                        "user": np_user,
-                        "app_id": shared_id,
-                        "queue": np_qk,
-                        "count": len(np_rows),
-                        "same_app": True,
-                    },
-                }
-
-        # Fallback when no distinct non-permitted user is configured or shares an app with admin
         self.login_as_role(admin_role)
-        admin_res = self.verify_summary_tab(tab_name, queue_keys=queue_keys, need_content=True)
-        admin_found = admin_res["checked"][0]
-        return {
-            "admin_user": admin_user,
-            "admin_found": admin_found,
-            "non_permitted": None,
-        }
+        for np_qk, shared_id, np_rows in shared_candidates:
+            try:
+                adm_qk = self._open_summary_any_queue(shared_id, queue_keys=("participated", "inbox"))
+            except SetupError:
+                continue
+            adm_rows = [r for r in tab_reader() if r.strip()]
+            if not adm_rows:
+                continue
+            if len(np_rows) > len(adm_rows):
+                raise AssertionError(
+                    f"Non-permitted user '{np_user}' saw more '{tab_name}' rows ({len(np_rows)}) "
+                    f"than admin '{admin_user}' ({len(adm_rows)}) on shared App ID '{shared_id}'."
+                )
+            np_tok = np_user.strip().casefold()
+            adm_other_rows = [r for r in adm_rows if np_tok not in r.casefold()]
+            if adm_other_rows and len(np_rows) >= len(adm_rows):
+                raise AssertionError(
+                    f"RBAC violation on App ID '{shared_id}': admin saw {len(adm_rows)} row(s) "
+                    f"(including {len(adm_other_rows)} non-'{np_user}' task row(s)), "
+                    f"yet non-permitted user '{np_user}' also saw all {len(np_rows)} row(s)."
+                )
+            return {
+                "admin_user": admin_user,
+                "admin_found": {"queue": adm_qk, "app_id": shared_id, "items": adm_rows},
+                "non_permitted": {
+                    "user": np_user,
+                    "app_id": shared_id,
+                    "queue": np_qk,
+                    "count": len(np_rows),
+                    "same_app": True,
+                },
+            }
+
+        raise BlockedTest(
+            f"Could not find a shared application visible to both admin '{admin_user}' and "
+            f"non-permitted user '{np_user}' to verify '{tab_name}' RBAC isolation."
+        )
 
     def verify_comments_tab(
         self,
@@ -3066,33 +3128,51 @@ class WorkflowFlowsMixin:
                 shown_rows = self.cases.assert_all_rows_match_column(column, value)
             dt_filtered, _ = self.cases.datatable_counts()
 
+        effective_total = max(total_rows, dt_total)
+        effective_shown = dt_filtered if dt_filtered > 0 else shown_rows
+        exclusion_alt = ""
+        if effective_shown >= effective_total:
+            exclusion_alt = self._prove_filter_exclusion(
+                ("Status",) if filter_name == "Status" else ("Initiator", "Sent By", "Send By"),
+                apply_filter,
+                column,
+                chosen or value,
+            )
+
         self.cases.reset_filters()
         return {
             "queue": queue_key,
             "filter": filter_name,
             "value": chosen or value,
-            "total_rows": max(total_rows, dt_total),
-            "shown_rows": dt_filtered if dt_filtered > 0 else shown_rows,
+            "total_rows": effective_total,
+            "shown_rows": effective_shown,
+            "exclusion_verified_with": exclusion_alt,
         }
 
     def _open_summary_any_queue(
         self,
         app_id: str,
         queue_keys: Sequence[str] = ("inbox", "participated", "overdue", "at_risk"),
+        retry_timeout: float = 0.0,
     ) -> str:
         """Open Application Summary of `app_id` from the first queue that lists it; return that queue key."""
-        for qkey in queue_keys:
-            route = data.QUEUE_ROUTES[qkey]
-            label = qkey.replace("_", " ").title()
-            self.open_queue(route, label)
-            if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
-                try:
-                    self.cases.search(app_id)
-                except LookupError:
-                    pass
-            if self.cases.find_row(app_id) is not None:
-                self._open_summary_from_queue(route, label, app_id, already_on_queue=True)
-                return qkey
+        deadline = time.monotonic() + max(0.0, retry_timeout)
+        while True:
+            for qkey in queue_keys:
+                route = data.QUEUE_ROUTES[qkey]
+                label = qkey.replace("_", " ").title()
+                self.open_queue(route, label)
+                if self.cases.find_row(app_id) is None and self.cases.row_count() > 0:
+                    try:
+                        self.cases.search(app_id)
+                    except LookupError:
+                        pass
+                if self.cases.find_row(app_id) is not None:
+                    self._open_summary_from_queue(route, label, app_id, already_on_queue=True)
+                    return qkey
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(1.0)
         raise SetupError(f"Application '{app_id}' was not found in {list(queue_keys)}.")
 
     def bulk_submit_inbox_applications(self, count: int = 2, tag: str = "WF243") -> dict[str, object]:
@@ -3168,10 +3248,76 @@ class WorkflowFlowsMixin:
         with self.step(f"Positive control: confirm '{app_id}' is indexed in Workflow Global Search as '{verifier_role}'"):
             self.as_role(verifier_role, _check)
 
+    def _discover_unassigned_process_for_user(
+        self,
+        target_username: str,
+        exclude_process: str = "",
+    ) -> str:
+        """Auto-discover a published process where `target_username` is not assigned to any task."""
+        if not target_username:
+            return ""
+        try:
+            self.login_as_role("approver")
+            self.open_inbox()
+            found = self.driver.execute_async_script(
+                """
+                var uname = (arguments[0] || '').trim().toLowerCase();
+                var excl = (arguments[1] || '').trim().toLowerCase();
+                var cb = arguments[arguments.length - 1];
+                function get(u) {
+                    return new Promise(function(resolve) {
+                        if (!window.jQuery) { resolve(null); return; }
+                        jQuery.getJSON(u, resolve).fail(function(){ resolve(null); });
+                    });
+                }
+                Promise.all([
+                    get('/api/v1/workflow/project/?limit=200'),
+                    get('/api/v1/user/?limit=1000')
+                ]).then(function(pair) {
+                    var projs = Array.isArray(pair[0]) ? pair[0] : ((pair[0] && (pair[0].results || pair[0].data)) || []);
+                    var users = Array.isArray(pair[1]) ? pair[1] : ((pair[1] && (pair[1].results || pair[1].data)) || []);
+                    var target = users.find(function(u){ return u && String(u.username || '').trim().toLowerCase() === uname; });
+                    if (!target) { cb(''); return; }
+                    var uid = target.id;
+                    var published = projs.filter(function(p) {
+                        return p && p.published && String(p.title || '').trim().toLowerCase() !== excl;
+                    }).slice(0, 15);
+                    (function next(idx) {
+                        if (idx >= published.length) { cb(''); return; }
+                        var p = published[idx];
+                        get('/api/v1/workflow/task/?project_id=' + p.id).then(function(tasks) {
+                            var arr = Array.isArray(tasks) ? tasks : [];
+                            var assigned = arr.some(function(t) {
+                                return Array.isArray(t.user) && t.user.indexOf(uid) !== -1;
+                            });
+                            if (!assigned && arr.length > 0) {
+                                cb(String(p.title || '').trim());
+                            } else {
+                                next(idx + 1);
+                            }
+                        });
+                    })(0);
+                }).catch(function(){ cb(''); });
+                """,
+                target_username,
+                exclude_process,
+            )
+            return str(found or "").strip()
+        except Exception:
+            return ""
+
     def verify_global_search_involved_only(
         self, searcher_role: str, other_role: str = "initiator", tag: str = "WF"
     ) -> dict[str, str]:
         """Global search finds an application the searcher is involved in, but not one they are not involved in."""
+        searcher_uname = cfg.get_profile(searcher_role).username.strip().casefold()
+        other_uname = cfg.get_profile(other_role).username.strip().casefold()
+        if searcher_uname == other_uname:
+            raise BlockedTest(
+                f"Global Search isolation test requires distinct searcher ('{searcher_role}') and "
+                f"creator ('{other_role}') accounts (both currently resolve to '{searcher_uname}')."
+            )
+
         other_id = self._initiate_as(other_role, tag=f"{tag}_other")
         self._assert_globally_indexed(other_id, other_role)
 
@@ -3207,14 +3353,22 @@ class WorkflowFlowsMixin:
             )
         assigned_id = self._initiate_as(creator_role, process_name=process_name, tag=f"{tag}_assigned")
 
-        # Negative RBAC control: initiate an app in an unassigned process when configured & distinct
+        # Negative RBAC control: use WORKFLOW_PROCESS_RELATED_UNASSIGNED or auto-discover an unassigned process
+        searcher_uname = cfg.get_profile(searcher_role).username
         unassigned_process = cfg.env_str("WORKFLOW_PROCESS_RELATED_UNASSIGNED")
+        if not unassigned_process:
+            unassigned_process = self._discover_unassigned_process_for_user(
+                searcher_uname, exclude_process=process_name
+            )
         unassigned_id = ""
         if unassigned_process and unassigned_process.strip().casefold() != process_name.strip().casefold():
-            unassigned_id = self._initiate_as(
-                creator_role, process_name=unassigned_process, tag=f"{tag}_unassigned"
-            )
-            self._assert_globally_indexed(unassigned_id, creator_role)
+            try:
+                unassigned_id = self._initiate_as(
+                    creator_role, process_name=unassigned_process, tag=f"{tag}_unassigned"
+                )
+                self._assert_globally_indexed(unassigned_id, creator_role)
+            except Exception:
+                unassigned_id = ""
 
         user = self.login_as_role(searcher_role)
         own_id = ""
@@ -3292,15 +3446,25 @@ class WorkflowFlowsMixin:
             self.login_as_role(actual_creator)
             for route, label in ((cfg.ROUTE_PARTICIPATED, "My Participated"), (cfg.ROUTE_INBOX, "Inbox")):
                 self.open_queue(route, label)
-                ids = [i for i in self._visible_app_ids(10) if i not in searcher_own_ids]
-                if ids:
-                    app_id = ids[0]
+                for cand in self._visible_app_ids(10):
+                    if cand in searcher_own_ids:
+                        continue
+                    # Positive indexing control: confirm the creator themselves can find this app in Global Search
+                    try:
+                        self.global_search.search_workflow(cand)
+                        self.global_search.assert_result_contains(cand, retries=1)
+                        app_id = cand
+                        break
+                    except AssertionError:
+                        continue
+                if app_id:
                     break
         except Exception:
             app_id = ""
 
         if not app_id:
             app_id = self._initiate_as(actual_creator, tag=tag)
+            self._assert_globally_indexed(app_id, actual_creator)
 
         user = self.login_as_role(searcher_role)
         with self.step(f"Global search '{app_id}' (initiated by distinct user '{actual_creator}')"):

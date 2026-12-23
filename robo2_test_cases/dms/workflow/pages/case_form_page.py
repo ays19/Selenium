@@ -1,6 +1,7 @@
 """Page Object for initiating new Workflow cases and interacting with opened eForms."""
 from __future__ import annotations
 
+from datetime import datetime
 import re
 import time
 
@@ -285,7 +286,9 @@ class CaseFormPage(BasePage):
                     var itype = (el.getAttribute('type') || 'text').toLowerCase();
                     if (skipTypes[itype]) continue;
                     if (itype === 'radio') {
-                        if (!visible) continue;
+                        var rReq = el.required || el.getAttribute('aria-required') === 'true'
+                            || (el.className || '').indexOf('required') !== -1;
+                        if (!rReq) continue;
                         var gkey = name || id || ('radio_' + i);
                         if (!radioGroups[gkey]) radioGroups[gkey] = {checked: false, first: null, name: gkey};
                         if (el.checked) radioGroups[gkey].checked = true;
@@ -293,11 +296,11 @@ class CaseFormPage(BasePage):
                         continue;
                     }
                     if (itype === 'checkbox') {
-                        if (!visible || el.checked) continue;
+                        if (el.checked) continue;
                         var isReq = el.required || el.getAttribute('aria-required') === 'true'
                             || (el.className || '').indexOf('required') !== -1;
                         if (isReq) {
-                            out.push({el: el, tag: 'input', id: id, name: name, itype: 'checkbox', visible: true});
+                            out.push({el: el, tag: 'input', id: id, name: name, itype: 'checkbox', visible: visible});
                         }
                         continue;
                     }
@@ -346,7 +349,24 @@ class CaseFormPage(BasePage):
 
                 itype = item.get("itype", "text")
                 if itype in ("radio", "checkbox"):
-                    self.click(elem)
+                    # Material/Bootstrap themes often hide native <input type=radio/checkbox> with opacity:0
+                    # behind a <label>/<i class='input-helper'>, so toggle via JS instead of Selenium click().
+                    self.driver.execute_script(
+                        """
+                        var el = arguments[0];
+                        var lbl = el.closest('label') || (el.id ? document.querySelector("label[for='" + el.id + "']") : null);
+                        if (lbl && lbl.getClientRects().length) {
+                            lbl.click();
+                        }
+                        if (!el.checked) {
+                            el.checked = true;
+                            el.dispatchEvent(new Event('input', {bubbles: true}));
+                            el.dispatchEvent(new Event('change', {bubbles: true}));
+                            if (window.jQuery) { window.jQuery(el).trigger('change'); }
+                        }
+                        """,
+                        elem,
+                    )
                     filled.append(elem_name or elem_id or itype)
                     continue
 
@@ -355,12 +375,13 @@ class CaseFormPage(BasePage):
                     continue
 
                 descriptor = f"{elem_id} {elem_name}".lower()
+                now_dt = datetime.now()
                 if itype == "email" or "email" in descriptor:
                     val = "auto.qa@example.com"
                 elif itype == "date":
-                    val = "2026-12-23"
+                    val = now_dt.strftime("%Y-%m-%d")
                 elif itype == "datetime-local":
-                    val = "2026-12-23T10:00"
+                    val = now_dt.strftime("%Y-%m-%dT%H:%M")
                 elif itype == "url":
                     val = "https://example.com"
                 elif itype == "tel" or any(w in descriptor for w in ("phone", "mobile")):
