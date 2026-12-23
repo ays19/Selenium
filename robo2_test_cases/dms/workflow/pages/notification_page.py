@@ -7,6 +7,7 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import imaplib
 import json
+import os
 import re
 import subprocess
 import threading
@@ -550,15 +551,32 @@ while ($true) {
             .replace("__RECIPIENT_JSON__", _ps_json(expected_recipient.strip()))
         )
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        startupinfo = None
+        if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0  # SW_HIDE
         proc: subprocess.Popen | None = None
         try:
             proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-EncodedCommand",
+                    encoded,
+                ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=no_win,
+                startupinfo=startupinfo,
             )
             with self._proc_lock:
                 self._active_procs.add(proc)

@@ -14,6 +14,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -38,6 +39,7 @@ from selenium.common.exceptions import (  # noqa: E402
     WebDriverException,
 )
 from selenium.webdriver.chrome.options import Options  # noqa: E402
+from selenium.webdriver.chrome.service import Service as ChromeService  # noqa: E402
 from selenium.webdriver.remote.webdriver import WebDriver  # noqa: E402
 from selenium.webdriver.support.ui import WebDriverWait  # noqa: E402
 
@@ -321,7 +323,10 @@ def start_browser(
     else:
         options.add_argument("--start-maximized")
 
-    driver = webdriver.Chrome(options=options)
+    service = ChromeService()
+    if os.name == "nt":
+        service.creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    driver = webdriver.Chrome(service=service, options=options)
     wait = WebDriverWait(
         driver,
         timeout,

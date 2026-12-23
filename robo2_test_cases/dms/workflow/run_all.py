@@ -318,17 +318,20 @@ def run_one_subprocess(file: Path, extra_env: dict[str, str] | None = None) -> t
         env.update(extra_env)
     start = time.monotonic()
     output = ""
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         result = subprocess.run(
             [sys.executable, file.name],
             cwd=FOLDER,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=TIMEOUT_SECONDS,
+            creationflags=no_win,
         )
         output = result.stdout or ""
         if result.returncode == 0:
