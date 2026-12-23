@@ -121,29 +121,44 @@ class GlobalSearchPage(BasePage):
         self.wait_for_ajax_idle()
         return self.get_result_texts()
 
-    def get_result_texts(self, timeout: int = 8) -> list[str]:
-        def _collect(_d) -> list[str] | None:
+    def get_result_texts(self, timeout: int = 8, require_container: bool = False) -> list[str]:
+        def _collect(_d) -> tuple[bool, list[str]] | None:
+            container_seen = False
             for css in self.RESULT_CONTAINERS:
                 for container in self.visible_elements(By.CSS_SELECTOR, css):
+                    container_seen = True
                     items = [
                         el.text.strip()
                         for el in container.find_elements(By.CSS_SELECTOR, "a, tr, li, .search-item, .card")
                         if el.is_displayed() and el.text.strip()
                     ]
                     if items:
-                        return items
+                        return True, items
                     txt = container.text.strip()
                     if txt:
-                        return [txt]
+                        return True, [txt]
+            # Wait until AJAX finishes before concluding a visible container is legitimately empty
+            if container_seen:
+                try:
+                    idle = bool(self.driver.execute_script("return !window.jQuery || window.jQuery.active === 0;"))
+                except Exception:
+                    idle = True
+                if idle:
+                    return True, []
             return None
 
         try:
-            return self.fast_wait(timeout).until(_collect) or []
-        except TimeoutException:
+            _seen, items = self.fast_wait(timeout).until(_collect)
+            return items
+        except TimeoutException as exc:
+            if require_container:
+                raise AssertionError(
+                    f"Workflow Global Search result container did not render within {timeout}s."
+                ) from exc
             return []
 
     def assert_result_contains(self, expected: str) -> list[str]:
-        results = self.get_result_texts()
+        results = self.get_result_texts(require_container=True)
         needle = expected.strip().casefold()
         if not any(needle in item.casefold() for item in results):
             raise AssertionError(
@@ -152,7 +167,7 @@ class GlobalSearchPage(BasePage):
         return results
 
     def assert_result_not_contains(self, unexpected: str) -> list[str]:
-        results = self.get_result_texts()
+        results = self.get_result_texts(require_container=True)
         needle = unexpected.strip().casefold()
         if any(needle in item.casefold() for item in results):
             raise AssertionError(

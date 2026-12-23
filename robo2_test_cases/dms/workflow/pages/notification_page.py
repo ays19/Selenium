@@ -9,6 +9,7 @@ import imaplib
 import json
 import re
 import subprocess
+import threading
 import time
 from typing import Sequence
 
@@ -454,6 +455,24 @@ while ($true) {
 
     def __init__(self, settings: dict[str, object] | None):
         self.settings = settings
+        self._active_procs: set[subprocess.Popen] = set()
+        self._proc_lock = threading.Lock()
+
+    def terminate_active_polls(self) -> None:
+        """Terminate any in-flight Outlook PowerShell COM polling subprocesses cleanly."""
+        with self._proc_lock:
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except Exception:
+                pass
 
     def is_configured(self) -> bool:
         if not self.settings:
@@ -531,25 +550,39 @@ while ($true) {
             .replace("__RECIPIENT_JSON__", _ps_json(expected_recipient.strip()))
         )
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        proc: subprocess.Popen | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=max(int(timeout) + 25, 45),
             )
+            with self._proc_lock:
+                self._active_procs.add(proc)
+            stdout, stderr = proc.communicate(timeout=max(int(timeout) + 25, 45))
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
             return False, f"Outlook email check timed out waiting for {wanted} ({timeout}s)."
         except Exception as exc:
             return False, f"Outlook check failed: {exc}"
+        finally:
+            if proc is not None:
+                with self._proc_lock:
+                    self._active_procs.discard(proc)
 
         if proc.returncode != 0:
-            err = self._clean_ps_error(proc.stderr or proc.stdout or "")
+            err = self._clean_ps_error(stderr or stdout or "")
             return False, f"Outlook check failed: {err or f'PowerShell exited with code {proc.returncode}'}"
 
-        output = (proc.stdout or "").strip().splitlines()
+        output = (stdout or "").strip().splitlines()
         if not output:
             return False, f"No Outlook email matching {wanted} received within {timeout}s."
         try:
@@ -624,10 +657,10 @@ while ($true) {
                             if min_received_epoch:
                                 try:
                                     dt = parsedate_to_datetime(parsed.get("Date") or "")
-                                    if dt is not None and dt.timestamp() < min_received_epoch:
+                                    if dt is None or dt.timestamp() < min_received_epoch:
                                         continue
                                 except Exception:
-                                    pass
+                                    continue
                             if recipient_needle:
                                 to_cc = f"{parsed.get('To', '')} {parsed.get('Cc', '')}".casefold()
                                 if recipient_needle not in to_cc:
