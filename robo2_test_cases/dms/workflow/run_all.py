@@ -48,21 +48,41 @@ sys.path.insert(0, str(FOLDER))
 LOG_DIR = FOLDER / "logs"
 TIMEOUT_SECONDS = 600
 
-# Tests that mutate shared account delegation, unclaimed task assignments, or top Inbox rows
-# must run serially so parallel workers never steal or modify each other's active applications.
+# Tests that mutate shared account delegation, unclaimed task assignments, queries, drafts,
+# or top Inbox/queue rows must run serially so parallel workers never steal or modify each other's state.
 SERIAL_TEST_PREFIXES: tuple[str, ...] = (
+    "wf185_",
+    "wf186_",
+    "wf187_",
+    "wf188_",
+    "wf189_",
     "wf190_",
     "wf191_",
     "wf192_",
+    "wf193_",
+    "wf194_",
     "wf196_",
+    "wf197_",
     "wf201_",
     "wf202_",
     "wf203_",
     "wf204_",
     "wf205_",
     "wf206_",
+    "wf207_",
+    "wf214_",
+    "wf215_",
+    "wf217_",
+    "wf219_",
+    "wf220_",
+    "wf221_",
+    "wf222_",
+    "wf226_",
+    "wf229_",
+    "wf230_",
     "wf231_",
     "wf232_",
+    "wf233_",
     "wf243_",
 )
 
@@ -113,11 +133,25 @@ def find_tests(filters: list[str]) -> list[Path]:
     return files
 
 
+def _try_import_sanity_bridge():
+    """Import `workflow.sanity_bridge` if present; return None cleanly when running standalone wf185..wf247."""
+    try:
+        from workflow import sanity_bridge
+        return sanity_bridge
+    except ImportError:
+        try:
+            import sanity_bridge  # type: ignore[import-not-found]
+            return sanity_bridge
+        except ImportError:
+            return None
+
+
 def find_sanity_tests(filters: list[str]):
     """Return matching SanityTestingWorkflow tests (WF-TC002..WF-TC184), or [] if unavailable."""
-    from workflow import sanity_bridge
-
-    return sanity_bridge.filter_sanity_tests(filters)
+    bridge = _try_import_sanity_bridge()
+    if bridge is None:
+        return []
+    return bridge.filter_sanity_tests(filters)
 
 
 def extract_test_case_id(file: Path) -> str:
@@ -390,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["WORKFLOW_EMAIL_TIMEOUT"] = "120"
 
     import common as c  # noqa: E402
-    from workflow import sanity_bridge  # noqa: E402
+    sanity_bridge = _try_import_sanity_bridge()
 
     allure_dir = c.ALLURE_RESULTS_DIR
     if args.clean_allure:
@@ -419,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     global_completed = 0
 
     # Phase A: SanityTestingWorkflow (WF-TC002..WF-TC184) via isolated pytest single-session
-    if sanity_tests:
+    if sanity_tests and sanity_bridge is not None:
         sanity_meta = {t.rel_id: t for t in sanity_tests}
 
         def _on_sanity_event(evt: dict) -> None:
@@ -495,7 +529,9 @@ def main(argv: list[str] | None = None) -> int:
                     results_by_name[f.stem] = (status, secs)
         else:
             real_stdout = sys.stdout
+            real_stderr = sys.stderr
             sys.stdout = _ThreadLocalStdout(real_stdout)
+            sys.stderr = _ThreadLocalStdout(real_stderr)
             completed = global_completed
             completed_lock = threading.Lock()
             sessions_to_close: list[c.WorkflowSession] = []
@@ -590,7 +626,12 @@ def main(argv: list[str] | None = None) -> int:
                     if ser_tests:
                         _log_line(f"\nPhase 2: Running {len(ser_tests)} state-mutating test(s) serially...")
                         sess = reusable_serial_session
-                        dl_dir = c.cfg.active_download_dir("serial")
+                        # Reuse the browser's actual configured download directory when carrying over a worker session
+                        dl_dir = (
+                            sess.download_dir
+                            if (sess is not None and getattr(sess, "download_dir", None))
+                            else c.cfg.active_download_dir("serial")
+                        )
                         for f in ser_tests:
                             status, secs, outcome, sess = _run_in_process_one(
                                 f,
@@ -608,6 +649,7 @@ def main(argv: list[str] | None = None) -> int:
                             sessions_to_close.append(sess)
             finally:
                 sys.stdout = real_stdout
+                sys.stderr = real_stderr
                 for sess in sessions_to_close:
                     try:
                         sess.driver.quit()
