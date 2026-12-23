@@ -13,10 +13,10 @@ FEATURE = "Draft"
 
 def test_save_as_draft(session: c.WorkflowSession) -> str:
     initiator = session.login_as_role("initiator")
-    draft = session.create_draft_application(tag="WF217")
+    draft = session.create_draft_application(tag="WF217", cleanup=True)
     return (
         f"User '{initiator}' saved '{draft['process_name']}' as draft (App ID: {draft['app_id']}) "
-        f"('{draft['message']}') and it is stored in the Draft queue."
+        f"('{draft['message']}') and it is stored in the Draft queue (cleaned up on exit)."
     )
 
 

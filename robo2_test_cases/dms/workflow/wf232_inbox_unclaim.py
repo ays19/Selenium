@@ -18,7 +18,7 @@ def test_inbox_unclaim(session: c.WorkflowSession) -> str:
     res = session.unclaim_claimed_application(tag="WF232")
     return (
         f"User '{res['claimer']}' unclaimed App ID '{res['app_id']}' ({res['message']}); it left their Inbox "
-        f"and is back in '{res['claimer']}' Unclaimed list."
+        f"and reappeared in Unclaimed list of assigned user(s) {res['assignees']}."
     )
 
 
