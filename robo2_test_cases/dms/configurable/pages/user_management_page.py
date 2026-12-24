@@ -13,6 +13,7 @@ from selenium.common.exceptions import (
     TimeoutException,
     WebDriverException,
 )
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
@@ -1620,19 +1621,25 @@ class UserManagementPage(BasePage):
                     if self._contains_username_token(items, username):
                         found_in_modal = True
                 if not found_in_modal:
-                    # Branches & Departments render a jsTree table with a top-right '+' modal (Manager/User selector)
-                    add_btns = self.visible_elements(
-                        By.CSS_SELECTOR,
-                        "button[title*='Add' i], a[title*='Add' i], button[title*='Create' i], "
-                        "i.zmdi-plus-circle-o, i.fa-plus-circle, .zmdi-plus-circle, [data-target*='create' i], [data-target*='add' i]",
+                    # Branches & Departments use a jsTree right-click context menu ('Assign User' / 'Edit')
+                    tree_nodes = self.visible_elements(
+                        By.CSS_SELECTOR, "a.jstree-anchor, a[id$='_anchor']"
                     )
-                    if add_btns:
-                        self.click(add_btns[0])
-                        self.wait_for_ajax_idle(timeout=6)
-                        time.sleep(0.4)
-                        items = self._collect_user_candidate_entries()
-                        if self._contains_username_token(items, username):
-                            found_in_modal = True
+                    if tree_nodes:
+                        ActionChains(self.driver).click(tree_nodes[0]).context_click(tree_nodes[0]).perform()
+                        time.sleep(0.3)
+                        ctx_items = self.visible_elements(By.CSS_SELECTOR, "ul.vakata-context a, body > ul > li > a")
+                        assign_ctx = next(
+                            (a for a in ctx_items if "assign" in (a.text or "").casefold()),
+                            next((a for a in ctx_items if "edit" in (a.text or "").casefold()), None),
+                        )
+                        if assign_ctx is not None:
+                            self.click(assign_ctx)
+                            self.wait_for_ajax_idle(timeout=6)
+                            time.sleep(0.4)
+                            items = self._collect_user_candidate_entries()
+                            if self._contains_username_token(items, username):
+                                found_in_modal = True
             except Exception:
                 pass
             if found_in_modal:
