@@ -755,9 +755,6 @@ class UserManagementPage(BasePage):
                     if not mismatched:
                         applied_desc = f"{opt['text']} ({len(after_rows)} matching row(s))"
                         break
-                    if after_info != before_info or after_rows != before_rows:
-                        applied_desc = f"{opt['text']} (filtered: {after_info or len(after_rows)})"
-                        break
 
             # Reset filter back to default so subsequent actions (Download) see full dataset
             if default_opt is not None:
@@ -1058,12 +1055,22 @@ class UserManagementPage(BasePage):
             or []
         )
 
+    @staticmethod
+    def _action_matches(required: str, actual: str) -> bool:
+        """Exact normalized action label match (prevents 'Block User' matching 'Unblock User')."""
+        req = " ".join((required or "").split()).casefold()
+        act = " ".join((actual or "").split()).casefold()
+        if not req or not act:
+            return False
+        if req == act:
+            return True
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(req)}(?![a-z0-9])", act))
+
     def assert_row_actions_present(self, expected_actions: list[str]) -> list[str]:
         available = self.visible_row_action_labels()
-        norm_avail = [a.casefold() for a in available]
         missing = [
             req for req in expected_actions
-            if not any(req.casefold() in a for a in norm_avail)
+            if not any(self._action_matches(req, a) for a in available)
         ]
         if missing:
             raise AssertionError(
@@ -1074,10 +1081,9 @@ class UserManagementPage(BasePage):
     def assert_row_actions_absent(self, forbidden_actions: list[str]) -> None:
         """Verify forbidden role actions are NOT exposed (separation-of-duties / negative RBAC check)."""
         available = self.visible_row_action_labels()
-        norm_avail = [a.casefold() for a in available]
         leaked = [
             act for act in forbidden_actions
-            if any(act.casefold() in a for a in norm_avail)
+            if any(self._action_matches(act, a) for a in available)
         ]
         if leaked:
             raise AssertionError(
@@ -1542,6 +1548,26 @@ class UserManagementPage(BasePage):
             )
         return self.driver.current_url
 
+    @staticmethod
+    def _contains_username_token(items: list[str], username: str) -> bool:
+        """Exact token match for ``username`` across table cells / <option> labels (never matches 'robo2' inside 'Robo2mation')."""
+        u_low = (username or "").strip().casefold()
+        if not u_low:
+            return False
+        token_re = re.compile(rf"(?<![a-z0-9._-]){re.escape(u_low)}(?![a-z0-9._-])")
+        for raw in items:
+            txt = " ".join((raw or "").split()).strip().casefold()
+            if not txt:
+                continue
+            parens = re.findall(r"\(([^()]+)\)", txt)
+            if parens:
+                if any(p.strip() == u_low for p in parens):
+                    return True
+                continue
+            if txt == u_low or token_re.search(txt):
+                return True
+        return False
+
     def verify_user_visible_in_modules(
         self,
         base_url: str,
@@ -1550,6 +1576,7 @@ class UserManagementPage(BasePage):
     ) -> list[str]:
         """Verify ``username`` appears in Users list AND core system assignment screens (Groups, Departments, Branches)."""
         verified_places: list[str] = []
+        missing_places: list[str] = []
 
         self.open(base_url, users_route)
         self.assert_user_presence(username, should_exist=True)
@@ -1560,16 +1587,16 @@ class UserManagementPage(BasePage):
             ("Departments", "/admin/user/department"),
             ("Branches", "/admin/user/branch"),
         )
-        wanted_low = username.casefold()
 
         for mod_name, mod_route in module_checks:
             self.open(base_url, mod_route)
-            # Check page directly first; if assign-user trigger exists, select first row/node & open Assign User
-            blob = self._collect_page_and_select_options_text()
-            if wanted_low in blob:
+            # Inspect table cells & select options (NOT page header/footer branding like 'Robo2mation')
+            items = self._collect_user_candidate_entries()
+            if self._contains_username_token(items, username):
                 verified_places.append(mod_name)
                 continue
 
+            found_in_modal = False
             try:
                 rows = self.visible_rows(timeout=3)
                 if rows:
@@ -1589,29 +1616,49 @@ class UserManagementPage(BasePage):
                     self.click(assign_btns[0])
                     self.wait_for_ajax_idle(timeout=6)
                     time.sleep(0.4)
-                    blob = self._collect_page_and_select_options_text()
-                    if wanted_low in blob:
-                        verified_places.append(mod_name)
+                    items = self._collect_user_candidate_entries()
+                    if self._contains_username_token(items, username):
+                        found_in_modal = True
+                if not found_in_modal:
+                    # Branches & Departments render a jsTree table with a top-right '+' modal (Manager/User selector)
+                    add_btns = self.visible_elements(
+                        By.CSS_SELECTOR,
+                        "button[title*='Add' i], a[title*='Add' i], button[title*='Create' i], "
+                        "i.zmdi-plus-circle-o, i.fa-plus-circle, .zmdi-plus-circle, [data-target*='create' i], [data-target*='add' i]",
+                    )
+                    if add_btns:
+                        self.click(add_btns[0])
+                        self.wait_for_ajax_idle(timeout=6)
+                        time.sleep(0.4)
+                        items = self._collect_user_candidate_entries()
+                        if self._contains_username_token(items, username):
+                            found_in_modal = True
             except Exception:
-                continue
+                pass
+            if found_in_modal:
+                verified_places.append(mod_name)
+            else:
+                missing_places.append(mod_name)
 
-        if len(verified_places) < 2:
+        if missing_places:
             raise AssertionError(
-                f"Expected user '{username}' to be visible across system modules (Groups/Departments/Branches), "
-                f"but only verified in: {verified_places}."
+                f"Expected user '{username}' to be visible across all checked system modules "
+                f"(Groups/Departments/Branches); verified in {verified_places}, missing in {missing_places}."
             )
         return verified_places
 
-    def _collect_page_and_select_options_text(self) -> str:
+    def _collect_user_candidate_entries(self) -> list[str]:
+        """Collect table cells, select options, and modal list items (excluding navbar/footer branding)."""
         return (
             self.driver.execute_script(
-                "var parts = [document.body ? (document.body.innerText || '') : ''];"
-                "document.querySelectorAll('select option').forEach(function(o) {"
-                "  if (o.textContent) parts.push(o.textContent);"
+                "var out = [];"
+                "document.querySelectorAll('select option, table tbody td, .modal li, .modal label, .select2-results__option, .dropdown-menu li a').forEach(function(el) {"
+                "  var t = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+                "  if (t) out.push(t);"
                 "});"
-                "return parts.join(' ').toLowerCase();"
+                "return out;"
             )
-            or ""
+            or []
         )
 
     def _submit_checker_modal_action(

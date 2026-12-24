@@ -14,7 +14,7 @@ SEARCH_LABELS = ["User", "Operation", "Source IP"]
 def test_search_dms_activity_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.search_or_filter(SEARCH_LABELS, report_key="dms_activity_search")
+    return session.search_or_filter(SEARCH_LABELS, report_key="dms_activity_search", search_mode="search")
 
 
 if __name__ == "__main__":

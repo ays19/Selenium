@@ -50,9 +50,12 @@ def watermark_document(session: c.DmsSession) -> tuple[bool, str]:
     sample = session.upload.find_sample_file("pdf")
     if not sample:
         raise c.SetupError(f"sample .pdf file missing from {c.cfg.SAMPLE_DIR}")
-    src_info = _inspect_pdf(sample[1], "")
 
     session.upload.prepare_upload("pdf")
+    # Hash the EXACT unique_copy uploaded (not unmodified sample[1]) so unique_copy's trailer cannot false-pass SHA-256!
+    uploaded_src = session.upload.last_uploaded_copy_path or sample[1]
+    src_info = _inspect_pdf(uploaded_src, "")
+
     wm_text = datetime.now().strftime("AUTO_WM_%H%M%S")
     ok, wm_msg = session.upload.create_text_watermark(wm_text)
     if not ok:

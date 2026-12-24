@@ -19,9 +19,22 @@ def test_related_process_custom_report(session: c.ReportSession) -> str:
             f"Role 'wf_related_process_user' resolved to admin account '{rel_profile.username}'. "
             "Set REPORT_PROFILE_WF_RELATED_PROCESS_USER_USERNAME / PASSWORD in .env."
         )
+    session.login_as_role("wf_admin")
+    session.open_custom_report(ROUTE)
+    admin_total = session.report_page.total_items_count()
+    if admin_total == 0:
+        raise AssertionError("Expected wf_admin baseline rows > 0 on Custom Report, got 0.")
+
     username = session.login_as_role("wf_related_process_user")
     session.open_custom_report(ROUTE)
-    return session.verify_other_user_visible(username)
+    other_msg = session.verify_other_user_visible(username)
+    rel_total = session.report_page.total_items_count()
+    if rel_total >= admin_total:
+        raise AssertionError(
+            f"Expected restricted assigned-process scope for '{username}' on Custom Report, "
+            f"but saw {rel_total} item(s) vs wf_admin's {admin_total}."
+        )
+    return f"{other_msg} ({rel_total} item(s) vs wf_admin's {admin_total})."
 
 
 if __name__ == "__main__":

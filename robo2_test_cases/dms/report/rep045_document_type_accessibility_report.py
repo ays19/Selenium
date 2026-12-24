@@ -14,7 +14,7 @@ SEARCH_LABELS = ["Document Type", "Access Group", "Owner Group", "Full Path"]
 def test_search_document_type_accessibility_report(session: c.ReportSession) -> str:
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
-    return session.search_or_filter(SEARCH_LABELS, report_key="document_type")
+    return session.search_or_filter(SEARCH_LABELS, report_key="document_type", search_mode="search")
 
 
 if __name__ == "__main__":

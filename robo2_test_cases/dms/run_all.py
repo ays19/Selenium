@@ -48,6 +48,17 @@ SERIAL_ONLY_PREFIXES = (
     "tc034_",  # switches to OTHER_USERNAME
     "tc051_",  # logs in as OTHER_USERNAME
     "tc080_",  # optional OTHER_USERNAME check
+    "tc101_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc102_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc103_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc104_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc105_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc106_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc107_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc108_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc109_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc110_",  # Master Table Methods share /Chelsea/ & Maverick
+    "tc112_",  # Master Table Methods share /Chelsea/ & Maverick
     "tc125_",  # Saved Search 5-slot global limit
     "tc126_",  # Saved Search 5-slot global limit
     "tc127_",  # Maker-Checker switches accounts

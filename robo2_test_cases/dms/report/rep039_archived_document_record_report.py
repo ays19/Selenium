@@ -15,7 +15,7 @@ def test_search_archived_document_record_report(session: c.ReportSession) -> str
     session.login_as_role("dms_report_manager")
     session.open_report(ROUTE)
     session.select_document_type()
-    return session.search_or_filter(SEARCH_LABELS, report_key="archived_document_record")
+    return session.search_or_filter(SEARCH_LABELS, report_key="archived_document_record", search_mode="search")
 
 
 if __name__ == "__main__":

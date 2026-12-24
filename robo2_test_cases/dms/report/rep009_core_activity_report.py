@@ -14,7 +14,7 @@ SEARCH_LABELS = ["Users Name", "Operations"]
 def test_search_core_activity_report(session: c.ReportSession) -> str:
     session.login_as_role("core_report_manager")
     session.open_report(ROUTE)
-    return session.search_or_filter(SEARCH_LABELS, report_key="core_activity")
+    return session.search_or_filter(SEARCH_LABELS, report_key="core_activity", search_mode="search")
 
 
 if __name__ == "__main__":

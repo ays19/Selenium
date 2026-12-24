@@ -540,20 +540,62 @@ class ReportPage(BasePage):
             )
 
     @staticmethod
-    def _row_exposes_other_user(
-        cells: list[str], unexpected_text: str, allow_with_text: str = ""
-    ) -> bool:
-        other_low = unexpected_text.strip().casefold()
-        own_low = allow_with_text.strip().casefold()
-        norm_cells = [c.casefold() for c in cells if c]
-        if not other_low or not any(other_low in c for c in norm_cells):
+    def _cell_matches_username(cell: str, username: str) -> bool:
+        """Exact token match for a username cell — prevents 'ahsan' matching 'Ahsan Yasir Sharar (sharar)'."""
+        u_low = (username or "").strip().casefold()
+        if not u_low:
             return False
-        if not own_low:
+        raw = " ".join((cell or "").split()).strip()
+        if not raw:
+            return False
+        low = raw.casefold()
+        paren_matches = re.findall(r"\(([^()]+)\)", low)
+        if paren_matches:
+            return any(tok.strip() == u_low for tok in paren_matches)
+        if low == u_low:
             return True
-        has_own_cell = any(
-            f"({own_low})" in c or (own_low in c and other_low not in c)
-            for c in norm_cells
-        )
+        return bool(re.search(rf"(?<![a-z0-9._-]){re.escape(u_low)}(?![a-z0-9._-])", low))
+
+    def assert_table_contains_user(
+        self, username: str, description: str, timeout: float | None = None
+    ) -> None:
+        """Verify at least one visible row explicitly belongs to ``username`` via exact token matching."""
+        if not username:
+            raise LookupError(f"Expected username for {description} is empty.")
+
+        def _user_visible(_driver) -> bool:
+            _headers, rows = self.read_table_data(max_rows=100)
+            if rows:
+                return any(
+                    self._cell_matches_username(c, username)
+                    for row in rows
+                    for c in row
+                )
+            return False
+
+        waiter = self.fast_wait(timeout if timeout is not None else 12)
+        try:
+            found = waiter.until(_user_visible)
+        except TimeoutException as exc:
+            raise AssertionError(
+                f"Expected {description} for user '{username}' was not found in the report rows."
+            ) from exc
+        if not found:
+            raise AssertionError(
+                f"Expected {description} for user '{username}' was not found in the report rows."
+            )
+
+    @classmethod
+    def _row_exposes_other_user(
+        cls, cells: list[str], unexpected_text: str, allow_with_text: str = ""
+    ) -> bool:
+        other_clean = unexpected_text.strip()
+        own_clean = allow_with_text.strip()
+        if not other_clean or not any(cls._cell_matches_username(c, other_clean) for c in cells if c):
+            return False
+        if not own_clean:
+            return True
+        has_own_cell = any(cls._cell_matches_username(c, own_clean) for c in cells if c)
         return not has_own_cell
 
     def assert_table_not_contains(
@@ -606,9 +648,7 @@ class ReportPage(BasePage):
 
         for row in rows:
             row_has_own = any(
-                f"({own_low})" in (c or "").casefold()
-                or (c or "").strip().casefold() == own_low
-                or own_low in (c or "").casefold()
+                self._cell_matches_username(c, own_username)
                 for c in row
             )
             if row_has_own:
@@ -667,8 +707,7 @@ class ReportPage(BasePage):
 
         for row in rows:
             row_has_own = any(
-                f"({own_low})" in (c or "").casefold()
-                or (c or "").strip().casefold() == own_low
+                self._cell_matches_username(c, own_username)
                 for c in row
             )
             if row_has_own:
@@ -818,8 +857,65 @@ class ReportPage(BasePage):
             or ""
         ).casefold()
 
-    def user_dropdown_options(self) -> list[str]:
-        """Return distinct non-placeholder option labels from non-DataTables-length <select> dropdowns."""
+    def _visible_user_select2_container(self):
+        """Return the visible Select2 single container for the page's User selector (skipping global search #documentType)."""
+        return self.driver.execute_script(
+            "var nodes = document.querySelectorAll('span.select2-selection--single');"
+            "for (var i = 0; i < nodes.length; i++) {"
+            "  var el = nodes[i];"
+            "  if (!el.getClientRects().length) continue;"
+            "  if (el.closest('#dms_search_form, #search_modal, .modal')) continue;"
+            "  var lbl = (el.getAttribute('aria-labelledby') || '').toLowerCase();"
+            "  if (lbl.indexOf('documenttype') !== -1) continue;"
+            "  return el;"
+            "}"
+            "return null;"
+        )
+
+    def _query_select2_user_options(self, search_term: str = "") -> list[str]:
+        """Open a remote-AJAX Select2 user selector (if present) and read its dropdown options."""
+        container = self._visible_user_select2_container()
+        if container is None:
+            return []
+        try:
+            self.click(container)
+            search_inputs = self.fast_wait(3).until(
+                lambda _d: self.visible_elements(By.CSS_SELECTOR, ".select2-container--open input.select2-search__field") or False
+            )
+            if search_inputs and search_term:
+                self.set_value(search_inputs[0], search_term)
+                time.sleep(0.35)
+                self.wait_for_ajax_idle(timeout=6)
+
+            def _opts_ready(_d):
+                els = self.visible_elements(By.CSS_SELECTOR, ".select2-results__option[role='treeitem'], .select2-results__option")
+                labels = []
+                for el in els:
+                    txt = " ".join((el.text or "").split()).strip()
+                    low = txt.casefold()
+                    if not txt or any(k in low for k in ("searching", "loading", "no results")):
+                        continue
+                    labels.append(txt)
+                return labels or False
+
+            try:
+                labels = self.fast_wait(5).until(_opts_ready)
+            except TimeoutException:
+                labels = []
+            try:
+                self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+            except Exception:
+                pass
+            return list(dict.fromkeys(labels)) if isinstance(labels, list) else []
+        except Exception:
+            try:
+                self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+            except Exception:
+                pass
+            return []
+
+    def user_dropdown_options(self, search_term: str = "") -> list[str]:
+        """Return distinct non-placeholder option labels from non-DataTables-length <select> or Select2 AJAX dropdowns."""
         raw = (
             self.driver.execute_script(
                 "var out = [];"
@@ -847,12 +943,20 @@ class ReportPage(BasePage):
             if key and key not in seen:
                 seen.add(key)
                 unique.append(text)
+        # If the DOM <select> only holds 1 currently-selected option (remote AJAX Select2), query Select2 options too
+        if len(unique) <= 1:
+            for item in self._query_select2_user_options(search_term=search_term):
+                key = item.casefold()
+                if key and key not in seen:
+                    seen.add(key)
+                    unique.append(item)
         return unique
 
     def select_user_from_dropdown(self, username: str) -> str:
-        """Select a user from the report's user <select> dropdown and return matched label."""
-        wanted = username.strip().casefold()
+        """Select a user from a static <select> or remote-AJAX Select2 dropdown using exact username token matching."""
+        wanted = username.strip()
 
+        # 1. Try static <select> options with exact username token matching first
         for select_el in self.visible_elements(By.CSS_SELECTOR, "select"):
             try:
                 in_len = self.driver.execute_script(
@@ -862,10 +966,7 @@ class ReportPage(BasePage):
                     continue
                 select = Select(select_el)
                 match = next(
-                    (o for o in select.options if f"({wanted})" in o.text.casefold()),
-                    None,
-                ) or next(
-                    (o for o in select.options if wanted in o.text.casefold()),
+                    (o for o in select.options if self._cell_matches_username(o.text, wanted)),
                     None,
                 )
                 if match is not None:
@@ -875,13 +976,19 @@ class ReportPage(BasePage):
             except StaleElementReferenceException:
                 continue
 
+        # 2. Try hidden selectpicker <select> with exact username token matching
         selected = self.driver.execute_script(
             "var wanted = arguments[0].toLowerCase();"
+            "var tokenRe = new RegExp('(^|[^a-z0-9._-])' + wanted.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '($|[^a-z0-9._-])');"
             "for (var s of document.querySelectorAll('select')) {"
             "  if (s.closest('.dataTables_length')) continue;"
             "  var opts = Array.from(s.options);"
-            "  var match = opts.find(o => (o.textContent || '').toLowerCase().includes('(' + wanted + ')'))"
-            "           || opts.find(o => (o.textContent || '').toLowerCase().includes(wanted));"
+            "  var match = opts.find(function(o) {"
+            "    var t = (o.textContent || '').trim().toLowerCase();"
+            "    var m = t.match(/\\(([^()]+)\\)/g);"
+            "    if (m) return m.some(function(p){ return p.slice(1, -1).trim() === wanted; });"
+            "    return t === wanted || tokenRe.test(t);"
+            "  });"
             "  if (match) {"
             "    s.value = match.value;"
             "    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.selectpicker) {"
@@ -894,12 +1001,50 @@ class ReportPage(BasePage):
             "  }"
             "}"
             "return null;",
-            username,
+            wanted,
         )
-        if not selected:
-            raise LookupError(f"User '{username}' was not found in the user filter dropdown.")
-        self.wait_for_ajax_idle(timeout=8)
-        return selected
+        if selected:
+            self.wait_for_ajax_idle(timeout=8)
+            return selected
+
+        # 3. Try remote-AJAX Select2 user selector (e.g. Document Type Accessibility Report)
+        container = self._visible_user_select2_container()
+        if container is not None:
+            self.click(container)
+            search_inputs = self.fast_wait(4).until(
+                lambda _d: self.visible_elements(By.CSS_SELECTOR, ".select2-container--open input.select2-search__field") or False
+            )
+            if search_inputs:
+                self.set_value(search_inputs[0], wanted)
+                time.sleep(0.35)
+                self.wait_for_ajax_idle(timeout=6)
+
+            def _find_s2_match(_d):
+                els = self.visible_elements(By.CSS_SELECTOR, ".select2-results__option[role='treeitem'], .select2-results__option")
+                for el in els:
+                    txt = " ".join((el.text or "").split()).strip()
+                    if not txt or any(k in txt.casefold() for k in ("searching", "loading", "no results")):
+                        continue
+                    if self._cell_matches_username(txt, wanted):
+                        return (el, txt)
+                return False
+
+            try:
+                opt_el, opt_txt = self.fast_wait(6).until(_find_s2_match)
+                self.driver.execute_script(
+                    "if (window.jQuery) { window.jQuery(arguments[0]).trigger('mouseup'); }"
+                    "else { arguments[0].dispatchEvent(new MouseEvent('mouseup', {bubbles: true})); }",
+                    opt_el,
+                )
+                self.wait_for_ajax_idle(timeout=8)
+                return opt_txt
+            except TimeoutException:
+                try:
+                    self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+                except Exception:
+                    pass
+
+        raise LookupError(f"User '{username}' was not found in the user filter dropdown.")
 
     def _open_filter_panel(self) -> None:
         panels = self.driver.find_elements(*self.FILTER_PANEL_LOCATOR)
@@ -1245,8 +1390,10 @@ class ReportPage(BasePage):
             None,
         )
 
-    def _assert_rows_match_value(self, label: str, value: str, max_rows: int = 25) -> None:
-        """Verify every visible row matches ``value`` (in the target column when visible, else anywhere in row)."""
+    def _assert_rows_match_value(
+        self, label: str, value: str, max_rows: int = 25, *, strict_column: bool = False
+    ) -> None:
+        """Verify every visible row matches ``value`` (target column only when ``strict_column=True``)."""
         headers, rows = self.read_table_data(max_rows=max_rows)
         if not rows:
             raise AssertionError(f"Filter/Search '{label}={value}' returned 0 rows.")
@@ -1271,8 +1418,8 @@ class ReportPage(BasePage):
             if col_idx is not None and col_idx < len(r):
                 cell_low = (r[col_idx] or "").casefold()
                 row_hit = any(tok in cell_low for tok in tokens)
-                if not row_hit:
-                    # Also accept match in any cell (e.g. combined User/Action column)
+                if not row_hit and not strict_column:
+                    # Also accept match in any cell (e.g. combined User/Action column in global search)
                     row_hit = any(tok in (c or "").casefold() for c in r for tok in tokens)
             else:
                 row_hit = any(tok in (c or "").casefold() for c in r for tok in tokens)
@@ -1375,7 +1522,7 @@ class ReportPage(BasePage):
             checked_any_col = False
             for lbl, val in applied.items():
                 if self._find_column_index(headers, lbl) is not None:
-                    self._assert_rows_match_value(lbl, val)
+                    self._assert_rows_match_value(lbl, val, strict_column=True)
                     checked_any_col = True
 
             if expected_text:
@@ -1388,24 +1535,36 @@ class ReportPage(BasePage):
                     self.assert_table_contains(last_val, "filtered result", timeout=6)
             return applied
 
-        # Path 2: Dedicated labeled form inputs (skip when explicitly testing table search box)
+        # Path 2: Dedicated labeled form inputs (skip when explicitly testing table search box,
+        # and ensure multi-label filters map to distinct inputs rather than overwriting a single search box).
         if mode != "search" or self._table_search_input() is None:
             try:
-                fallback_field = None
+                resolved_fields: list[tuple[str, str, object]] = []
                 for label, value in filters.items():
                     field = self.find_labeled_field(label)
+                    resolved_fields.append((label, value, field))
+                unique_ids = {getattr(f, "id", id(f)) for _, _, f in resolved_fields}
+                if len(resolved_fields) > 1 and len(unique_ids) < len(resolved_fields):
+                    raise LookupError("Multiple labels resolved to the same single search input.")
+                fallback_field = None
+                for label, value, field in resolved_fields:
                     self.set_value(field, value)
                     fallback_field = field
                 self.apply_form(fallback_field)
                 self.wait_for_ajax_idle(timeout=8)
                 for label, value in filters.items():
-                    self._assert_rows_match_value(label, value)
+                    self._assert_rows_match_value(label, value, strict_column=(mode == "filter"))
                 if expected_text:
                     self.assert_table_contains(expected_text, "filtered result")
                 return dict(filters)
             except LookupError:
-                if self._table_search_input() is None:
+                if mode == "filter" or self._table_search_input() is None:
                     raise
+
+        if mode == "filter":
+            raise LookupError(
+                f"Dedicated filter control(s) for {list(filters.keys())} were not found (refusing text-search fallback)."
+            )
 
         # Path 3: Single DataTable search input (search EVERY configured label and strictly verify ALL rows)
         applied_search: dict[str, str] = {}
@@ -1447,7 +1606,7 @@ class ReportPage(BasePage):
                 pass
             self.wait_for_ajax_idle(timeout=10)
 
-            sp_fallback = self._match_selectpicker_filters({label: value})
+            sp_fallback = None if mode == "search" else self._match_selectpicker_filters({label: value})
             used_sp = False
             try:
                 self.assert_table_contains(
@@ -2258,8 +2417,9 @@ class ReportPage(BasePage):
                 continue
         return False
 
-    def click_action(self, action: str, mode: str = "auto"):
-        self.select_first_row_if_selectable()
+    def click_action(self, action: str, mode: str = "auto", *, select_row: bool = False):
+        if select_row:
+            self.select_first_row_if_selectable()
         key = action.casefold()
 
         # In backend mode, try opening the #three-dot / download menu first if present
@@ -2325,7 +2485,10 @@ class ReportPage(BasePage):
         """
         user_downloads = Path.home() / "Downloads"
         user_before: set[str] | None = None
-        valid_exts = {".csv"} if extension.lower() == ".csv" else {".xlsx", ".xls", ".csv", ".zip"}
+        ext_low = extension.lower()
+        valid_exts = {".csv"} if ext_low == ".csv" else (
+            {".xlsx", ".xls"} if ext_low in {".xlsx", ".xls"} else {ext_low, ".zip"}
+        )
         started = time.time()
 
         def _check_ready(_driver):

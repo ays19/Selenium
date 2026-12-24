@@ -22,6 +22,7 @@ def test_approve_user_update_request(session: c.ConfigurableSession) -> str:
     updated_val = f"ApprovedEdit{int(time.time()) % 10000}"
 
     session.login_as_role("user_maker")
+    session.ensure_maker_checker_enabled()
     session.open_route(cfg.USERS_ROUTE)
     with session.step(f"Maker submits update request ('{updated_val}') for '{target_user}'"):
         session.user_page.search_table(target_user)
@@ -37,18 +38,21 @@ def test_approve_user_update_request(session: c.ConfigurableSession) -> str:
 
     with session.step(f"Verify '{target_user}' is on Users list with updated info"):
         session.open_route(cfg.USERS_ROUTE)
-        session.user_page.assert_user_presence(target_user, should_exist=True)
-        if updated_val.casefold() not in session.user_page.body_text().casefold():
-            raise AssertionError(f"Approved update value '{updated_val}' not reflected in Users list.")
+        user_row = session.user_page.assert_user_presence(target_user, should_exist=True)
+        if updated_val.casefold() not in user_row.casefold():
+            raise AssertionError(f"Approved update value '{updated_val}' not reflected in Users list row: '{user_row}'.")
 
     session.logout()
-    with session.step(f"Verify '{target_user}' can login and Login Report reflects updated profile"):
+    with session.step(f"Verify '{target_user}' can login and My Profile & Login Report reflect updated profile"):
         session.login_page.login_expect_success(session.base_url, target_user, target_pass)
-        session.open_route(cfg.LOGIN_REPORT_ROUTE)
-        if updated_val.casefold() not in session.user_page.body_text().casefold():
-            raise AssertionError(f"Approved update value '{updated_val}' not reflected in Login Report.")
+        session.user_page.verify_my_profile_state(
+            session.base_url, updated_val, should_contain=True
+        )
+        session.user_page.verify_login_report_state(
+            session.base_url, cfg.LOGIN_REPORT_ROUTE, target_user, updated_val, should_contain=True
+        )
 
-    return f"Approved update ('{updated_val}') for '{target_user}' applied in Users list & Login Report; login verified. Msg: '{msg}'."
+    return f"Approved update ('{updated_val}') for '{target_user}' applied in Users list, My Profile & Login Report; login verified. Msg: '{msg}'."
 
 
 if __name__ == "__main__":

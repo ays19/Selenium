@@ -10,6 +10,7 @@ Architecture (strictly no pytest):
 """
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from datetime import datetime
 import os
@@ -19,6 +20,8 @@ import threading
 import time
 import traceback
 from typing import Callable, Sequence
+import xml.etree.ElementTree as ET
+import zipfile
 
 # Ensure `report/` precedes `PROJECT_ROOT` on sys.path so `import common` resolves here
 REPORT_DIR = Path(__file__).resolve().parent
@@ -272,8 +275,12 @@ class ReportSession:
         with self.step(f"Verify filtered rows for Document Type '{chosen}'"):
             count = self.report_page.assert_has_rows(f"doc-type '{chosen}'")
             if verify_text:
-                leaf = chosen.strip("/").split("/")[-1].strip() or chosen
-                self.report_page.assert_table_contains(leaf, "Document Type filtered result")
+                headers, _rows = self.report_page.read_table_data(max_rows=5)
+                if self.report_page._find_column_index(headers, "Document Type") is not None:
+                    self.report_page._assert_rows_match_value("Document Type", chosen, strict_column=True)
+                else:
+                    leaf = chosen.strip("/").split("/")[-1].strip() or chosen
+                    self.report_page.assert_table_contains(leaf, "Document Type filtered result")
         return (
             f"Role '{self.current_role}': verified Document Type '{chosen}' "
             f"({count} row(s) visible)."
@@ -305,7 +312,7 @@ class ReportSession:
                     raise BlockedTest(
                         "Set GENERAL_USERNAME and ADMIN_USERNAME (or REPORT_USERNAME / REPORT_MANAGER_USERNAME) in .env."
                     )
-                self.report_page.assert_table_contains(own_text, "own-scope record")
+                self.report_page.assert_table_contains_user(own_text, "own-scope record")
                 self.report_page.assert_table_not_contains(
                     other_text, "another user's record", allow_with_text=own_text
                 )
@@ -316,7 +323,7 @@ class ReportSession:
                 current_user = (self.current_username or get_profile(role).username).strip()
                 if other_text and other_text.casefold() != current_user.casefold():
                     try:
-                        self.report_page.assert_table_contains(
+                        self.report_page.assert_table_contains_user(
                             other_text, "all-users record", timeout=2.5
                         )
                         return f"Role '{role}': verified all-users record ('{other_text}')."
@@ -401,43 +408,59 @@ class ReportSession:
             page_text = self.report_page.body_text().casefold()
             own_text, other_text = expected_scope_texts(self.current_role)
 
+            user_options = self.report_page.user_dropdown_options(search_term=other_text or "")
             if visibility == "own":
                 own_text = (self.current_username or own_text).strip()
-                if own_text.casefold() not in dropdown_text and own_text.casefold() not in page_text:
+                own_found = any(
+                    ReportPage._cell_matches_username(opt, own_text) for opt in user_options
+                ) or ReportPage._cell_matches_username(page_text, own_text)
+                if not own_found:
                     raise AssertionError(f"Expected own user '{own_text}' on the report.")
+                foreign_opts = [
+                    opt for opt in user_options
+                    if opt.strip() and not ReportPage._cell_matches_username(opt, own_text)
+                ]
+                if foreign_opts:
+                    raise AssertionError(
+                        f"Unexpected other user option(s) {foreign_opts[:3]} were accessible to '{self.current_role}'."
+                    )
                 if other_text and (
-                    other_text.casefold() in dropdown_text or other_text.casefold() in page_text
+                    any(ReportPage._cell_matches_username(opt, other_text) for opt in user_options)
+                    or ReportPage._cell_matches_username(page_text, other_text)
                 ):
                     raise AssertionError(
                         f"Unexpected other user '{other_text}' was accessible to '{self.current_role}'."
                     )
                 return (
-                    f"Role '{self.current_role}': sees own records for '{own_text}' "
-                    f"({count} row(s)) and cannot access '{other_text}'."
+                    f"Role '{self.current_role}': sees only own records for '{own_text}' "
+                    f"({count} row(s)) and cannot access other users."
                 )
 
-            user_options = self.report_page.user_dropdown_options()
-            if other_text and any(other_text.casefold() in opt.casefold() for opt in user_options):
+            current_user = (self.current_username or get_profile(self.current_role).username).strip()
+            other_opts = [
+                opt for opt in user_options
+                if opt.strip() and not ReportPage._cell_matches_username(opt, current_user)
+            ]
+            if other_text and any(ReportPage._cell_matches_username(opt, other_text) for opt in other_opts):
                 return (
                     f"Role '{self.current_role}': accessed report ({count} row(s)) "
-                    f"with all-users selector including '{other_text}'."
+                    f"with all-users selector including '{other_text}' ({len(user_options)} users)."
                 )
-            # Fallback: verify at least 2 distinct non-placeholder user options exist in dropdown
-            if len(user_options) >= 2:
+            if other_opts:
                 return (
                     f"Role '{self.current_role}': accessed report ({count} row(s)) "
-                    f"with multi-user dropdown ({len(user_options)} users)."
+                    f"with multi-user dropdown ({len(user_options)} users, e.g. '{other_opts[0]}')."
                 )
             raise AssertionError(
-                f"Expected user '{other_text}' or >= 2 users in user dropdown for '{self.current_role}', "
-                f"found {len(user_options)} option(s)."
+                f"Expected another user besides '{current_user}' in user dropdown for '{self.current_role}', "
+                f"found {len(user_options)} option(s): {user_options}."
             )
 
     def filter_by_user(self, username: str = "") -> str:
-        """Select a user from the report's user dropdown and verify filtered rows load and respond."""
+        """Select a non-current user from the report's user dropdown and verify rows actually update."""
         _own, other = expected_scope_texts(self.current_role)
         # Prefer a non-current user first (e.g. general user 'ahsan') so filtering changes the baseline row set
-        candidates = [u.strip() for u in (username, _own, other, self.current_username) if u and u.strip()]
+        candidates = [u.strip() for u in (username, other, _own, self.current_username) if u and u.strip()]
         if not candidates:
             raise BlockedTest("No target username available for user filter.")
 
@@ -445,7 +468,6 @@ class ReportSession:
         before_headers, before_rows = self.report_page.read_table_data(max_rows=25)
 
         last_err: Exception | None = None
-        fallback_result: tuple[str, int] | None = None
         for target in dict.fromkeys(candidates):
             try:
                 with self.step(f"Filter report by user '{target}'"):
@@ -454,20 +476,20 @@ class ReportSession:
                     after_total = self.report_page.total_items_count()
                     after_headers, after_rows = self.report_page.read_table_data(max_rows=25)
                     if self.report_page._find_column_index(after_headers, "User") is not None:
-                        self.report_page._assert_rows_match_value("User", target)
+                        self.report_page._assert_rows_match_value("User", target, strict_column=True)
                         return f"Filtered by user '{selected}' ({count} row(s) visible, all matching)."
                     if before_total == 0 or after_total != before_total or after_rows != before_rows:
                         return (
                             f"Filtered by user '{selected}' ({count} row(s) visible; "
                             f"baseline was {before_total})."
                         )
-                    fallback_result = (selected, count)
+                    last_err = AssertionError(
+                        f"Selecting user '{selected}' did not change table rows "
+                        f"(still {after_total} item(s), identical to baseline {before_total})."
+                    )
             except (LookupError, AssertionError) as exc:
                 last_err = exc
                 continue
-        if fallback_result is not None:
-            selected, count = fallback_result
-            return f"Filtered by user '{selected}' ({count} row(s) visible)."
         if last_err:
             raise last_err
         raise BlockedTest("Could not filter report by any configured user.")
@@ -559,11 +581,43 @@ class ReportSession:
                 raise AssertionError(
                     f"Downloaded Excel file '{file_path.name}' is not a valid .xlsx archive ({size} bytes)."
                 )
+            try:
+                with zipfile.ZipFile(file_path, "r") as zf:
+                    bad = zf.testzip()
+                    if bad is not None:
+                        raise AssertionError(
+                            f"Downloaded Excel file '{file_path.name}' is a corrupt zip archive (bad member: {bad})."
+                        )
+                    sheets = [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+                    if not sheets:
+                        raise AssertionError(f"Downloaded Excel file '{file_path.name}' contains no worksheet XML.")
+                    root = ET.fromstring(zf.read(sheets[0]))
+                    row_count = sum(1 for el in root.iter() if el.tag.endswith("}row") or el.tag == "row")
+                    if row_count < 2:
+                        raise AssertionError(
+                            f"Downloaded Excel file '{file_path.name}' has only {row_count} row(s) (expected header + data)."
+                        )
+            except zipfile.BadZipFile as exc:
+                raise AssertionError(
+                    f"Downloaded Excel file '{file_path.name}' is not a valid .xlsx zip: {exc}"
+                ) from exc
         elif ext == ".csv":
             with open(file_path, "rb") as fh:
                 sample = fh.read(512).strip()
             if not sample:
                 raise AssertionError(f"Downloaded CSV file '{file_path.name}' contains only whitespace.")
+            low_head = sample[:64].lower()
+            if low_head.startswith((b"<!doctype", b"<html", b"<?xml")):
+                raise AssertionError(
+                    f"Downloaded CSV file '{file_path.name}' contains HTML/XML error markup instead of CSV data."
+                )
+            with open(file_path, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                reader = csv.reader(fh)
+                non_empty_rows = [r for _, r in zip(range(50), reader) if any((c or "").strip() for c in r)]
+            if len(non_empty_rows) < 2:
+                raise AssertionError(
+                    f"Downloaded CSV file '{file_path.name}' has only {len(non_empty_rows)} non-empty row(s) (expected header + data)."
+                )
         return size
 
     def export(
@@ -585,8 +639,12 @@ class ReportSession:
         """
         self.ensure_rows_for_export()
         if mode == "frontend":
-            with self.step("Ensure filtered dataset is <= 100 items for direct front-end download"):
-                self.report_page.narrow_to_frontend_limit(max_items=99)
+            with self.step("Ensure filtered dataset is <= 99 items for direct front-end download"):
+                narrowed = self.report_page.narrow_to_frontend_limit(max_items=99)
+                if narrowed <= 0 or narrowed > 99:
+                    raise BlockedTest(
+                        f"Could not narrow report dataset into 1..99 rows for front-end export (got {narrowed})."
+                    )
 
         download_dir = self.download_dir
         download_dir.mkdir(parents=True, exist_ok=True)
@@ -640,7 +698,11 @@ class ReportSession:
                         "}"
                     )
 
-                self.report_page.click_action(action, mode=mode)
+                self.report_page.click_action(
+                    action,
+                    mode=mode,
+                    select_row=(mode == "auto" and act_low in {"copy", "print"}),
+                )
 
                 if act_low in {"csv", "excel"}:
                     ext = ".csv" if act_low == "csv" else ".xlsx"

@@ -274,6 +274,22 @@ class ExplorerPage(BasePage):
         extra: list[tuple[str, str]] | None = None,
         submit: bool = True,
     ) -> None:
+        # Dismiss any already-open search results modal (e.g. 'No Search Result Found' from a previous query)
+        if self.visible(self.SEARCH_MODAL):
+            self.driver.execute_script(
+                "var m = document.querySelector('#search_modal');"
+                "if (m) {"
+                "  var btn = m.querySelector(\"button[data-dismiss='modal'], .close, .btn-default\");"
+                "  if (btn) btn.click();"
+                "  else if (window.$ && $.fn && $.fn.modal) $(m).modal('hide');"
+                "}"
+            )
+            try:
+                WebDriverWait(self.driver, 5, poll_frequency=0.1).until(
+                    lambda _d: not self.visible(self.SEARCH_MODAL)
+                )
+            except TimeoutException:
+                pass
         if not self.visible("#dms_search_form"):
             self.click(self.wait.until(EC.element_to_be_clickable(self.FILTER_BTN)))
         box = self.wait.until(EC.visibility_of_element_located((By.ID, "docname")))
@@ -492,6 +508,12 @@ class ExplorerPage(BasePage):
                 entries = zf.namelist()
         except zipfile.BadZipFile as exc:
             return False, f"downloaded file '{file_name}' is not a valid zip archive: {exc}"
+        finally:
+            try:
+                if os.path.isfile(zip_path):
+                    os.remove(zip_path)
+            except OSError:
+                pass
         if bad is not None or len(entries) < 2:
             return False, f"zip '{file_name}' invalid or incomplete (bad={bad}, entries={entries})"
         return True, f"Requested Download generated ({toast_msg}); zip '{file_name}' verified with {len(entries)} files"

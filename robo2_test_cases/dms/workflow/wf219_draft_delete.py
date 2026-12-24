@@ -14,7 +14,7 @@ FEATURE = "Draft"
 
 def test_draft_delete(session: c.WorkflowSession) -> str:
     initiator = session.login_as_role("initiator")
-    app_ids = [session.create_draft_application(tag=f"WF219_{i}")["app_id"] for i in range(3)]
+    app_ids = [session.create_draft_application(tag=f"WF219_{i}", cleanup=True)["app_id"] for i in range(3)]
 
     res = session.delete_draft_applications(app_ids)
     return (

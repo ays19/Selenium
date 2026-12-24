@@ -32,11 +32,12 @@ def test_approve_blocked_user(session: c.ConfigurableSession) -> str:
         )
 
     session.login_as_role("admin")
-    with session.step("Verify blocked user appears in Users list"):
-        session.open_route(cfg.USERS_ROUTE)
-        session.user_page.assert_user_presence(profile.username, should_exist=True)
+    with session.step("Verify blocked user appears in Users and system modules (Groups, Departments, Branches)"):
+        places = session.user_page.verify_user_visible_in_modules(
+            session.base_url, cfg.USERS_ROUTE, profile.username
+        )
 
-    return f"Blocked user login restricted ('{err[:100]}') and verified visible in system lists."
+    return f"Blocked user login restricted ('{err[:100]}') and verified visible in {places}."
 
 
 if __name__ == "__main__":

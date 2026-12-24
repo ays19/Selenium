@@ -25,6 +25,19 @@ class BulkUploadPage(BasePage):
 
     SELECT_ID = "document_type_bulk_upload"
 
+    def __init__(self, driver, wait):
+        super().__init__(driver, wait)
+        self._downloaded_templates: list[str] = []
+
+    def cleanup_downloaded_templates(self) -> None:
+        for path in list(self._downloaded_templates):
+            try:
+                if path and os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        self._downloaded_templates.clear()
+
     def open(self) -> None:
         self.driver.get(cfg.BULK_URL)
         self.wait_for_page_load()
@@ -83,7 +96,9 @@ class BulkUploadPage(BasePage):
                 self.click_label("download")
             file_name = self.wait_for_download(before, seconds=15, started=started)
             if file_name:
-                return os.path.join(dl_dir, file_name)
+                full = os.path.join(dl_dir, file_name)
+                self._downloaded_templates.append(full)
+                return full
         raise SetupError("template was not downloaded")
 
     @staticmethod

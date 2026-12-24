@@ -18,6 +18,7 @@ def test_search_auto_approval_report(session: c.ReportSession) -> str:
         SEARCH_LABELS,
         report_key="auto_approval",
         optional_labels=["Status"],
+        search_mode="search",
     )
 
 

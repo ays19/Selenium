@@ -13,7 +13,7 @@ FEATURE = "Draft"
 
 def test_draft_open_application(session: c.WorkflowSession) -> str:
     initiator = session.login_as_role("initiator")
-    draft = session.create_draft_application(tag="WF216")
+    draft = session.create_draft_application(tag="WF216", cleanup=True)
     app_id = draft["app_id"]
 
     opened_dbl = session.open_and_verify_draft_application(app_id, via="double_click")

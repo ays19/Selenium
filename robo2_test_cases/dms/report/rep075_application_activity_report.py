@@ -14,7 +14,9 @@ SEARCH_LABELS = ["Project", "App Number", "User", "Status"]
 def test_search_application_activity_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
-    return session.search_or_filter(SEARCH_LABELS, report_key="application_activity")
+    return session.search_or_filter(
+        SEARCH_LABELS, report_key="application_activity", search_mode="search"
+    )
 
 
 if __name__ == "__main__":

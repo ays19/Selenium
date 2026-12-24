@@ -235,6 +235,7 @@ class DmsSession:
             ("master_table", self.master_table.cleanup_created_methods),
             ("watermark", self.upload.cleanup_created_watermarks),
             ("saved_search", self.explorer.cleanup_created_saved_searches),
+            ("bulk_templates", self.bulk_upload.cleanup_downloaded_templates),
             ("upload_temp_files", self.upload.cleanup_local_temp_files),
         ):
             try:
@@ -266,6 +267,7 @@ def start_browser(
             "download.default_directory": str(dl_dir),
             "download.prompt_for_download": False,
             "download.directory_upgrade": True,
+            "plugins.always_open_pdf_externally": True,
             "profile.default_content_setting_values.automatic_downloads": 1,
             "safebrowsing.enabled": False,
             "credentials_enable_service": False,
@@ -290,6 +292,19 @@ def start_browser(
         options.add_argument("--disable-gpu")
 
     driver = webdriver.Chrome(options=options)
+    try:
+        driver.execute_cdp_cmd(
+            "Browser.setDownloadBehavior",
+            {"behavior": "allow", "downloadPath": str(dl_dir)},
+        )
+    except Exception:
+        try:
+            driver.execute_cdp_cmd(
+                "Page.setDownloadBehavior",
+                {"behavior": "allow", "downloadPath": str(dl_dir)},
+            )
+        except Exception:
+            pass
     if not cfg.is_headless():
         driver.maximize_window()
 

@@ -19,6 +19,7 @@ def test_search_custom_report(session: c.ReportSession) -> str:
         SEARCH_LABELS,
         report_key="custom_report",
         optional_labels=["Project"],
+        search_mode="search",
     )
 
 

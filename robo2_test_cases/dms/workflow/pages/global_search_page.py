@@ -80,7 +80,7 @@ class GlobalSearchPage(BasePage):
         tab_btns = self.visible_elements(*self.WORKFLOW_TAB_BUTTON_LOCATOR)
         wf_btn = tab_btns[0] if tab_btns else self.find_by_label("Workflow")
         if wf_btn is None:
-            return
+            raise LookupError("Global Search 'Workflow' tab button was not found.")
         if "active" not in (wf_btn.get_attribute("class") or "").split():
             self.click(wf_btn)
             try:

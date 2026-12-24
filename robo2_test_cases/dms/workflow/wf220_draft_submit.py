@@ -15,7 +15,7 @@ FEATURE = "Draft"
 
 def test_draft_submit(session: c.WorkflowSession) -> str:
     initiator = session.login_as_role("initiator")
-    draft = session.create_draft_application(tag="WF220", leave_required_empty=True)
+    draft = session.create_draft_application(tag="WF220", leave_required_empty=True, cleanup=True)
 
     res = session.submit_draft_application(draft["app_id"], tag="WF220")
     return (

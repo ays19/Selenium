@@ -20,9 +20,13 @@ def download_document(session: c.DmsSession) -> tuple[bool, str]:
     full_path = os.path.join(str(c.cfg.active_download_dir()), file_name)
     session.upload._local_temp_files.append(full_path)
     size = os.path.getsize(full_path) if os.path.isfile(full_path) else 0
-    if size <= 0 or not file_name.lower().endswith(".pdf"):
-        return False, f"unexpected downloaded file '{file_name}' ({size} bytes)"
-    return True, f"Document downloaded: {file_name} ({size} bytes)"
+    is_pdf = False
+    if size > 0 and os.path.isfile(full_path):
+        with open(full_path, "rb") as fh:
+            is_pdf = fh.read(4) == b"%PDF"
+    if size <= 0 or not file_name.lower().endswith(".pdf") or not is_pdf:
+        return False, f"unexpected downloaded file '{file_name}' ({size} bytes, is_pdf={is_pdf})"
+    return True, f"Document downloaded: {file_name} ({size} bytes, valid PDF)"
 
 
 SCENARIOS = [("Download", download_document)]

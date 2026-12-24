@@ -72,7 +72,9 @@ SERIAL_TEST_PREFIXES: tuple[str, ...] = (
     "wf207_",
     "wf214_",
     "wf215_",
+    "wf216_",
     "wf217_",
+    "wf218_",
     "wf219_",
     "wf220_",
     "wf221_",
@@ -83,7 +85,14 @@ SERIAL_TEST_PREFIXES: tuple[str, ...] = (
     "wf231_",
     "wf232_",
     "wf233_",
+    "wf234_",
+    "wf235_",
+    "wf236_",
     "wf243_",
+    "wf244_",
+    "wf245_",
+    "wf246_",
+    "wf247_",
 )
 
 _PRINT_LOCK = threading.Lock()

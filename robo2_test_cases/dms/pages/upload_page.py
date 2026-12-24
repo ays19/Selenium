@@ -49,6 +49,7 @@ class UploadPage(BasePage):
         super().__init__(driver, wait)
         self._created_watermarks: list[str] = []
         self._local_temp_files: list[str] = []
+        self.last_uploaded_copy_path: str = ""
 
     # Metadata form locators
     DOC_TYPE_BOX = (By.CSS_SELECTOR, "span.select2-selection[aria-labelledby='select2-DocumentType-container']")
@@ -460,6 +461,25 @@ class UploadPage(BasePage):
             raise SetupError(f"pending file '{file_name}' was not found in Pending Documents list")
         return any(el.is_displayed() for el in row.find_elements(By.CSS_SELECTOR, ".ocr-item"))
 
+    def click_ocr_icon(self, file_name: str) -> tuple[bool, str]:
+        """Locate `file_name` in Pending Documents and click its 'OCR Document' (.ocr-item) icon."""
+        self.open_pending_list()
+        row = self.find_pending_row(file_name)
+        if row is None:
+            raise SetupError(f"pending file '{file_name}' was not found in Pending Documents list")
+        icons = [el for el in row.find_elements(By.CSS_SELECTOR, ".ocr-item") if el.is_displayed()]
+        if not icons:
+            return False, f"OCR Document icon (.ocr-item) was not visible for '{file_name}'"
+
+        def _trigger():
+            self.click(icons[0])
+            # Handle optional confirmation dialog if the OCR action prompts one
+            self.confirm("yes", wait_seconds=2)
+
+        ok, msg = self.message_after(_trigger, wait_seconds=15)
+        self.wait_for_ajax_idle(timeout=8)
+        return ok, msg
+
     def select_pending_files(self, pending_names: list[str]) -> None:
         self.open_pending_list()
         self.clear_selected_files()
@@ -628,6 +648,11 @@ class UploadPage(BasePage):
             self.close_extra_tabs(old_tabs[0])
         else:
             self._close_preview_modal()
+
+        # Core browser-renderable formats must actually preview — never false-pass on "Preview Not Available!"
+        must_preview = {"pdf", "png", "jpg", "jpeg", "gif", "svg", "txt", "mp3", "mp4"}
+        if ext.lower() in must_preview and "not available" in (result or "").lower():
+            return False, f"expected real preview for .{ext}, but got {result}"
         return True, result
 
     def _close_preview_modal(self) -> None:
@@ -780,7 +805,7 @@ class UploadPage(BasePage):
                 for i, label in enumerate(labels):
                     ltext = label.text.lower().strip()
                     if not ltext or any(
-                        k in ltext for k in ("document type", "share with", "file name", "tag", "checker")
+                        k in ltext for k in ("document type", "share with", "file name", "tag", "checker", "watermark")
                     ):
                         continue
                     is_required = "*" in label.text
@@ -933,6 +958,7 @@ class UploadPage(BasePage):
             raise SetupError(f"no .{ext} sample file in {cfg.SAMPLE_DIR}")
         try:
             _, copy_path = self.unique_copy(sample[1])
+            self.last_uploaded_copy_path = copy_path
             pending_name = self.attach_new_file(copy_path) or self.attach_new_file(sample[1])
             if not pending_name:
                 raise SetupError(

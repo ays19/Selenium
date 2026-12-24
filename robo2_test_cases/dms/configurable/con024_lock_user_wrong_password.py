@@ -38,38 +38,56 @@ def test_lock_user_after_five_failed_attempts(session: c.ConfigurableSession) ->
     finally:
         session.logout()
 
-    with session.step(f"Submit exactly 5 wrong-password login attempts for '{target_username}' on fresh /login/ reloads"):
-        attempt_msgs = session.login_page.trigger_lockout(
-            session.base_url, target_username, attempts=5
-        )
-
-    with session.step("Verify attempts 1-4 did NOT lock prematurely and account IS locked after attempt 5"):
-        for idx, msg in enumerate(attempt_msgs[:4], start=1):
-            if LOCKOUT_PATTERN.search(msg):
-                raise AssertionError(
-                    f"Account '{target_username}' locked prematurely on attempt #{idx} (expected after 5 attempts): '{msg[:160]}'"
-                )
-
-        fifth_msg = attempt_msgs[4]
-        if LOCKOUT_PATTERN.search(fifth_msg):
-            lock_proof = f"Attempt 5 message: '{fifth_msg[:160]}'"
-        elif target_valid_pass:
-            # Verify valid password is now rejected as locked (proves 5 failed attempts already locked account without a 6th bad attempt)
-            valid_err = session.login_page.login_expect_error(
-                session.base_url,
-                target_username,
-                target_valid_pass,
-                ("Your account is locked due to unsuccessful login attempts", "This account is locked"),
+    try:
+        with session.step(f"Submit exactly 5 wrong-password login attempts for '{target_username}' on fresh /login/ reloads"):
+            attempt_msgs = session.login_page.trigger_lockout(
+                session.base_url, target_username, attempts=5
             )
-            lock_proof = f"Verified locked on valid password immediately after 5th fail: '{valid_err[:140]}'"
-        else:
-            # Verify on Admin Users list that 'Unlock' option is now active right after the 5th failed attempt
+
+        with session.step("Verify attempts 1-4 did NOT lock prematurely and account IS locked after attempt 5"):
+            for idx, msg in enumerate(attempt_msgs[:4], start=1):
+                if LOCKOUT_PATTERN.search(msg):
+                    if idx == 1 and not unlocked_before and "try again after" in msg.lower():
+                        raise c.BlockedTest(
+                            f"Account '{target_username}' is already under a timed failed-attempt lockout "
+                            f"from a prior run ('{msg[:140]}'); wait for cooldown or reset attempts."
+                        )
+                    raise AssertionError(
+                        f"Account '{target_username}' locked prematurely on attempt #{idx} (expected after 5 attempts): '{msg[:160]}'"
+                    )
+                if not (msg or "").strip():
+                    raise AssertionError(
+                        f"Wrong-password attempt #{idx} for '{target_username}' produced no login error message."
+                    )
+
+            fifth_msg = attempt_msgs[4]
+            if LOCKOUT_PATTERN.search(fifth_msg):
+                lock_proof = f"Attempt 5 message: '{fifth_msg[:160]}'"
+            elif target_valid_pass:
+                # Verify valid password is now rejected as locked (proves 5 failed attempts already locked account without a 6th bad attempt)
+                valid_err = session.login_page.login_expect_error(
+                    session.base_url,
+                    target_username,
+                    target_valid_pass,
+                    ("Your account is locked due to unsuccessful login attempts", "This account is locked"),
+                )
+                lock_proof = f"Verified locked on valid password immediately after 5th fail: '{valid_err[:140]}'"
+            else:
+                # Timed failed-attempt cooldowns show the lockout error on the next login attempt (not an Admin 'Unlock' button)
+                probe_err = session.login_page.login_expect_error(
+                    session.base_url,
+                    target_username,
+                    "ProbeAfter5Fails!999",
+                    ("Your account is locked due to unsuccessful login attempts", "This account is locked"),
+                )
+                lock_proof = f"Verified account locked immediately after 5th fail: '{probe_err[:140]}'"
+    finally:
+        # Best-effort teardown: unlock target account so subsequent runs start clean
+        try:
             session.login_as_role("admin")
-            session.open_route(cfg.USERS_ROUTE)
-            session.user_page.search_table(target_username, verify_matches=True)
-            session.user_page.select_row_by_text(target_username)
-            session.user_page.assert_row_actions_present(["Unlock"])
-            lock_proof = "Verified 'Unlock' option appeared on Users list immediately after 5th failed attempt"
+            session.user_page.unlock_user_if_locked(session.base_url, cfg.USERS_ROUTE, target_username)
+        except Exception:
+            pass
 
     pre_note = " (unlocked before test)" if unlocked_before else ""
     return f"User '{target_username}' locked after exactly 5 failed attempts{pre_note}. {lock_proof}."

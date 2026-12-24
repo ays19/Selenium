@@ -15,7 +15,7 @@ def test_draft_search(session: c.WorkflowSession) -> str:
     initiator = session.login_as_role("initiator")
     res = session.verify_queue_search_fields(
         "draft",
-        ensure_row_fn=lambda: session.create_draft_application(tag="WF218"),
+        ensure_row_fn=lambda: session.create_draft_application(tag="WF218", cleanup=True),
     )
     summary = "; ".join(
         f"{col}='{term}' -> {matched} row(s)" for col, term, matched in res["searches"]

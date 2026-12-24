@@ -172,7 +172,7 @@ class WorkflowSession(WorkflowFlowsMixin):
             return False
 
     def reset_for_next_test(self) -> None:
-        """Dismiss stray alerts and close extra tabs before reusing this persistent Chrome session."""
+        """Dismiss stray alerts, close open modals/extra tabs, and clear row selections before reusing Chrome."""
         self.close_email_watches()
         self._cleanups.clear()
         try:
@@ -191,6 +191,25 @@ class WorkflowSession(WorkflowFlowsMixin):
                 self.main_tab = keep
             elif handles:
                 self.main_tab = handles[0]
+        except WebDriverException:
+            pass
+        # Dismiss any lingering Bootstrap/SweetAlert modal or checked row selection left by the previous test
+        try:
+            self.driver.execute_script(
+                """
+                if (window.jQuery && window.jQuery.fn && window.jQuery.fn.modal) {
+                    window.jQuery('.modal.in, .modal.show').modal('hide');
+                }
+                document.querySelectorAll('.modal.in button[data-dismiss="modal"], .modal.show button[data-dismiss="modal"], .modal.in .close, .modal.show .close, .swal2-confirm, .swal2-cancel').forEach(function(btn) {
+                    if (btn.offsetParent !== null) { try { btn.click(); } catch (e) {} }
+                });
+                document.querySelectorAll('.modal-backdrop').forEach(function(el) { el.remove(); });
+                if (document.body) document.body.classList.remove('modal-open');
+                document.querySelectorAll('table tbody input[type="checkbox"]:checked, table thead input[type="checkbox"]:checked').forEach(function(cb) {
+                    try { cb.click(); } catch (e) { cb.checked = false; }
+                });
+                """
+            )
         except WebDriverException:
             pass
 

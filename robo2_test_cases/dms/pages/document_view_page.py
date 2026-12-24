@@ -150,20 +150,37 @@ class DocumentViewPage(BasePage):
 
         self.driver.execute_script("""
             var sel = document.getElementById('version');
-            if (sel && !sel.value) {
-                for (var i = 0; i < sel.options.length; i++) {
-                    if (sel.options[i].value) {
-                        sel.value = sel.options[i].value;
-                        sel.options[i].selected = true;
-                        break;
+            if (sel && sel.tagName && sel.tagName.toLowerCase() === 'select') {
+                var curVal = (sel.value || '').trim().toLowerCase();
+                var bad = function(v, t) {
+                    return !v || v === '0' || v === 'nan' || t.indexOf('select') === 0 || t.indexOf('choose') === 0 || t === 'none';
+                };
+                var curOpt = sel.options[sel.selectedIndex];
+                if (!curOpt || curOpt.disabled || bad(curVal, (curOpt.text || '').trim().toLowerCase())) {
+                    var chosen = null;
+                    for (var i = 0; i < sel.options.length; i++) {
+                        var o = sel.options[i];
+                        var v = (o.value || '').trim().toLowerCase();
+                        var t = (o.text || '').trim().toLowerCase();
+                        if (o.disabled || bad(v, t)) continue;
+                        if (/^\\d+(?:\\.\\d+)?$/.test(v)) { chosen = o; break; }
+                        if (!chosen) chosen = o;
+                    }
+                    if (chosen) {
+                        sel.value = chosen.value;
+                        chosen.selected = true;
+                        if (window.$) {
+                            if ($.fn.selectpicker) $(sel).selectpicker('val', sel.value).selectpicker('refresh');
+                            $(sel).trigger('change');
+                        } else {
+                            sel.dispatchEvent(new Event('change', {bubbles: true}));
+                        }
                     }
                 }
-                if (window.$) {
-                    if ($.fn.selectpicker) $(sel).selectpicker('val', sel.value).selectpicker('refresh');
-                    $(sel).trigger('change');
-                } else {
-                    sel.dispatchEvent(new Event('change', {bubbles: true}));
-                }
+            } else if (sel && (!sel.value || String(sel.value).trim().toLowerCase() === 'nan')) {
+                sel.value = '1.1';
+                sel.dispatchEvent(new Event('input', {bubbles: true}));
+                sel.dispatchEvent(new Event('change', {bubbles: true}));
             }
             var cmt = document.getElementById('vcomment');
             if (cmt && !cmt.value.trim()) cmt.value = 'Version upload';

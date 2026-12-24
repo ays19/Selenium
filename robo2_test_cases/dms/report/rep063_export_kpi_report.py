@@ -14,6 +14,11 @@ EXPORT_ACTIONS = ["CSV", "Excel"]
 def test_export_large_kpi_report(session: c.ReportSession) -> str:
     session.login_as_role("wf_admin")
     session.open_report(ROUTE)
+    total = session.report_page.total_items_count()
+    if total <= 100:
+        raise c.BlockedTest(
+            f"KPI Report currently has {total} item(s), but REP-TC063 requires > 100 rows for backend export."
+        )
     return session.export(
         EXPORT_ACTIONS, requested_download=True, mode="backend", download_from_queue=True
     )

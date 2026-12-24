@@ -26,12 +26,13 @@ def test_manager_department_kpi_report(session: c.ReportSession) -> str:
     username = session.login_as_role("wf_manager")
     session.open_report(ROUTE)
     rows_msg = session.verify_has_rows(f"department manager '{username}' KPI report")
+    subordinate_msg = session.verify_other_user_visible(username)
     mgr_total = session.report_page.total_items_count()
-    if admin_total > 0 and mgr_total > admin_total:
+    if admin_total > 0 and mgr_total >= admin_total:
         raise AssertionError(
-            f"Manager '{username}' saw {mgr_total} KPI rows (> admin's {admin_total})."
+            f"Manager '{username}' saw {mgr_total} KPI rows (>= admin's {admin_total}); department isolation may be broken."
         )
-    return f"{rows_msg} (manager total={mgr_total}, admin total={admin_total})."
+    return f"{rows_msg} {subordinate_msg} (manager total={mgr_total}, admin total={admin_total})."
 
 
 if __name__ == "__main__":

@@ -1728,17 +1728,18 @@ class WorkflowFlowsMixin:
                 raise AssertionError(
                     f"'eForm Reuse' reopened existing App ID '{app_id}' instead of creating a new application."
                 )
-            reused_values = {k: v for k, v in self.form.read_eform_field_values().items() if v}
+            reused_all = self.form.read_eform_field_values()
+            reused_values = {k: v for k, v in reused_all.items() if v}
 
         with self.step("Verify the reused eForm is filled with all source application data"):
             if not reused_values:
                 raise AssertionError("'eForm Reuse' opened a form, but no fields were filled in.")
-            common_keys = [k for k in source_values if k in reused_values]
-            matched = sorted(k for k in common_keys if reused_values.get(k) == source_values[k])
+            common_keys = [k for k in source_values if k in reused_all]
+            matched = sorted(k for k in common_keys if reused_all.get(k) == source_values[k])
             mismatched = {
-                k: {"source": source_values[k], "reused": reused_values.get(k, "")}
+                k: {"source": source_values[k], "reused": reused_all.get(k, "")}
                 for k in source_values
-                if reused_values.get(k) != source_values[k]
+                if reused_all.get(k) != source_values[k]
             }
             if not matched:
                 raise AssertionError(
@@ -1747,8 +1748,8 @@ class WorkflowFlowsMixin:
                 )
             if mismatched and len(matched) < len(source_values):
                 # Allow extra read-only/approver-only fields not present on Initiator form,
-                # but fail if any field present on the reused Initiator form lost/altered its value.
-                present_mismatches = {k: v for k, v in mismatched.items() if k in reused_values}
+                # but fail if ANY field present on the reused Initiator form became blank or altered.
+                present_mismatches = {k: v for k, v in mismatched.items() if k in reused_all}
                 if present_mismatches:
                     raise AssertionError(
                         f"Reused eForm values did not match source application '{app_id}': {present_mismatches}"
@@ -2412,11 +2413,16 @@ class WorkflowFlowsMixin:
                 )
             np_tok = np_user.strip().casefold()
             adm_other_rows = [r for r in adm_rows if np_tok not in r.casefold()]
-            if adm_other_rows and len(np_rows) >= len(adm_rows):
+            if not adm_other_rows:
+                # Single-user app cannot prove non-permitted isolation; check remaining shared candidates
+                continue
+            leaked_np_rows = [r for r in np_rows if np_tok not in r.casefold()]
+            if leaked_np_rows or len(np_rows) >= len(adm_rows):
                 raise AssertionError(
-                    f"RBAC violation on App ID '{shared_id}': admin saw {len(adm_rows)} row(s) "
-                    f"(including {len(adm_other_rows)} non-'{np_user}' task row(s)), "
-                    f"yet non-permitted user '{np_user}' also saw all {len(np_rows)} row(s)."
+                    f"RBAC violation on App ID '{shared_id}': non-permitted user '{np_user}' saw "
+                    f"{len(leaked_np_rows)} other-user '{tab_name}' row(s) "
+                    f"(np_rows={len(np_rows)} vs admin_rows={len(adm_rows)}; first leak: "
+                    f"{leaked_np_rows[0][:120] if leaked_np_rows else 'count parity'})."
                 )
             return {
                 "admin_user": admin_user,
@@ -3054,6 +3060,18 @@ class WorkflowFlowsMixin:
                 raise AssertionError(
                     f"Preview of application '{app_id}' rendered empty or missing eForm history content."
                 )
+            preview_low = preview_text.casefold()
+            has_match_signal = (
+                app_id.casefold() in preview_low
+                or "task" in preview_low
+                or "form" in preview_low
+                or ":" in preview_text
+            )
+            if not has_match_signal:
+                raise AssertionError(
+                    f"Preview of application '{app_id}' did not contain recognizable eForm history content: "
+                    f"'{preview_text[:160]}'"
+                )
         return {"user": username, "app_id": app_id, "preview": preview_text}
 
     # ------------------------------------------------------------------
@@ -3124,6 +3142,8 @@ class WorkflowFlowsMixin:
                     raise AssertionError(
                         f"Initiator filter '{chosen or value}' returned non-matching row(s): {mismatches[:3]}"
                     )
+                if int(check.get("checked") or 0) == 0 and shown_rows > 0:
+                    self.cases.assert_all_rows_match_column(column, chosen or value)
             else:
                 shown_rows = self.cases.assert_all_rows_match_column(column, value)
             dt_filtered, _ = self.cases.datatable_counts()
@@ -3367,7 +3387,11 @@ class WorkflowFlowsMixin:
                     creator_role, process_name=unassigned_process, tag=f"{tag}_unassigned"
                 )
                 self._assert_globally_indexed(unassigned_id, creator_role)
-            except Exception:
+            except Exception as exc:
+                print(
+                    f"   [Warning] Could not prepare unassigned-process negative control "
+                    f"'{unassigned_process}': {type(exc).__name__}: {exc}"
+                )
                 unassigned_id = ""
 
         user = self.login_as_role(searcher_role)

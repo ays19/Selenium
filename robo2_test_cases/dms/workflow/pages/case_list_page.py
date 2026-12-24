@@ -1194,13 +1194,20 @@ class CaseListPage(BasePage):
         return self.find_by_label("Delete Reminder") or self.find_by_label("Remove Reminder")
 
     def delete_reminder(self, identifier: str) -> tuple[bool, str]:
-        """Open the Set Reminder window strictly via the row's 3-dots icon and click 'Remove Reminder'."""
-        # Do NOT call select_row() first because opening .datatable-popup toolbar can intercept/hide hover 3-dots
+        """Open the Set Reminder window (clearing any stale row selection so 3-dots is visible) and remove reminder."""
+        # Deselect any checked rows left by set_inbox_reminder() so .datatable-popup never hides row 3-dots
+        self.driver.execute_script(
+            "document.querySelectorAll('table tbody input[type=\"checkbox\"]:checked, table thead input[type=\"checkbox\"]:checked')"
+            ".forEach(function(cb){ try { cb.click(); } catch(e) { cb.checked = false; } });"
+        )
+        time.sleep(0.2)
         row = self._resolve_row(identifier)
+        opened_via = "3 dots"
         if not self._open_reminder_modal_via_dots(row):
-            raise AssertionError(
-                f"3-dots icon on row '{identifier}' did not open the Set Reminder modal (#dot-modal)."
-            )
+            # In ECM V6 layouts where 3-dots is replaced by toolbar 'Reminder Settings', open via toolbar
+            self.select_row(identifier)
+            self._open_reminder_modal()
+            opened_via = "Reminder Settings toolbar"
         self.wait_for_ajax_idle(timeout=6)
 
         def _delete():
@@ -1238,7 +1245,7 @@ class CaseListPage(BasePage):
                 ok, message = True, "Reminder removed (modal closed and icon cleared)."
             else:
                 raise
-        return ok, f"{message} [opened via 3 dots]"
+        return ok, f"{message} [opened via {opened_via}]"
 
     def click_eform_reuse(self, identifier: str | None = None) -> None:
         if identifier:
@@ -1331,39 +1338,51 @@ class CaseListPage(BasePage):
             kind, target = WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(_preview_opened)
 
         if kind == "tab":
+            orig_handle = handles_before[0] if handles_before else self.driver.current_window_handle
             self.driver.switch_to.window(target)
-            self.wait_for_page_load()
-            self.wait_for_ajax_idle()
-            self.assert_accessible()
-            if "e_form_history" not in (self.driver.current_url or "").lower():
-                raise AssertionError(
-                    f"Preview opened unexpected URL: '{self.driver.current_url}'."
-                )
-            # Extract eForm history content strictly excluding global navbar/sidebar chrome
-            content = str(
-                self.driver.execute_script(
-                    """
-                    var selectors = [
-                        '#eform_history', '.eform-history', '#content .card', 'section#content',
-                        '.container-fluid .card', 'main', 'form', '.tab-content'
-                    ];
-                    for (var i = 0; i < selectors.length; i++) {
-                        var el = document.querySelector(selectors[i]);
-                        if (el && el.getClientRects().length) {
-                            var clone = el.cloneNode(true);
-                            clone.querySelectorAll('nav, header, aside, .sidebar, #sidebar, #header, .main-menu').forEach(
-                                function(n) { n.remove(); }
-                            );
-                            var txt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
-                            if (txt) return txt;
+            try:
+                self.wait_for_page_load()
+                self.wait_for_ajax_idle()
+                self.assert_accessible()
+                if "e_form_history" not in (self.driver.current_url or "").lower():
+                    raise AssertionError(
+                        f"Preview opened unexpected URL: '{self.driver.current_url}'."
+                    )
+                # Extract eForm history content strictly excluding global navbar/sidebar chrome
+                content = str(
+                    self.driver.execute_script(
+                        """
+                        var selectors = [
+                            '#eform_history', '.eform-history', '#content .card', 'section#content',
+                            '.container-fluid .card', 'main', 'form', '.tab-content'
+                        ];
+                        for (var i = 0; i < selectors.length; i++) {
+                            var el = document.querySelector(selectors[i]);
+                            if (el && el.getClientRects().length) {
+                                var clone = el.cloneNode(true);
+                                clone.querySelectorAll('nav, header, aside, .sidebar, #sidebar, #header, .main-menu').forEach(
+                                    function(n) { n.remove(); }
+                                );
+                                var txt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+                                if (txt) return txt;
+                            }
                         }
-                    }
-                    return '';
-                    """
-                )
-                or ""
-            ).strip()
-            return content
+                        return '';
+                        """
+                    )
+                    or ""
+                ).strip()
+                return content
+            finally:
+                try:
+                    self.driver.close()
+                except Exception:
+                    pass
+                try:
+                    if orig_handle in self.driver.window_handles:
+                        self.driver.switch_to.window(orig_handle)
+                except Exception:
+                    pass
 
         self.wait_for_ajax_idle()
         return target.text.strip()

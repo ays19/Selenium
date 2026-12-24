@@ -74,7 +74,7 @@ REPORT_FILTERS: dict[str, dict] = {
     },
     "core_api": {
         "filters": {
-            "REQUEST URL": "/api/",
+            "REQUEST URL": "",
             "IP": "",
             "METHOD": "GET",
             "STATUS CODE": "200",

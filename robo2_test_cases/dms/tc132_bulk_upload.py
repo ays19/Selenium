@@ -31,8 +31,15 @@ def bulk_upload(session: c.DmsSession) -> tuple[bool, str]:
     date_fmt = session.bulk_upload.system_date_format()
 
     run_id = datetime.now().strftime("%H%M%S")
-    # Prefer native >=1MB .mp4 + safely pad .pdf/.txt instead of padding binary .ppt
-    media_ext = "mp4" if session.upload.find_sample_file("mp4") else "ppt"
+    # Pick a genuinely native >=1MB sample (.ppt is 1.78MB) instead of padding binary .mp4 with raw bytes
+    mp4_sample = session.upload.find_sample_file("mp4")
+    ppt_sample = session.upload.find_sample_file("ppt")
+    if mp4_sample and os.path.getsize(mp4_sample[1]) >= 1024 * 1024:
+        media_ext = "mp4"
+    elif ppt_sample and os.path.getsize(ppt_sample[1]) >= 1024 * 1024:
+        media_ext = "ppt"
+    else:
+        media_ext = "mp4" if mp4_sample else "ppt"
     files = [prepare_sized_file(session, ext, min_mb=1.0) for ext in ("pdf", media_ext, "txt")]
     used_unique = {k: set(str(v) for v in vals if v is not None) for k, vals in unique_vals.items()}
     rows = [
