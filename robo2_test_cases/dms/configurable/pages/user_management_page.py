@@ -1640,6 +1640,26 @@ class UserManagementPage(BasePage):
                             items = self._collect_user_candidate_entries()
                             if self._contains_username_token(items, username):
                                 found_in_modal = True
+                            else:
+                                # User may already belong to another branch/dept (excluded from 'Assignable free Users');
+                                # check the 'Edit' modal's Manager dropdown which lists all system users.
+                                self.driver.execute_script(
+                                    "if (window.jQuery && window.jQuery.fn && window.jQuery.fn.modal) {"
+                                    "  window.jQuery('.modal.in, .modal.show').modal('hide');"
+                                    "}"
+                                )
+                                time.sleep(0.3)
+                                ActionChains(self.driver).click(tree_nodes[0]).context_click(tree_nodes[0]).perform()
+                                time.sleep(0.3)
+                                ctx2 = self.visible_elements(By.CSS_SELECTOR, "ul.vakata-context a, body > ul > li > a")
+                                edit_ctx = next((a for a in ctx2 if "edit" in (a.text or "").casefold()), None)
+                                if edit_ctx is not None:
+                                    self.click(edit_ctx)
+                                    self.wait_for_ajax_idle(timeout=6)
+                                    time.sleep(0.4)
+                                    items2 = self._collect_user_candidate_entries()
+                                    if self._contains_username_token(items2, username):
+                                        found_in_modal = True
             except Exception:
                 pass
             if found_in_modal:
@@ -1659,9 +1679,13 @@ class UserManagementPage(BasePage):
         return (
             self.driver.execute_script(
                 "var out = [];"
-                "document.querySelectorAll('select option, table tbody td, .modal li, .modal label, .select2-results__option, .dropdown-menu li a').forEach(function(el) {"
+                "document.querySelectorAll("
+                "  'select option, table tbody td, .modal li, .modal label, .modal option, "
+                "   .modal .list-group-item, .modal .ms-elem-selectable, .modal .ms-elem-selection, "
+                "   .modal p, .modal span, .select2-results__option, .dropdown-menu li a'"
+                ").forEach(function(el) {"
                 "  var t = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
-                "  if (t) out.push(t);"
+                "  if (t && t.length < 180) out.push(t);"
                 "});"
                 "return out;"
             )

@@ -3124,7 +3124,10 @@ class WorkflowFlowsMixin:
                     var bad = [];
                     var checked = 0;
                     rows.forEach(function(r, idx) {
-                        var fields = [r.initiator, r.initiator_name, r.created_by, r.user, r.username];
+                        var fields = [
+                            r.initiator, r.initiator_name, r.init_user, r.init_by,
+                            r.created_by, r.created_by_name, r.user, r.username
+                        ];
                         var who = fields.filter(Boolean).join(' ').toLowerCase().trim();
                         if (who) {
                             checked++;
@@ -3143,7 +3146,22 @@ class WorkflowFlowsMixin:
                         f"Initiator filter '{chosen or value}' returned non-matching row(s): {mismatches[:3]}"
                     )
                 if int(check.get("checked") or 0) == 0 and shown_rows > 0:
-                    self.cases.assert_all_rows_match_column(column, chosen or value)
+                    # On My Participated, 'Sent by' is the last approver (may be blank on completed rows),
+                    # so verify row-1's Summary -> General Information actually has Initiator == chosen/value
+                    top_ids = self._visible_app_ids(1)
+                    if top_ids:
+                        self._open_summary_from_queue(route, label, top_ids[0], already_on_queue=True)
+                        info_low = self.summary.get_general_information().casefold()
+                        self.driver.execute_script(
+                            "if (window.jQuery && window.jQuery.fn && window.jQuery.fn.modal) {"
+                            "  window.jQuery('.modal.in, .modal.show').modal('hide');"
+                            "}"
+                        )
+                        if token not in info_low:
+                            raise AssertionError(
+                                f"Initiator filter '{chosen or value}' returned top App ID '{top_ids[0]}' "
+                                f"whose General Information did not contain '{token}'."
+                            )
             else:
                 shown_rows = self.cases.assert_all_rows_match_column(column, value)
             dt_filtered, _ = self.cases.datatable_counts()

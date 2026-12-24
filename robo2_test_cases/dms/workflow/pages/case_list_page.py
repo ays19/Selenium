@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Sequence
 
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
